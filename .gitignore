@@ -33,3 +33,7 @@ sandbox/
 
 # capability/limitation one-pager (local reference, not public)
 capabilities.html
+
+# local spec/scenario notes and screenshots (not public)
+lake-sift-*.md
+*.png
