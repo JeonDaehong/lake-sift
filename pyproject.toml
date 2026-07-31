@@ -4,16 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lake-sift"
-version = "0.6.0"
+version = "0.6.1"
 description = "Value-level data diff for the lakehouse — compare Parquet, Iceberg, and Delta down to the cell, no Spark or warehouse"
 readme = "README.md"
-license = { text = "MIT" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 authors = [{ name = "JeonDaehong", email = "daehong770@gmail.com" }]
 keywords = ["diff", "parquet", "iceberg", "delta", "duckdb", "data", "lakehouse"]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Topic :: Database",
 ]

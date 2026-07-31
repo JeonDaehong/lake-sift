@@ -1,7 +1,7 @@
 # lake-sift
 
 [![PyPI](https://img.shields.io/pypi/v/lake-sift.svg)](https://pypi.org/project/lake-sift/)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![CI](https://github.com/JeonDaehong/lake-sift/actions/workflows/ci.yml/badge.svg)](https://github.com/JeonDaehong/lake-sift/actions/workflows/ci.yml)
 [![Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-lake--sift-blue?logo=github)](https://github.com/marketplace/actions/lake-sift-data-diff)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
@@ -544,7 +544,7 @@ only invokes lake-sift. Full examples live in
 
 **Versioning.** `@v0` is a moving tag that always points at the latest `0.x`
 release — convenient, and safe while the API is pre-1.0. Pin an exact release
-(`@v0.6.0`) if you'd rather opt into upgrades deliberately.
+(`@v0.6.1`) if you'd rather opt into upgrades deliberately.
 
 ### Python API
 
@@ -758,6 +758,16 @@ pytest
 Please keep changes focused and aligned with the project's scope — `lake-sift`
 does one thing: diff.
 
+Contributions you submit are licensed under Apache 2.0, per section 5 of the
+license — no separate CLA is required.
+
 ## License
 
-[MIT](LICENSE) © JeonDaehong
+Licensed under the [Apache License, Version 2.0](LICENSE) © 2026 JeonDaehong.
+See [NOTICE](NOTICE) for attribution notices.
+
+```
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+```
