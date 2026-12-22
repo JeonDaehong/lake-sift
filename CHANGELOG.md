@@ -37,10 +37,10 @@ result; none removes a flag.
 
 Also changed in this release (behavior, not format):
 
-8. **Plain value display** (c748a7c): human and Markdown output print timestamps, dates, decimals
+8. **Plain value display** (fafc322): human and Markdown output print timestamps, dates, decimals
    and UUIDs as plain text (`2024-01-01 00:00:00`, `1.50`) instead of Python reprs
    (`datetime.datetime(2024, 1, 1, 0, 0)`, `Decimal('1.50')`). Strings stay quoted.
-9. **Engine memory is capped at 2GB by default and spills to disk** (ff8a2bf). Large diffs that
+9. **Engine memory is capped at 2GB by default and spills to disk** (548f5e8). Large diffs that
    used to hold everything in RAM (3.8 GB for 10M rows measured) now stay under the cap and may be
    ~20% slower. *Migrate:* `--memory-limit 8GB` (or `none` for DuckDB's 80%-of-RAM default) to
    trade memory for speed.
