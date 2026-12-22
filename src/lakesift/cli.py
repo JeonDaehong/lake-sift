@@ -218,6 +218,11 @@ def main(
     ignore_case: bool = typer.Option(
         False, "--ignore-case", "-i", help="Case-insensitive comparison for text columns"
     ),
+    memory_limit: str = typer.Option(
+        "2GB", "--memory-limit",
+        help="Cap the engine's memory (e.g. 1GB, 8GB); beyond it work spills to the temp "
+        "directory. 'none' = DuckDB default (80%% of RAM)",
+    ),
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
     ),
@@ -291,6 +296,7 @@ def main(
                 allow_duplicates=allow_duplicates,
                 tolerance=tolerance,
                 ignore_case=ignore_case,
+                memory_limit=None if memory_limit.strip().lower() == "none" else memory_limit,
             )
     except Exception as e:
         # DiffError is the expected case; any other exception (read failures, etc.) is

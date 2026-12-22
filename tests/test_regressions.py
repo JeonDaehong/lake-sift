@@ -293,3 +293,48 @@ def test_invalid_tolerance_is_a_clear_error(tmp_path, tol):
     t = pa.table({"id": [1], "v": [1.0]})
     with pytest.raises(DiffError, match="tolerance"):
         diff(_src(tmp_path, "l", t), _src(tmp_path, "r", t), key=["id"], tolerance=tol)
+
+
+def test_human_output_prints_timestamps_and_decimals_plainly(tmp_path):
+    """Values used to print as `datetime.datetime(2024, 1, 1, 0, 0)` / `Decimal('1.50')`."""
+    import datetime as dt
+    import decimal
+
+    from lakesift.render._shared import fmt_cell_change, fmt_pairs
+    from lakesift.result import CellChange
+
+    row = {"id": 1, "ts": dt.datetime(2024, 1, 2, 3, 4, 5, 6), "d": dt.date(2024, 1, 2),
+           "tz": dt.datetime(2024, 1, 2, tzinfo=dt.timezone.utc), "n": decimal.Decimal("1.50"),
+           "s": "x"}
+    out = fmt_pairs(row)
+    assert "datetime" not in out and "Decimal" not in out
+    assert out == ("id=1, ts=2024-01-02 03:04:05.000006, d=2024-01-02, "
+                   "tz=2024-01-02 00:00:00+00:00, n=1.50, s='x'")
+    c = CellChange(key={"id": 1}, column="ts", old=dt.datetime(2024, 1, 1), new=None)
+    assert fmt_cell_change(c) == "[id=1] ts: 2024-01-01 00:00:00 → None"
+
+
+def test_diff_caps_engine_memory_and_spills(tmp_path):
+    """A 10M-row diff used to take ~2-4 GB: DuckDB's default cap is 80% of RAM."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from lakesift import diff
+    from lakesift.sources import ParquetSource
+
+    for name in ("a", "b"):
+        pq.write_table(pa.table({"id": [1, 2], "v": ["x", "y" if name == "a" else "z"]}),
+                       tmp_path / f"{name}.parquet")
+    left, right = ParquetSource(str(tmp_path / "a.parquet")), ParquetSource(str(tmp_path / "b.parquet"))
+    with diff(left, right, key=["id"]) as res:
+        limit = res._resource.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+        assert limit.endswith("GiB") and float(limit.split()[0]) <= 2
+        assert res.summary()["changed_cells"] == 1
+    with diff(left, right, key=["id"], memory_limit="256MB") as res:
+        assert "MiB" in res._resource.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+    import pytest
+
+    from lakesift.core import DiffError
+
+    with pytest.raises(DiffError, match="memory limit"):
+        diff(left, right, key=["id"], memory_limit="lots")

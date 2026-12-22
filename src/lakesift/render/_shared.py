@@ -17,6 +17,9 @@
 
 from __future__ import annotations
 
+import datetime as _dt
+import decimal as _decimal
+import uuid as _uuid
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Sequence, Tuple
 
 from lakesift.result import SchemaChange
@@ -92,9 +95,21 @@ def preview_bounds(p: "PreviewResult") -> list[Tuple[str, str, str]]:
     ]
 
 
+def fmt_value(v: Any) -> str:
+    """One value for people: strings stay quoted (so `'1'` and `1` differ), but dates, times,
+    decimals and UUIDs print as their plain text, not as `datetime.datetime(2024, 1, 1, 0, 0)`."""
+    if isinstance(v, _dt.datetime):
+        return v.isoformat(sep=" ")
+    if isinstance(v, (_dt.date, _dt.time)):
+        return v.isoformat()
+    if isinstance(v, (_decimal.Decimal, _uuid.UUID, _dt.timedelta)):
+        return str(v)
+    return repr(v)
+
+
 def fmt_pairs(d: dict) -> str:
     """Render a dict (a row, or a row's key) as `col=value` pairs."""
-    return ", ".join(f"{k}={v!r}" for k, v in d.items())
+    return ", ".join(f"{k}={fmt_value(v)}" for k, v in d.items())
 
 
 def fmt_cell_change(c: "CellChange") -> str:
@@ -103,7 +118,7 @@ def fmt_cell_change(c: "CellChange") -> str:
     Only the leading symbol/style differs between human and Markdown output, so the body
     wording lives here once (mirroring how `schema_detail` centralizes schema changes).
     """
-    return f"[{fmt_pairs(c.key)}] {c.column}: {c.old!r} → {c.new!r}"
+    return f"[{fmt_pairs(c.key)}] {c.column}: {fmt_value(c.old)} → {fmt_value(c.new)}"
 
 
 def schema_detail(c: SchemaChange) -> str:
