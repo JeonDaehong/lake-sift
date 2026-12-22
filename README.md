@@ -25,16 +25,66 @@ rows that exist on both, every cell that changed with its old and new value. The
 code (`0` same, `1` differs, `2` could not compare) makes it a CI gate.
 
 <p align="center">
-  <img alt="A terminal running lake-sift on a 1,000,000-row orders table: a Parquet export of the old system against the migrated Delta table. With all columns, 999,998 rows differ because the loader rewrote updated_at. With -x updated_at, it reports 1 added row, 2 removed rows and 4 changed cells: one status from shipped to paid and three amounts off by one cent. The wall-clock time is printed under each command." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/terminal-demo.svg" width="800">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/cards-dark.svg">
+    <img alt="Measured on one desktop PC: 1.1 seconds to compare 1 million rows per side; Iceberg --preview in 96 ms reading 733 KB of a 23.9 MB table; 236 tests passed and 1 failing; 0 servers to run." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/cards-light.svg" width="100%">
+  </picture>
 </p>
 <p align="center"><sub>
-  Real output, not a mock-up: <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/record_terminal.py"><code>record_terminal.py</code></a>
-  builds the two tables, runs the commands in a terminal and draws what they printed
-  (<a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/terminal-demo.txt">plain transcript</a>).
-  1,000,000 rows per side on a Windows PC.
+  Measured on one desktop PC, no network: AMD Ryzen 5 5600X 6-Core Processor (12 threads), 32 GB RAM, NVMe SSD, Windows 11, Python 3.10.11, DuckDB 1.5.6, PyArrow 25.0.1, lake-sift 0.6.1 at commit <code>89c4f79</code>, 2026-12-22. <b>1M rows</b>: two Parquet files, 5 columns, 0.1% of rows changed, median of 3 runs of the whole <code>lake-sift a.parquet b.parquet -k order_id</code> process, start-up included. <b>--preview</b>: a 5,000,000-row Iceberg table (local SQLite catalog, 10 appends), previewing the last append of 500,000 rows; bytes the process read from disk while the command ran, after imports. <b>Tests</b>: <code>pytest</code> on this commit (1 failing: test_duckdb_ns_floors_to_us). Reproduce: <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/measure_local.py"><code>measure_local.py</code></a>. Slower and memory-hungry cases are in <a href="#benchmarks">Benchmarks</a>.
+</sub></p>
+
+<p align="center">
+  <img alt="An animated terminal recording of lake-sift on a 1,000,000-row orders table, a Parquet export of the old system against the migrated Delta table. The first command shows 999,998 rows differing because the loader rewrote updated_at. The second, with -x updated_at, reports 1 added row, 2 removed rows and 4 changed cells: one status from shipped to paid and three amounts off by one cent. The wall-clock time is printed under each command. With reduced motion the full transcript is shown." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/terminal-demo.svg" width="800">
+</p>
+<p align="center"><sub>
+  Played back from a real run, at real speed (only the typing is simulated):
+  <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/record_terminal.py"><code>record_terminal.py</code></a>
+  builds the two tables, runs the commands in a pseudo-terminal and records when each line arrived
+  (<a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/terminal-demo.txt">plain transcript</a>). 1,000,000 rows per side on a Windows PC.
+</sub></p>
+
+### Every run, kept and browsable
+
+`pip install "lake-sift[web]"` and `lake-sift web` give you a local page that keeps every
+comparison: start one from a form, see each table's history as a colour strip, and open a
+run to see which columns changed and example rows with the old and new value.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-grid-dark.png">
+    <img alt="The lake-sift web UI grid page: one row per comparison (customers, orders, payments, products, shipments, each a legacy Parquet export against a Delta table) and one column per nightly load. Cells are red where the load differed, grey where the comparison could not run, green where it matched; the latest shipments load is red again." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-grid-light.png" width="100%">
+  </picture>
+</p>
+
+<details open>
+<summary>Run list and a single run</summary>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-runs-dark.png">
+    <img alt="The lake-sift web UI run list: totals of 25 runs, 16 identical, 8 with differences, 1 error, then one row per run with its status badge, the two sides, the key, the change counts, a history strip of that comparison and the time it took." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-runs-light.png" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-dark.png">
+    <img alt="A single run in the lake-sift web UI: orders.parquet against delta:lake/orders@0 differs. Tiles show 0 added, 1,204 removed, 37 rows and 37 cells changed. A bar shows all 37 changed cells are in the amount column, and example cards show each key with the old amount struck through and the new one, such as 113.06 to 113.05." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-light.png" width="100%">
+  </picture>
+</p>
+
+</details>
+
+<p align="center"><sub>
+  Screenshots of the real web UI on demo data: a made-up shop migration with five tables
+  and five nightly loads, built and captured by
+  <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/make_web_demo.py"><code>make_web_demo.py</code></a>.
+  The theme button switches light and dark; these follow your GitHub theme.
 </sub></p>
 
 **Contents** ·
+[Web UI](#every-run-kept-and-browsable) ·
 [Try it in 30 seconds](#try-it-in-30-seconds) ·
 [How it works](#how-it-works) ·
 [How it compares](#how-it-compares) ·
@@ -181,6 +231,31 @@ yet**, so its new engine has an empty slot until it is measured on the same setu
   Every number and condition: [`bench/reladiff_baseline/README.md`](https://github.com/JeonDaehong/lake-sift/blob/main/bench/reladiff_baseline/README.md).
   Chart: [`make_charts.py`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/make_charts.py).
 
+### How lake-sift grows with rows, on one PC
+
+These are the numbers behind the cards at the top, measured on one desktop PC with no
+network in the way.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/scaling-dark.svg">
+    <img alt="Line charts of wall time and peak memory against rows per side: 100k rows 0.6 s and 96 MB, 1M rows 1.1 s and 253 MB, 3M rows 2.2 s and 618 MB, 10M rows 6.5 s and 1,924 MB. A bar splits the 10M-row run into imports 0.30 s, diff 3.54 s and printing 2.19 s." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/scaling-light.svg" width="860">
+  </picture>
+</p>
+
+| Rows per side (Parquet vs Parquet, 0.1% changed) | Wall time, whole CLI run | Peak memory | What to notice |
+|---|---:|---:|---|
+| 100,000 | 0.62 s | 96 MB | mostly start-up: Python, DuckDB and the imports |
+| 1,000,000 | 1.15 s | 253 MB | the 1M card |
+| 3,000,000 | 2.17 s | 618 MB | 3× the rows, 1.9× the time |
+| 10,000,000 | 6.50 s | 1,924 MB | memory grows with rows: about 202 bytes per row per side at this size |
+| 1,000,000, Parquet vs **Delta** | 1.27 s | 313 MB | the Delta side is read through delta-rs into Arrow |
+
+- **Setup.** AMD Ryzen 5 5600X 6-Core Processor (12 threads), 32 GB RAM, NVMe SSD, Windows 11, Python 3.10.11, DuckDB 1.5.6, PyArrow 25.0.1, lake-sift 0.6.1 at commit `89c4f79`, 2026-12-22. Two generated tables per size (`order_id`, `customer_id`, `status`, `amount`, `created_at`), 0.1% of `amount` values changed. Each number is the median of 3 fresh processes of the CLI; peak memory is the process's peak working set. The 10M-row split runs the same diff through the Python API: imports 0.30 s, `diff()` with counts 3.54 s, fetching and printing the changed rows 2.19 s.
+- **Reproduce.** [`measure_local.py`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/measure_local.py) writes every number to
+  [`local-measurements.json`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/data/local-measurements.json);
+  [`make_cards.py`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/make_cards.py) draws the cards and this chart from that file only.
+
 ## What it is bad at
 
 Use something else, or wait for the [Roadmap](#roadmap), when:
@@ -189,8 +264,9 @@ Use something else, or wait for the [Roadmap](#roadmap), when:
   SQL or Snowflake connector. Today you would export to Parquet first.
 - **Tables are very large Iceberg or Delta tables.** The selected columns of the whole
   table are loaded into memory through Arrow. Hundreds of millions of rows will run out
-  of memory before anything else. Parquet is scanned lazily, but the join still peaked at
-  3.8 GB for 10M rows × 7 columns.
+  of memory before anything else. Parquet is scanned lazily, but memory still grows with
+  rows: 1.9 GB peak for 10M rows × 5 columns on the PC above, and 3.8 GB for
+  10M rows × 7 columns in the PostgreSQL-export benchmark.
 - **You need to check a whole schema.** One command compares one pair of tables. There is
   no table list, automatic pairing, key guessing or "rerun only the failures" yet.
 - **The data is still changing.** Pin immutable versions (a file, an Iceberg snapshot id,
@@ -244,7 +320,7 @@ Later:
 - **Job auditing** — `audit(table, key=[...])` wraps a Python job and diffs the Iceberg table before vs after, isolating exactly what the job did (`@^` does the same for jobs you don't control).
 - **Output modes** — human-readable color, machine-readable JSON, a Markdown report (for PR comments / CI step summaries), or summary-only.
 - **CI-friendly exit codes** — `0` equal, `1` differences, `2` error.
-- **Web UI** — `lake-sift web` serves a run-history dashboard: trigger a diff from a form, browse past runs with status badges, and inspect results. Optional (`pip install "lake-sift[web]"`).
+- **Web UI** — `lake-sift web` serves a local run-history page: trigger a diff from a form, browse past runs with status badges and per-comparison history strips, see every comparison over time on a colour grid, and open a run for its changed columns and old → new example rows. Light and dark themes. Optional (`pip install "lake-sift[web]"`).
 - **Single-node engine** — heavy comparison runs as DuckDB SQL; Python is a thin orchestrator.
 
 ## Common workflows
@@ -905,11 +981,17 @@ The default port is **7438** (`SIFT` on a phone keypad) — chosen to avoid the 
 open-source ports (Airflow/Jenkins 8080, Superset 8088, Grafana 3000, …).
 
 - **Runs** — every diff/schema/preview run with a status badge (identical · differences ·
-  schema change · running · error), what was compared, and how long it took.
+  schema change · running · error), what was compared, a colour strip of that comparison's
+  recent runs, and how long it took.
 - **New diff** — a form for the two sources, key, and options; the same source syntax as the
   CLI (`iceberg:…`, `delta:…`, a Parquet path).
-- **Run detail** — summary tiles, schema changes, changed cells, and a re-run / edit / delete
-  action. A running diff refreshes itself until it lands.
+- **Grid** — one row per comparison (both sides without their pinned version) and one
+  column per day, hour or minute, each cell coloured by the latest run in it and linked to
+  that run. The day-by-day view of a migration that is loaded every night.
+- **Run detail** — summary tiles, the history strip of the same comparison, changed columns
+  with bars, example rows with the old → new value, schema changes, all stored changed
+  cells, and a re-run / edit / delete action. A running diff refreshes itself until it lands.
+- **Theme** — light and dark, following the system setting until you press the Theme button.
 - **Connections** — a read-only view of what this server can reach (see below).
 
 Run history is stored in a SQLite file (default `~/.lake-sift/history.db`). Only the diff

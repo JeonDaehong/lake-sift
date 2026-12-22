@@ -5,8 +5,10 @@ hand, and the terminal picture and benchmark numbers come from real runs.
 
 | Output | Script | Source of truth |
 |---|---|---|
-| `banner-{light,dark}.svg` | `make_banner.py` | the residue lines are what `lake-sift a.parquet b.parquet -k id` prints for the rows drawn |
-| `terminal-demo.svg`, `terminal-demo.txt` | `record_terminal.py` | runs the installed `lake-sift` in a pseudo-terminal on a generated 1,000,000-row migration |
+| `banner-{light,dark}.svg`, `banner-compact-*.svg` | `make_banner.py` | the residue lines are what `lake-sift a.parquet b.parquet -k id` prints for the rows drawn |
+| `terminal-demo.svg`, `terminal-demo.txt` | `record_terminal.py` | runs the installed `lake-sift` in a pseudo-terminal on a generated 1,000,000-row migration and records when each line arrived |
+| `cards-{light,dark}.svg`, `scaling-{light,dark}.svg` | `make_cards.py` | `data/local-measurements.json`, written by `measure_local.py` on one PC |
+| `web-{runs,grid,run}-{light,dark}.png` | `make_web_demo.py` | screenshots of the real `lake-sift web`, fed a made-up shop migration (5 tables × 5 nightly loads) |
 | `how-it-works-{light,dark}.svg` | `make_diagram.py` | `src/lakesift/sources/`, `src/lakesift/core.py` |
 | `bench-{light,dark}.svg` | `make_charts.py` | `bench/reladiff_baseline/results/results.jsonl` |
 
@@ -16,7 +18,27 @@ pip install pywinpty            # Windows only, for record_terminal.py
 cd docs/assets/scripts
 python make_banner.py && python make_diagram.py && python make_charts.py
 python record_terminal.py      # needs `lake-sift` on PATH
+python measure_local.py && python make_cards.py   # ~5 min, ~6 GB free disk; pip install psutil
+python make_web_demo.py        # ~5 min; pip install -e ".[web,delta]" playwright; uses an installed Chrome
 ```
+
+## Motion
+
+The banner and the terminal recording move with CSS keyframes inside the SVG, so they play
+inside a README `<img>` on GitHub and PyPI without JavaScript. Both are built so that the
+picture without animation is the final frame: readers who set "reduce motion" (the SVGs
+honour `prefers-reduced-motion`) and renderers that ignore CSS see the finished result.
+The terminal plays each output line at the second it arrived from the pseudo-terminal; only
+the typing of the command is simulated. `record_terminal.py --still` writes the final frame
+only.
+
+## Web screenshots
+
+`make_web_demo.py` writes legacy Parquet exports and five Delta versions of a fictional
+shop, starts `lake-sift web` on port 7499 with a fresh history file, submits one comparison
+per table per load through the same form a person would use, and waits for the next minute
+between loads so the grid gets one column per load. It then screenshots `/runs`, `/grid`
+and one run page in light and dark. The screens show demo data, and the README says so.
 
 Text is converted to outlines (`_svgtext.py`) because GitHub and PyPI show SVGs through
 `<img>`, which cannot load fonts. The two fonts are OFL-licensed (Space Grotesk, JetBrains

@@ -34,7 +34,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.templating import Jinja2Templates
 
 from lakesift import __version__
-from lakesift.web import runner
+from lakesift.web import runner, views
 from lakesift.web.runner import RunRequest
 from lakesift.web.store import RunStore
 
@@ -155,6 +155,8 @@ def create_app(store: RunStore, *, allowed_hosts: Optional[set[str]] = None) -> 
     templates.env.globals["status_label"] = lambda s: _STATUS.get(s, (s, "st-error"))[0]
     templates.env.globals["status_class"] = lambda s: _STATUS.get(s, (s, "st-error"))[1]
     templates.env.globals["kind_label"] = lambda k: _KIND_LABEL.get(k, k)
+    templates.env.globals["target_of"] = views.target_of
+    templates.env.globals["unpinned"] = views.unpinned
 
     def _submit(req: RunRequest) -> int:
         run_id = store.create(
@@ -175,6 +177,10 @@ def create_app(store: RunStore, *, allowed_hosts: Optional[set[str]] = None) -> 
     @app.get("/runs", response_class=HTMLResponse, include_in_schema=False)
     def runs(request: Request, kind: Optional[str] = None):
         rows = store.list(kind=kind)
+        # Per-target status history (oldest first) for the small strip on each row.
+        strips: dict[str, list[dict]] = {}
+        for r in reversed(rows):
+            strips.setdefault(views.target_of(r), []).append(r)
         return templates.TemplateResponse(
             request,
             "runs.html",
@@ -182,8 +188,19 @@ def create_app(store: RunStore, *, allowed_hosts: Optional[set[str]] = None) -> 
                 "runs": rows,
                 "kind": kind,
                 "counts": store.counts_by_status(),
+                "strips": strips,
                 "active": "runs",
             },
+        )
+
+    @app.get("/grid", response_class=HTMLResponse, include_in_schema=False)
+    def grid(request: Request, by: Optional[str] = None, kind: Optional[str] = None):
+        rows = store.list(kind=kind, limit=2000)
+        model = views.grid_model(rows, by=by)
+        return templates.TemplateResponse(
+            request,
+            "grid.html",
+            {"grid": model, "kind": kind, "active": "grid", "n_runs": len(rows)},
         )
 
     @app.get("/runs/new", response_class=HTMLResponse, include_in_schema=False)
@@ -280,8 +297,19 @@ def create_app(store: RunStore, *, allowed_hosts: Optional[set[str]] = None) -> 
             return templates.TemplateResponse(
                 request, "not_found.html", {"run_id": run_id}, status_code=404
             )
+        d = run.get("detail") or {}
+        history = views.history_of(store.list(limit=2000), run)
         return templates.TemplateResponse(
-            request, "run_detail.html", {"run": run, "active": "runs"}
+            request,
+            "run_detail.html",
+            {
+                "run": run,
+                "active": "runs",
+                "target": views.target_of(run),
+                "history": history,
+                "examples": views.examples_by_key(d.get("changed_cells") or []),
+                "bars": views.column_bars(d.get("changed_by_column") or []),
+            },
         )
 
     @app.get("/runs/{run_id}/json", include_in_schema=False)

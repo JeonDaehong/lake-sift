@@ -71,28 +71,72 @@ def fit(t: str, key: str, size: float, weight: int, max_w: float) -> float:
     return size
 
 
-def row(c: dict, x: float, y: float, rid, state: str, side: str, bars) -> str:
+def row(c: dict, x: float, y: float, rid, state: str, side: str, bars) -> tuple[str, str]:
+    """(base drawing, amber overlay). The overlay is what the sieve adds when it catches a row."""
     w, h = 170, 26
     if rid is None:  # this key is missing on this side
         return (
             f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="none" '
             f'stroke="{c["faint"]}" stroke-width="1.5" stroke-dasharray="4 4"/>'
-        )
+        ), ""
     hot = state != "same"
-    op = "1" if hot else "0.55"
-    stroke = c["amber_fill"] if hot else c["line"]
-    out = [f'<g opacity="{op}">']
-    out.append(
+    base = [
         f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="{c["panel"]}" '
-        f'stroke="{stroke}" stroke-width="{1.8 if hot else 1.2}"/>'
-    )
-    out.append(text(f"id {rid}", x + 10, y + 18, c["ink"] if hot else c["muted"], key="mono", size=13, weight=600))
+        f'stroke="{c["line"]}" stroke-width="1.2"/>',
+        text(f"id {rid}", x + 10, y + 18, c["ink"] if hot else c["muted"], key="mono", size=13, weight=600),
+    ]
     # one value cell ("amount"), as in the residue below
     b1, b2 = bars
-    col = c["amber_fill"] if (state == "changed" and side == "right") else c["faint"]
-    out.append(f'<rect x="{x + 62}" y="{y + 10}" width="{b1 + b2}" height="6" rx="3" fill="{col}"/>')
-    out.append("</g>")
-    return "".join(out)
+    base.append(f'<rect x="{x + 62}" y="{y + 10}" width="{b1 + b2}" height="6" rx="3" fill="{c["faint"]}"/>')
+    over = []
+    if hot:
+        over.append(
+            f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="none" '
+            f'stroke="{c["amber_fill"]}" stroke-width="1.8"/>'
+        )
+        if state == "changed" and side == "right":
+            over.append(f'<rect x="{x + 62}" y="{y + 10}" width="{b1 + b2}" height="6" rx="3" fill="{c["amber_fill"]}"/>')
+    return "".join(base), "".join(over)
+
+
+# ---- motion -------------------------------------------------------------------
+# One 9-second loop: a scan line runs down the sieve; as it passes each row, matching rows
+# fade and differing rows light up; then the residue is printed line by line. The resting
+# drawing (no animation) is the final frame, so `prefers-reduced-motion`, a static renderer
+# or a screenshot all show the full result.
+LOOP_S = 9.0
+
+
+def _row_t(i: int) -> int:
+    return 12 + i * 5  # % of the loop at which the scan line reaches row i
+
+
+def _res_t(j: int) -> int:
+    return 52 + j * 7
+
+
+def motion_css(n_rows: int, n_res: int, scan_px: float) -> str:
+    css = [
+        f".fade{{opacity:.5;animation:{LOOP_S}s linear infinite both}}",
+        f".pop,.res{{animation:{LOOP_S}s linear infinite both}}",
+        f".scan{{opacity:0;animation:scan {LOOP_S}s linear infinite both}}",
+        ".flow{animation:flow 1.4s linear infinite}",
+        "@keyframes flow{to{stroke-dashoffset:-14}}",
+        f"@keyframes scan{{0%,10%{{opacity:0;transform:translateY(0)}}12%{{opacity:1}}"
+        f"{_row_t(n_rows - 1) + 3}%{{opacity:1;transform:translateY({scan_px:.0f}px)}}"
+        f"{_row_t(n_rows - 1) + 6}%,100%{{opacity:0;transform:translateY({scan_px:.0f}px)}}}}",
+    ]
+    for i in range(n_rows):
+        t = _row_t(i)
+        css.append(f".fade.r{i}{{animation-name:f{i}}}.pop.r{i}{{animation-name:p{i}}}")
+        css.append(f"@keyframes f{i}{{0%,{t}%{{opacity:1}}{t + 4}%,92%{{opacity:.5}}100%{{opacity:1}}}}")
+        css.append(f"@keyframes p{i}{{0%,{t}%{{opacity:0}}{t + 3}%,92%{{opacity:1}}100%{{opacity:0}}}}")
+    for j in range(n_res):
+        t = _res_t(j)
+        css.append(f".res.j{j}{{animation-name:q{j}}}")
+        css.append(f"@keyframes q{j}{{0%,{t}%{{opacity:0}}{t + 2}%,92%{{opacity:1}}100%{{opacity:0}}}}")
+    css.append("@media (prefers-reduced-motion:reduce){.fade,.pop,.res,.scan,.flow{animation:none}}")
+    return "<style>" + "".join(css) + "</style>"
 
 
 def banner(c: dict, theme: str) -> str:
@@ -129,24 +173,30 @@ def banner(c: dict, theme: str) -> str:
     p.append(f'<line x1="{mx - 9}" y1="84" x2="{mx - 9}" y2="336" stroke="{c["teal"]}" stroke-width="2" opacity="0.5"/>')
     p.append(f'<line x1="{mx + 9}" y1="84" x2="{mx + 9}" y2="336" stroke="{c["teal"]}" stroke-width="2" opacity="0.5"/>')
 
+    # the scan line that runs down the sieve
+    p.append(f'<rect class="scan" x="{mx - 16}" y="{top - 4}" width="32" height="8" rx="4" fill="{c["teal"]}"/>')
     for i, ((lid, state), (rid, _)) in enumerate(zip(LEFT_ROWS, RIGHT_ROWS)):
         y = top + i * step
         cy = y + 13
         hot = state != "same"
+        lb, lo = row(c, ax, y, lid, state, "left", BARS[i])
+        rb, ro = row(c, bx, y, rid, state, "right", BARS[i])
         if hot:
-            # the row is caught by the sieve: connectors end in an amber knot
+            p.append(lb + rb)
+            # caught by the sieve: amber outline, connectors and a knot appear
+            over = [lo, ro]
             if lid is not None:
-                p.append(f'<path d="M{ax + 170} {cy} H{mx - 14}" stroke="{c["amber_fill"]}" stroke-width="2"/>')
+                over.append(f'<path d="M{ax + 170} {cy} H{mx - 14}" stroke="{c["amber_fill"]}" stroke-width="2"/>')
             if rid is not None:
-                p.append(f'<path d="M{mx + 14} {cy} H{bx}" stroke="{c["amber_fill"]}" stroke-width="2"/>')
-            p.append(f'<circle cx="{mx}" cy="{cy}" r="7" fill="{c["amber_fill"]}"/>')
+                over.append(f'<path d="M{mx + 14} {cy} H{bx}" stroke="{c["amber_fill"]}" stroke-width="2"/>')
+            over.append(f'<circle cx="{mx}" cy="{cy}" r="7" fill="{c["amber_fill"]}"/>')
+            p.append(f'<g class="pop r{i}">' + "".join(over) + "</g>")
         else:
-            # matching rows pass straight through and fade out
+            # matching rows flow straight through the sieve and fade out
             p.append(
-                f'<path d="M{ax + 170} {cy} H{bx}" stroke="{c["faint"]}" stroke-width="1.5" stroke-dasharray="2 5"/>'
+                f'<g class="fade r{i}"><path class="flow" d="M{ax + 170} {cy} H{bx}" stroke="{c["faint"]}" '
+                f'stroke-width="1.5" stroke-dasharray="2 5"/>{lb}{rb}</g>'
             )
-        p.append(row(c, ax, y, lid, state, "left", BARS[i]))
-        p.append(row(c, bx, y, rid, state, "right", BARS[i]))
 
     # residue: what the CLI prints for exactly these rows
     p.append(
@@ -160,9 +210,15 @@ def banner(c: dict, theme: str) -> str:
     ]
     for j, (sym, body, col) in enumerate(lines):
         yy = 380 + j * 26
-        p.append(text(sym, ax + 18, yy, col, key="mono", size=16, weight=700))
-        p.append(text(body, ax + 40, yy, c["ink"], key="mono", size=16, weight=500))
-    p.append(text("only these remain", bx + 170 - 16, 380, c["muted"], key="mono", size=13, anchor="end"))
+        p.append(
+            f'<g class="res j{j}">'
+            + text(sym, ax + 18, yy, col, key="mono", size=16, weight=700)
+            + text(body, ax + 40, yy, c["ink"], key="mono", size=16, weight=500)
+            + "</g>"
+        )
+    p.append(f'<g class="res j0">' + text("only these remain", bx + 170 - 16, 380, c["muted"], key="mono", size=13,
+                                            anchor="end") + "</g>")
+    p.insert(1, motion_css(len(LEFT_ROWS), len(lines), (len(LEFT_ROWS) - 1) * step + 13 + 4))
 
     title = TITLE
     desc = (
@@ -197,8 +253,9 @@ def banner_compact(c: dict) -> str:
     ]
     for j, (sym, body, col) in enumerate(lines):
         yy = 354 + j * 34
-        p.append(text(sym, 72, yy, col, key="mono", size=22, weight=700))
-        p.append(text(body, 102, yy, c["ink"], key="mono", size=22, weight=500))
+        p.append(f'<g class="res j{j}">' + text(sym, 72, yy, col, key="mono", size=22, weight=700)
+                 + text(body, 102, yy, c["ink"], key="mono", size=22, weight=500) + "</g>")
+    p.insert(1, motion_css(0, len(lines), 0))
     p.append(text("only these remain", 692, 354, c["muted"], key="mono", size=15, anchor="end"))
     cx = 50
     for f in FORMATS:
