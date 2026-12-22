@@ -28,6 +28,7 @@ connection, so using it as a context manager is the safe choice.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import duckdb
@@ -395,6 +396,9 @@ def diff(
     if not key:
         # v0: no set-diff fallback. Stop with an explicit error.
         raise DiffError("a key is required (set-diff fallback is not supported yet).")
+
+    if tolerance is not None and not (math.isfinite(tolerance) and tolerance >= 0):
+        raise DiffError(f"tolerance must be a finite number >= 0, got {tolerance!r}")
 
     exclude_set = set(exclude or [])
     columns_filter = set(columns) if columns else None

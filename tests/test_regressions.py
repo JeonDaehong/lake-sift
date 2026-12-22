@@ -281,3 +281,15 @@ def test_markdown_samples_are_inert(tmp_path):
     assert md.count("</details>") == 1 + body.count(evil)  # only the real closing tag outside
     outside = md.replace(inside, "")
     assert "@octocat" not in outside
+
+
+# --- --tolerance must be a finite, non-negative number --------------------------------------
+# Before: repr(nan) / repr(inf) were pasted into SQL as the identifiers `nan` / `inf` and failed
+# with a Binder error, and a negative tolerance silently made every non-identical value differ.
+
+
+@pytest.mark.parametrize("tol", [float("nan"), float("inf"), -0.5])
+def test_invalid_tolerance_is_a_clear_error(tmp_path, tol):
+    t = pa.table({"id": [1], "v": [1.0]})
+    with pytest.raises(DiffError, match="tolerance"):
+        diff(_src(tmp_path, "l", t), _src(tmp_path, "r", t), key=["id"], tolerance=tol)
