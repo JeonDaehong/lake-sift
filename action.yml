@@ -85,28 +85,41 @@ outputs:
 runs:
   using: "composite"
   steps:
+    # Every input reaches the shell through env: and is expanded as a quoted variable.
+    # Never interpolate ${{ }} expressions into run: scripts — that is script injection.
     - name: Install lake-sift
       shell: bash
+      env:
+        LS_EXTRAS: ${{ inputs.extras }}
+        LS_VERSION: ${{ inputs.version }}
       run: |
-        extras='${{ inputs.extras }}'
-        version='${{ inputs.version }}'
         spec="lake-sift"
-        if [ -n "$extras" ]; then spec="lake-sift[$extras]"; fi
-        if [ -n "$version" ]; then spec="${spec}==${version}"; fi
+        if [ -n "$LS_EXTRAS" ]; then spec="lake-sift[$LS_EXTRAS]"; fi
+        if [ -n "$LS_VERSION" ]; then spec="${spec}==${LS_VERSION}"; fi
         python3 -m pip install --quiet --upgrade pip
         python3 -m pip install --quiet "$spec"
 
     - name: Run lake-sift
       id: run
       shell: bash
+      env:
+        LS_LEFT: ${{ inputs.left }}
+        LS_RIGHT: ${{ inputs.right }}
+        LS_KEY: ${{ inputs.key }}
+        LS_COLUMNS: ${{ inputs.columns }}
+        LS_EXCLUDE: ${{ inputs.exclude }}
+        LS_TOLERANCE: ${{ inputs.tolerance }}
+        LS_SAMPLE: ${{ inputs.sample }}
+        LS_IGNORE_CASE: ${{ inputs.ignore-case }}
+        LS_ALLOW_DUPLICATES: ${{ inputs.allow-duplicates }}
       run: |
-        args=( "${{ inputs.left }}" "${{ inputs.right }}" --key "${{ inputs.key }}" --markdown )
-        if [ -n '${{ inputs.columns }}' ];   then args+=( --columns '${{ inputs.columns }}' ); fi
-        if [ -n '${{ inputs.exclude }}' ];   then args+=( --exclude '${{ inputs.exclude }}' ); fi
-        if [ -n '${{ inputs.tolerance }}' ]; then args+=( --tolerance '${{ inputs.tolerance }}' ); fi
-        if [ -n '${{ inputs.sample }}' ];    then args+=( --sample '${{ inputs.sample }}' ); fi
-        if [ '${{ inputs.ignore-case }}' = 'true' ];      then args+=( --ignore-case ); fi
-        if [ '${{ inputs.allow-duplicates }}' = 'true' ]; then args+=( --allow-duplicates ); fi
+        args=( "$LS_LEFT" "$LS_RIGHT" --key "$LS_KEY" --markdown )
+        if [ -n "$LS_COLUMNS" ];   then args+=( --columns "$LS_COLUMNS" ); fi
+        if [ -n "$LS_EXCLUDE" ];   then args+=( --exclude "$LS_EXCLUDE" ); fi
+        if [ -n "$LS_TOLERANCE" ]; then args+=( --tolerance "$LS_TOLERANCE" ); fi
+        if [ -n "$LS_SAMPLE" ];    then args+=( --sample "$LS_SAMPLE" ); fi
+        if [ "$LS_IGNORE_CASE" = "true" ];      then args+=( --ignore-case ); fi
+        if [ "$LS_ALLOW_DUPLICATES" = "true" ]; then args+=( --allow-duplicates ); fi
 
         report="${RUNNER_TEMP:-/tmp}/lake-sift-report.md"
         set +e
@@ -126,29 +139,32 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        LS_REPORT: ${{ steps.run.outputs.report }}
+        LS_PR: ${{ github.event.pull_request.number }}
+        LS_REPO: ${{ github.repository }}
       run: |
         marker='<!-- lake-sift-report -->'
-        body="$(printf '%s\n\n%s' "$marker" "$(cat '${{ steps.run.outputs.report }}')")"
-        pr='${{ github.event.pull_request.number }}'
-        # Update the existing sticky comment if present, otherwise create one.
-        existing="$(gh api "repos/${{ github.repository }}/issues/${pr}/comments" \
+        body="$(printf '%s\n\n%s' "$marker" "$(cat "$LS_REPORT")")"
+        existing="$(gh api "repos/${LS_REPO}/issues/${LS_PR}/comments" --paginate \
           --jq "map(select(.body | startswith(\"$marker\"))) | .[0].id // empty")"
         if [ -n "$existing" ]; then
-          gh api -X PATCH "repos/${{ github.repository }}/issues/comments/${existing}" -f body="$body" >/dev/null
+          gh api -X PATCH "repos/${LS_REPO}/issues/comments/${existing}" -f body="$body" >/dev/null
         else
-          gh api -X POST "repos/${{ github.repository }}/issues/${pr}/comments" -f body="$body" >/dev/null
+          gh api -X POST "repos/${LS_REPO}/issues/${LS_PR}/comments" -f body="$body" >/dev/null
         fi
 
     - name: Enforce diff gate
       shell: bash
+      env:
+        LS_CODE: ${{ steps.run.outputs.exit_code }}
+        LS_FAIL_ON_DIFF: ${{ inputs.fail-on-diff }}
       run: |
-        code='${{ steps.run.outputs.exit_code }}'
-        # A comparison error (exit 2) always fails; differences (exit 1) fail only when gated.
-        if [ "$code" -eq 2 ]; then
-          echo "::error::lake-sift could not complete the comparison (exit 2)."
+        code="$LS_CODE"
+        if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then
+          echo "::error::lake-sift could not complete the comparison (exit $code)."
           exit 2
         fi
-        if [ "$code" -ne 0 ] && [ '${{ inputs.fail-on-diff }}' = 'true' ]; then
-          echo "::error::lake-sift found differences (exit $code) and fail-on-diff is enabled."
-          exit "$code"
+        if [ "$code" -eq 1 ] && [ "$LS_FAIL_ON_DIFF" = "true" ]; then
+          echo "::error::lake-sift found differences (exit 1) and fail-on-diff is enabled."
+          exit 1
         fi

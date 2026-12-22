@@ -224,3 +224,37 @@ def test_json_output_is_strict_with_non_finite_floats(tmp_path):
         assert doc["added"] == [{"id": 3, "v": "Infinity"}]
         assert doc["changed_cells"][0]["old"] == "NaN"
         _strict_loads(res.to_json())
+
+
+# --- the composite Action must not paste expressions into shell scripts ----------------------
+# Before: `run:` blocks interpolated ${{ inputs.* }} directly into bash, so an input that
+# carries attacker-influenced text (a PR branch name, a path from a PR) could run commands
+# (GitHub's "script injection"). Values must reach the script through `env:`.
+
+import pathlib as _pathlib
+
+
+def _run_blocks(text: str):
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.lstrip()
+        if stripped.startswith("run:"):
+            indent = len(line) - len(stripped)
+            block = [stripped[4:]]
+            i += 1
+            while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > indent):
+                block.append(lines[i])
+                i += 1
+            yield "\n".join(block)
+            continue
+        i += 1
+
+
+def test_action_run_blocks_have_no_expression_interpolation():
+    text = (_pathlib.Path(__file__).parent.parent / "action.yml").read_text(encoding="utf-8")
+    blocks = list(_run_blocks(text))
+    assert blocks, "no run: blocks found"
+    offenders = [b for b in blocks if "${{" in b]
+    assert not offenders, offenders[0][:300]
