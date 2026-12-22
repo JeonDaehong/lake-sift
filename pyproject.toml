@@ -28,6 +28,7 @@ dependencies = [
 iceberg = ["pyiceberg>=0.7"]
 delta = ["deltalake>=0.17"]
 sql = ["sqlglot>=25"]
+postgres = ["psycopg[binary]>=3.1"]
 web = ["fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "python-multipart>=0.0.9"]
 dev = [
     "pytest>=8",
@@ -39,6 +40,9 @@ dev = [
     "jinja2>=3.1",
     "python-multipart>=0.0.9",
     "httpx>=0.27",
+    "hypothesis>=6.100",
+    "psycopg[binary]>=3.1",
+    "pgserver>=0.1.4",
 ]
 
 [project.scripts]
