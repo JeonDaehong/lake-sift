@@ -23,6 +23,8 @@ anything undetermined → ``unknown`` (2); only a fully verified match is ``same
 from __future__ import annotations
 
 import math
+import os
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -287,23 +289,41 @@ def _scan(sql: _SideSQL, buckets: int, distinct_keys: bool) -> dict[int, tuple[i
     return {int(b): (int(c), int(h), int(l), int(dk), int(nk or 0)) for b, c, h, l, dk, nk in rows}
 
 
-def _fetch(sql: _SideSQL, buckets: int, which: Sequence[int] | None, width: int) -> pa.Table:
-    rows = sql.side.run(sql.fetch_sql(buckets, which), scan=True)
+def _store() -> "duckdb.DuckDBPyConnection":
+    """Private DuckDB for T4; capped memory, spills to the temp directory."""
+    con = duckdb.connect()
+    con.execute("SET memory_limit = '1GB'")
+    con.execute("SET temp_directory = ?", [os.path.join(tempfile.gettempdir(), "lake-sift-spill")])
+    con.execute("SET preserve_insertion_order = false")
+    return con
+
+
+def _fetch(sql: _SideSQL, buckets: int, which: Sequence[int] | None, width: int,
+           store, table: str) -> int:
+    """Stream the canonical rows of the selected buckets into ``store.<table>``."""
     names = [f"__k{i}" for i in range(width)] + \
         [f"__c{i}" for i in range(len(sql.col_canon))] + ["__b"]
-    cols = list(zip(*rows)) if rows else [[] for _ in names]
-    arrays = [pa.array(list(c), type=pa.string()) for c in cols[:-1]]
-    arrays.append(pa.array([int(b) for b in cols[-1]], type=pa.int64()))
-    return pa.Table.from_arrays(arrays, names=names)
-
-
-def _compare_rows(lt: pa.Table, rt: pa.Table, nkey: int, col_names: Sequence[str],
-                  allow_duplicates: bool) -> list[DiffItem]:
-    """T4: join the fetched canonical rows by key in a private DuckDB."""
-    con = duckdb.connect()
+    cur = store.cursor()
     try:
-        con.register("lt", lt)
-        con.register("rt", rt)
+        cur.execute(f"CREATE OR REPLACE TABLE {table} ("
+                    + ", ".join(f"{c} VARCHAR" for c in names[:-1]) + ", __b BIGINT)")
+        total = 0
+        for rows in sql.side.stream(sql.fetch_sql(buckets, which)):
+            cols = list(zip(*rows))
+            arrays = [pa.array(c, type=pa.string()) for c in cols[:-1]]
+            arrays.append(pa.array([int(b) for b in cols[-1]], type=pa.int64()))
+            batch = pa.Table.from_arrays(arrays, names=names)  # noqa: F841 - read by DuckDB
+            cur.execute(f"INSERT INTO {table} SELECT * FROM batch")
+            total += len(rows)
+        return total
+    finally:
+        cur.close()
+
+
+def _compare_rows(con, nkey: int, col_names: Sequence[str],
+                  allow_duplicates: bool) -> list[DiffItem]:
+    """T4: join the fetched canonical rows (tables ``lt``/``rt`` in ``con``) by key."""
+    try:
         ks = [f"__k{i}" for i in range(nkey)]
         cs = [f"__c{i}" for i in range(len(col_names))]
         on = " AND ".join(f"l.{k} = r.{k}" for k in ks)
@@ -438,9 +458,11 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
             fetch_mode = "buckets"
             if len(differing) > opt.full_fetch_ratio * max(1, nonempty):
                 which, fetch_mode = None, "all"
-            lt, rt = _both(_fetch, (lsql, nb, which, len(key)), (rsql, nb, which, len(key)))
+            store = _store()
+            _both(_fetch, (lsql, nb, which, len(key), store, "lt"),
+                  (rsql, nb, which, len(key), store, "rt"))
             hook("fetched")
-            diffs = _compare_rows(lt, rt, len(key), col_names, opt.allow_duplicates)
+            diffs = _compare_rows(store, len(key), col_names, opt.allow_duplicates)
     finally:
         for s in (left, right):
             s.end_pass()
@@ -461,12 +483,13 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
             for s in (left, right):
                 s.begin_pass()
             try:
-                lt, rt = _both(_fetch, (lsql, nb, again_buckets, len(key)),
-                               (rsql, nb, again_buckets, len(key)))
+                store = _store()
+                _both(_fetch, (lsql, nb, again_buckets, len(key), store, "lt"),
+                      (rsql, nb, again_buckets, len(key), store, "rt"))
             finally:
                 for s in (left, right):
                     s.end_pass()
-            again = _compare_rows(lt, rt, len(key), col_names, opt.allow_duplicates)
+            again = _compare_rows(store, len(key), col_names, opt.allow_duplicates)
             again_ids: dict[tuple, int] = {}
             for d in again:
                 again_ids[d.identity] = again_ids.get(d.identity, 0) + 1

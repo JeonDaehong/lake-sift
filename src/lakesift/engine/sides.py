@@ -77,6 +77,18 @@ class Side:
     def _execute(self, sql: str, params: Sequence[Any]) -> list[tuple]:
         raise NotImplementedError
 
+    def stream(self, sql: str, *, batch_rows: int = 50_000, scan: bool = True):
+        """Yield the result in lists of at most ``batch_rows`` rows (bounded client memory)."""
+        self.metrics.queries += 1
+        if scan:
+            self.metrics.scans += 1
+        for batch in self._stream(sql, batch_rows):
+            self.metrics.rows_fetched += len(batch)
+            yield batch
+
+    def _stream(self, sql: str, batch_rows: int):
+        yield self._execute(sql, ())
+
     def close(self) -> None:
         pass
 
@@ -140,6 +152,16 @@ class DuckDBSide(Side):
         if self._cur is None:
             raise SideError("query outside a pass")
         return self._cur.execute(sql, list(params)).fetchall()
+
+    def _stream(self, sql: str, batch_rows: int):
+        if self._cur is None:
+            raise SideError("query outside a pass")
+        self._cur.execute(sql)
+        while True:
+            rows = self._cur.fetchmany(batch_rows)
+            if not rows:
+                return
+            yield rows
 
 
 def set_utc(cur) -> None:
@@ -243,6 +265,19 @@ class PostgresSide(Side):
         with self._conn.cursor() as cur:
             cur.execute(sql, list(params) if params else None)
             return cur.fetchall()
+
+    def _stream(self, sql: str, batch_rows: int):
+        if not self._in_pass:
+            raise SideError("query outside a pass")
+        # A named (server-side) cursor inside the pass's transaction streams the rows.
+        with self._conn.cursor(name="lakesift_fetch") as cur:
+            cur.itersize = batch_rows
+            cur.execute(sql)
+            while True:
+                rows = cur.fetchmany(batch_rows)
+                if not rows:
+                    return
+                yield rows
 
     def close(self) -> None:
         self._conn.close()
