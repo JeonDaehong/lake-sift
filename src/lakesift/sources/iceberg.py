@@ -109,8 +109,13 @@ class IcebergSource:
         """The Iceberg schema rows are read with: the resolved snapshot's own schema.
 
         Using the table's *current* schema for an older snapshot would hide every schema
-        change made since then (an added, dropped or re-added column).
+        change made since then (an added, dropped or re-added column). Mirrors PyIceberg's
+        scan: a pinned snapshot (id / ref / parent) is read with that snapshot's schema, an
+        unpinned scan with the table's current schema — even when the current snapshot
+        predates a metadata-only schema change.
         """
+        if self.snapshot_id is None and self.ref is None and not self.parent:
+            return self.table.schema()
         snap = self._resolved_snapshot()
         schema_id = getattr(snap, "schema_id", None) if snap is not None else None
         if schema_id is not None:
@@ -220,7 +225,7 @@ class IcebergSource:
                 "unfiltered source, or run the full diff."
             )
 
-        schema = self.table.schema()
+        schema = self._read_schema()
         types = {f.field_id: f.field_type for f in schema.fields}
         names = {f.field_id: f.name for f in schema.fields}
         specs = self.table.specs()
@@ -245,7 +250,16 @@ class IcebergSource:
 
         # Two sources over the same files still yield different rows if they project
         # different columns, so the projection discriminates a file's identity.
-        scope = ",".join(self.selected_fields)
+        # The read schema's field ids belong in the scope too: a file is read through them,
+        # so a column dropped and re-added under the same name and type (a new field id)
+        # makes the same file yield different rows (the new id has no data in it).
+        wanted = set(self.selected_fields)
+        read_fields = ",".join(
+            f"{f.field_id}:{f.name}:{f.field_type}"
+            for f in schema.fields
+            if "*" in wanted or f.name in wanted
+        )
+        scope = ",".join(self.selected_fields) + "|" + read_fields
 
         out: list[DataFileStats] = []
         for task in self._scan(("*",)).plan_files():

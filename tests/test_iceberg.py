@@ -177,3 +177,22 @@ def test_schema_only_between_snapshots_sees_the_snapshot_schema(tmp_path):
     t.append(pa.table({"id": pa.array([3], pa.int64()), "v": pa.array([30], pa.int64()), "extra": pa.array(["x"])}))
     res = schema_diff(IcebergSource(t, snapshot_id=s1), IcebergSource(t))
     assert [(c.column, c.kind) for c in res.schema_changes] == [("extra", "added")]
+
+
+def test_preview_is_not_identical_after_a_column_is_dropped_and_re_added(tmp_path):
+    # Before: the data file is shared by both snapshots and the schemas match by name and
+    # type, so preview called them "provably identical" (exit 0). But the re-added column is
+    # a new field id: the old file has no data for it, so every row now reads v = NULL.
+    from pyiceberg.types import LongType
+
+    from lakesift.preview import preview
+
+    t, s1 = _evolving(tmp_path)
+    with t.update_schema() as u:
+        u.delete_column("v")
+    with t.update_schema() as u:
+        u.add_column("v", LongType())
+    left, right = IcebergSource(t, snapshot_id=s1), IcebergSource(t)
+    with diff(left, right, key=["id"]) as r:
+        assert r.summary()["changed_cells"] == 2  # the real diff
+    assert not preview(left, right, key=["id"]).is_empty()
