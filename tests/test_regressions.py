@@ -69,3 +69,23 @@ def test_allow_duplicates_changed_value_in_duplicate_group(tmp_path):
         # unique keys keep the normal cell-level diff
         assert s["changed"] == 1
         assert [(c.key, c.old, c.new) for c in res.changed_cells] == [({"id": 3}, "b", "B")]
+
+
+# --- NULL in a key column is an error -----------------------------------------------------
+# Before: the key join used IS NOT DISTINCT FROM, so a NULL-key row on the left was paired
+# with an unrelated NULL-key row on the right and compared cell by cell.
+
+
+def test_null_key_is_an_error(tmp_path):
+    left = _src(tmp_path, "l", pa.table({"id": pa.array([None, 1], pa.int64()), "v": ["a", "b"]}))
+    right = _src(tmp_path, "r", pa.table({"id": pa.array([None, 1], pa.int64()), "v": ["a", "b"]}))
+    with pytest.raises(DiffError, match="NULL"):
+        diff(left, right, key=["id"])
+
+
+def test_null_in_one_part_of_composite_key_is_an_error(tmp_path):
+    t = pa.table({"a": [1, 1], "b": pa.array([None, 2], pa.int64()), "v": ["x", "y"]})
+    left = _src(tmp_path, "l", t)
+    right = _src(tmp_path, "r", pa.table({"a": [1], "b": [2], "v": ["y"]}))
+    with pytest.raises(DiffError, match="left.*NULL"):
+        diff(left, right, key=["a", "b"])

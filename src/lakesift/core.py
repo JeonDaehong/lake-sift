@@ -81,6 +81,12 @@ def _has_duplicate_keys(con, view: str, key: Sequence[str]) -> bool:
     return con.execute(sql).fetchone() is not None
 
 
+def _null_key_count(con, view: str, key: Sequence[str]) -> int:
+    """Rows whose key has a NULL in any key column."""
+    cond = " OR ".join(f"{_q(k)} IS NULL" for k in key)
+    return int(con.execute(f"SELECT count(*) FROM {view} WHERE {cond}").fetchone()[0])
+
+
 def _anti_join(select: str, outer: str, inner: str, on: str) -> str:
     """SQL selecting `outer` rows with no `on`-matching row in `inner` (the rows only
     on the `outer` side). Used for both the added/removed counts and their streamed rows."""
@@ -395,6 +401,17 @@ def diff(
             rrel = right.to_relation(con, columns=proj)
         lrel.create_view("l_all", replace=True)
         rrel.create_view("r_all", replace=True)
+
+        # --- NULL key ---
+        # A NULL key has no identity: pairing it with the other side's NULL-key row would
+        # compare two unrelated rows. Refuse instead of guessing (always, duplicates or not).
+        for view, label in (("l_all", "left"), ("r_all", "right")):
+            n_null = _null_key_count(con, view, key)
+            if n_null:
+                raise DiffError(
+                    f"{label} has {n_null} row(s) with NULL in key columns {key}; "
+                    "a NULL key cannot identify a row. Filter or fill them first."
+                )
 
         # --- duplicate key ---
         if allow_duplicates:

@@ -67,7 +67,7 @@ tracking that had to be enabled before the change you want to inspect.
 - **Row diff** — keys present only on one side (added / removed).
 - **Cell diff** — for shared keys, per-column `old → new` changes.
 - **Single & composite keys**, with duplicate-key detection. With `--allow-duplicates`, rows of a repeated key are compared as a multiset (a surplus row is reported as removed/added; such rows carry only the key and compared columns, and have no cell-level pairing).
-- **`NULL == NULL` treated as equal** (unlike default SQL semantics).
+- **`NULL == NULL` treated as equal** in compared columns (unlike default SQL semantics). A NULL in a *key* column is an error (exit 2): it cannot identify a row.
 - **Column scoping** — `--columns` (only these) / `--exclude` (skip these, e.g. `updated_at`).
 - **Schema-only mode** — `--schema-only` compares just the schemas (no key, no data read) as a pre-execution / contract gate.
 - **Predicted-schema diff** — `SqlSchemaSource` infers a SQL query's output schema (via SQLGlot) to gate a change *before it runs*.
@@ -722,7 +722,7 @@ design.
 |---|---|
 | `0` | Identical — no differences |
 | `1` | Differences found |
-| `2` | Error — comparison not possible (missing key, unreadable input, duplicate keys, …) |
+| `2` | Error — comparison not possible (missing key, NULL in a key column, unreadable input, duplicate keys, …) |
 
 ## Non-goals
 
