@@ -25,6 +25,18 @@ Mono), downloaded once from a pinned google/fonts commit into
 location). Colours live in `palette.py`; the two chart series colours were checked with a
 colour-vision-deficiency validator on both backgrounds.
 
+## Banner wording
+
+`make_banner.py` writes the "now" wording by default: it names Parquet, Iceberg and Delta
+and promises rows and cells only. A second wording, "See which rows differ, and why.", is
+kept for the day lake-sift explains why rows differ and reads more than those formats:
+
+```bash
+python make_banner.py --copy why
+```
+
+Change the README's bold tagline and the banner alt text in the same commit.
+
 ## When the new engine has results
 
 1. Append its runs to `bench/reladiff_baseline/results/results.jsonl` with

@@ -5,6 +5,7 @@ them.
 
     python docs/assets/scripts/make_banner.py
     # writes docs/assets/banner-{light,dark}.svg and the phone-width banner-compact-{light,dark}.svg
+    python docs/assets/scripts/make_banner.py --copy why   # wording for when "why" ships
 """
 
 from __future__ import annotations
@@ -17,8 +18,25 @@ from palette import DARK, LIGHT
 OUT = Path(__file__).resolve().parents[1]
 W, H = 1280, 470
 
-TAGLINE = ("Validate a migration in one command,", "not a pile of hand-written queries.")
-SUBLINE = "See which rows differ, and why."
+# Banner wording. "now" says only what ships today (Parquet, Iceberg and Delta; rows and
+# cells, no cause analysis). "why" is kept for the day lake-sift explains *why* rows differ
+# and reads more than lakehouse formats: `python make_banner.py --copy why`.
+COPY = {
+    "now": {
+        "tagline": ("Validate Parquet, Iceberg and Delta", "migrations in one command."),
+        "subline": "See exactly which rows and cells differ.",
+        "title": "lake-sift: validate Parquet, Iceberg and Delta migrations in one command. "
+        "See exactly which rows and cells differ.",
+    },
+    "why": {
+        "tagline": ("Validate a migration in one command,", "not a pile of hand-written queries."),
+        "subline": "See which rows differ, and why.",
+        "title": "lake-sift: validate a migration in one command. See which rows differ, and why.",
+    },
+}
+TAGLINE = COPY["now"]["tagline"]
+SUBLINE = COPY["now"]["subline"]
+TITLE = COPY["now"]["title"]
 FORMATS = ("Parquet", "Iceberg", "Delta")
 
 # Rows on each side: (id, state). None = no row with this key on that side.
@@ -146,7 +164,7 @@ def banner(c: dict, theme: str) -> str:
         p.append(text(body, ax + 40, yy, c["ink"], key="mono", size=16, weight=500))
     p.append(text("only these remain", bx + 170 - 16, 380, c["muted"], key="mono", size=13, anchor="end"))
 
-    title = "lake-sift: validate a migration in one command. See which rows differ, and why."
+    title = TITLE
     desc = (
         "Two tables, orders.parquet and delta:orders@12, pass through a sieve. Matching rows fade "
         "out; three rows are caught: id 3 changed, id 5 removed, id 8 added."
@@ -192,7 +210,7 @@ def banner_compact(c: dict) -> str:
         p.append(text(f, cx + 15, 497, c["muted"], key="mono", size=19, weight=500))
         cx += tw + 42
     p.append(text("today", cx + 4, 497, c["muted"], key="mono", size=17))
-    title = "lake-sift: validate a migration in one command. See which rows differ, and why."
+    title = TITLE
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {cw} {ch}" width="{cw}" height="{ch}" '
         f'role="img" aria-labelledby="t"><title id="t">{title}</title>' + "".join(p) + "</svg>\n"
@@ -200,6 +218,13 @@ def banner_compact(c: dict) -> str:
 
 
 def main() -> None:
+    import argparse
+
+    global TAGLINE, SUBLINE, TITLE
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--copy", choices=sorted(COPY), default="now", help="banner wording (default: now)")
+    copy = COPY[ap.parse_args().copy]
+    TAGLINE, SUBLINE, TITLE = copy["tagline"], copy["subline"], copy["title"]
     for theme, c in (("light", LIGHT), ("dark", DARK)):
         path = OUT / f"banner-{theme}.svg"
         path.write_text(banner(c, theme), encoding="utf-8")

@@ -78,6 +78,10 @@ def bars(c, col, rows, y, title, series, scenario, field, unit, vmax, fmt):
             fill = col.get(role, c["ink"])
             p.append(f'<rect x="{BAR_X}" y="{y}" width="{w:.1f}" height="{BAR_H}" rx="4" fill="{fill}"/>')
             p.append(text(fmt(v) + unit, BAR_X + w + 10, y + 15, c["ink"], key="mono", size=14, weight=600))
+            if field == "wall_s" and role == "s2":
+                # the fastest bar ran with no network in between; say so next to it
+                p.append(text(f"fastest here: same host, no network · {r['peak_rss_mb']:,.0f} MB peak",
+                              BAR_X + w + 70, y + 15, c["muted"], size=13))
         y += ROW
     return p, y
 

@@ -3,7 +3,7 @@
     <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/banner-compact-dark.svg">
     <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/banner-compact-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/banner-dark.svg">
-    <img alt="lake-sift: validate a migration in one command, not a pile of hand-written queries. See which rows differ, and why. Two tables pass through a sieve; matching rows fade out and only the changed, removed and added rows remain." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/banner-light.svg" width="100%">
+    <img alt="lake-sift: validate Parquet, Iceberg and Delta migrations in one command. See exactly which rows and cells differ. Two tables pass through a sieve; matching rows fade out and only the changed, removed and added rows remain." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/banner-light.svg" width="100%">
   </picture>
 </p>
 
@@ -15,8 +15,8 @@
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue.svg"></a>
 </p>
 
-**Validate a migration in one command, not a pile of hand-written queries.
-See which rows differ, and why.**
+**Validate Parquet, Iceberg and Delta migrations in one command, not a pile of
+hand-written queries. See exactly which rows and cells differ.**
 
 `lake-sift` compares two datasets row by row and cell by cell, on one machine, with no
 Spark, no warehouse and no framework. Today it reads **Parquet files, Iceberg snapshots
@@ -137,18 +137,24 @@ tracking that had to be enabled before the change you want to inspect.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/bench-dark.svg">
-    <img alt="Bar chart. Comparing two 10-million-row PostgreSQL tables: reladiff 0.6.0 with 8 threads took 11.2 s when identical, 15.1 s with 20 differing keys and 44.9 s with 1% scattered differences; pulling both tables into DuckDB and joining took 2.3, 2.3 and 2.4 s. The new lake-sift engine is not measured yet. Peak client memory in the 1% case: reladiff 248 MB, DuckDB pull 1,668 MB, lake-sift 0.6.0 on a Parquet export of the same data 3,839 MB." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/bench-light.svg" width="860">
+    <img alt="Bar chart. Comparing two 10-million-row PostgreSQL tables: reladiff 0.6.0 with 8 threads took 11.2 s when identical, 15.1 s with 20 differing keys and 44.9 s with 1% scattered differences; pulling both tables into DuckDB and joining was fastest at 2.3, 2.3 and 2.4 s, with the database and the client on the same machine so almost nothing crossed a network, and it held about 1,650 MB in memory. The new lake-sift engine is not measured yet. Peak client memory in the 1% case: reladiff 248 MB, DuckDB pull 1,668 MB, lake-sift 0.6.0 on a Parquet export of the same data 3,839 MB." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/bench-light.svg" width="860">
   </picture>
 </p>
 
 This is the baseline the next engine has to beat. **lake-sift does not read PostgreSQL
 yet**, so its new engine has an empty slot until it is measured on the same setup.
 
-| 10M rows per side | reladiff 0.6.0, 8 threads | Pull all + DuckDB join | lake-sift 0.6.0 | lake-sift new engine |
+> **The fastest column is "pull everything + DuckDB join", and that is not hidden here.**
+> It ran with PostgreSQL and the client on the same machine over a unix socket, so moving
+> all 20,000,000 rows cost almost no network time, and it held **1,649–1,668 MB** of memory
+> doing so. Across a real network the same pull has to move about 2.26 GB, roughly 18 s at
+> 1 Gbps (calculated, not measured).
+
+| 10M rows per side (time · peak client memory) | reladiff 0.6.0, 8 threads | Pull all + DuckDB join (same host, no network) | lake-sift 0.6.0 | lake-sift new engine |
 |---|---:|---:|---:|---:|
-| Identical | 11.2 s | 2.3 s | n/a (no PostgreSQL) | not measured yet |
-| 20 keys differ | 15.1 s | 2.3 s | n/a | not measured yet |
-| 1% differ, scattered | 44.9 s · 248 MB | 2.4 s · 1,668 MB | 5.5 s · **3,839 MB** on a Parquet export | not measured yet |
+| Identical | 11.2 s · 32 MB | **2.3 s** · 1,649 MB | n/a (no PostgreSQL) | not measured yet |
+| 20 keys differ | 15.1 s · 55 MB | **2.3 s** · 1,650 MB | n/a | not measured yet |
+| 1% differ, scattered | 44.9 s · 248 MB | **2.4 s** · 1,668 MB | 5.5 s · **3,839 MB** on a Parquet export | not measured yet |
 | Rows sent to the client, identical case | 208 | all 20,000,000 | n/a | not measured yet |
 <!-- new-engine: fill the last column from bench results with tool = "lake-sift-engine", then re-run docs/assets/scripts/make_charts.py -->
 
