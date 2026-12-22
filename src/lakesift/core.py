@@ -194,6 +194,67 @@ def _stream_cells(con, key: list[str], compare_cols: list[str], key_join: str, p
     return factory
 
 
+def _chain(*factories):
+    """Generator factory yielding every row of each factory in turn."""
+
+    def factory() -> Iterator[Any]:
+        for f in factories:
+            yield from f()
+
+    return factory
+
+
+# Internal column name for multiset counts; prefixed so it cannot collide with user columns.
+_N = "__lakesift_n"
+
+
+def _split_duplicate_keys(con, key: Sequence[str], proj: Sequence[str]) -> None:
+    """With duplicates allowed, route keys that repeat on either side to a multiset path.
+
+    Registers `l`/`r` (rows whose key is unique on *both* sides — compared cell by cell as
+    usual) and `lm`/`rm` (`proj` + multiplicity for rows of the repeated keys). A repeated
+    key has no well-defined cell pairing, so those rows are compared as multisets: a row
+    surplus on one side is a removal/addition, however the rows are ordered.
+    """
+    kcols = ", ".join(_q(k) for k in key)
+    on = " AND ".join(f"a.{_q(k)} IS NOT DISTINCT FROM d.{_q(k)}" for k in key)
+    pcols = ", ".join(_q(c) for c in proj)
+    con.execute(
+        f"CREATE OR REPLACE VIEW dupk AS "
+        f"SELECT {kcols} FROM l_all GROUP BY {kcols} HAVING count(*) > 1 "
+        f"UNION SELECT {kcols} FROM r_all GROUP BY {kcols} HAVING count(*) > 1"
+    )
+    for side in ("l", "r"):
+        con.execute(
+            f"CREATE OR REPLACE VIEW {side} AS "
+            f"SELECT a.* FROM {side}_all a ANTI JOIN dupk d ON {on}"
+        )
+        con.execute(
+            f"CREATE OR REPLACE VIEW {side}m AS "
+            f"SELECT {', '.join('a.' + _q(c) for c in proj)}, count(*) AS {_N} "
+            f"FROM {side}_all a SEMI JOIN dupk d ON {on} GROUP BY {pcols}"
+        )
+
+
+def _surplus_sql(outer: str, inner: str, proj: Sequence[str], select: str) -> str:
+    """Rows of multiset `outer` in excess of `inner`, repeated by the excess count.
+
+    `select` is `count`-mode (`"count"` -> total surplus) or row mode (anything else)."""
+    on = " AND ".join(f"o.{_q(c)} IS NOT DISTINCT FROM i.{_q(c)}" for c in proj)
+    ocols = ", ".join(f"o.{_q(c)}" for c in proj)
+    excess = (
+        f"SELECT {ocols}, o.{_N} - coalesce(i.{_N}, 0) AS __d "
+        f"FROM {outer} o LEFT JOIN {inner} i ON {on}"
+    )
+    if select == "count":
+        return f"SELECT coalesce(sum(__d), 0) FROM ({excess}) WHERE __d > 0"
+    cols = ", ".join(_q(c) for c in proj)
+    return (
+        f"SELECT {cols} FROM (SELECT *, unnest(range(__d)) AS __i "
+        f"FROM ({excess}) WHERE __d > 0)"
+    )
+
+
 def _change_stats(
     con, key_join: str, compare_cols: list[str], preds: dict[str, str]
 ) -> tuple[int, int, list[tuple[str, int]]]:
@@ -332,16 +393,21 @@ def diff(
             proj = key + compare_cols  # compare_cols excludes key, so no duplicates
             lrel = left.to_relation(con, columns=proj)
             rrel = right.to_relation(con, columns=proj)
-        lrel.create_view("l", replace=True)
-        rrel.create_view("r", replace=True)
+        lrel.create_view("l_all", replace=True)
+        rrel.create_view("r_all", replace=True)
 
         # --- duplicate key ---
-        if not allow_duplicates:
-            for view, label in (("l", "left"), ("r", "right")):
+        if allow_duplicates:
+            # Repeated keys go to a multiset comparison; unique keys stay cell-level.
+            _split_duplicate_keys(con, key, key + compare_cols)
+        else:
+            for view, label in (("l_all", "left"), ("r_all", "right")):
                 if _has_duplicate_keys(con, view, key):
                     raise DiffError(
                         f"{label} has duplicate keys. Use --allow-duplicates to bypass."
                     )
+            con.execute("CREATE OR REPLACE VIEW l AS SELECT * FROM l_all")
+            con.execute("CREATE OR REPLACE VIEW r AS SELECT * FROM r_all")
 
         key_join = " AND ".join(f"l.{_q(k)} IS NOT DISTINCT FROM r.{_q(k)}" for k in key)
 
@@ -359,14 +425,24 @@ def diff(
             con, key_join, compare_cols, preds
         )
 
-        removed_sql = _anti_join("l.*", "l", "r", key_join)
-        added_sql = _anti_join("r.*", "r", "l", key_join)
+        removed_rows = _stream_dicts(con, _anti_join("l.*", "l", "r", key_join))
+        added_rows = _stream_dicts(con, _anti_join("r.*", "r", "l", key_join))
+        if allow_duplicates:
+            proj = key + compare_cols
+            n_removed += con.execute(_surplus_sql("lm", "rm", proj, "count")).fetchone()[0]
+            n_added += con.execute(_surplus_sql("rm", "lm", proj, "count")).fetchone()[0]
+            removed_rows = _chain(
+                removed_rows, _stream_dicts(con, _surplus_sql("lm", "rm", proj, "rows"))
+            )
+            added_rows = _chain(
+                added_rows, _stream_dicts(con, _surplus_sql("rm", "lm", proj, "rows"))
+            )
 
         return DiffResult(
             key=key,
             schema_changes=schema_changes,
-            added=_stream_dicts(con, added_sql),
-            removed=_stream_dicts(con, removed_sql),
+            added=added_rows,
+            removed=removed_rows,
             changed_cells=_stream_cells(con, key, compare_cols, key_join, preds),
             changed_rows=changed_rows,
             changed_by_column=changed_by_column,

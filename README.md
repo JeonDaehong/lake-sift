@@ -66,7 +66,7 @@ tracking that had to be enabled before the change you want to inspect.
 - **Schema diff** — added / removed columns, type changes.
 - **Row diff** — keys present only on one side (added / removed).
 - **Cell diff** — for shared keys, per-column `old → new` changes.
-- **Single & composite keys**, with duplicate-key detection.
+- **Single & composite keys**, with duplicate-key detection. With `--allow-duplicates`, rows of a repeated key are compared as a multiset (a surplus row is reported as removed/added; such rows carry only the key and compared columns, and have no cell-level pairing).
 - **`NULL == NULL` treated as equal** (unlike default SQL semantics).
 - **Column scoping** — `--columns` (only these) / `--exclude` (skip these, e.g. `updated_at`).
 - **Schema-only mode** — `--schema-only` compares just the schemas (no key, no data read) as a pre-execution / contract gate.

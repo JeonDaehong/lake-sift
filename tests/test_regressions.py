@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 JeonDaehong
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for correctness bugs found in the 2026-12 audit.
+
+Each test was written to fail on the code before its fix. Grouped by bug; the commit that
+fixes a bug adds its tests here.
+"""
+
+from __future__ import annotations
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from lakesift import ParquetSource, diff
+from lakesift.core import DiffError
+
+
+def _src(tmp_path, name, table: pa.Table) -> ParquetSource:
+    path = tmp_path / f"{name}.parquet"
+    pq.write_table(table, path)
+    return ParquetSource(str(path))
+
+
+# --- --allow-duplicates must compare duplicate-key rows as multisets -------------------
+# Before: the check was only skipped, so the key join fanned out (N x M) and a row present
+# twice on one side and once on the other was reported as *identical* (exit 0).
+
+
+def test_allow_duplicates_detects_multiplicity_difference(tmp_path):
+    left = _src(tmp_path, "l", pa.table({"id": [1, 1, 2], "v": ["x", "x", "y"]}))
+    right = _src(tmp_path, "r", pa.table({"id": [1, 2], "v": ["x", "y"]}))
+    with diff(left, right, key=["id"], allow_duplicates=True) as res:
+        assert not res.is_empty()
+        assert res.summary()["removed"] == 1
+        assert list(res.removed) == [{"id": 1, "v": "x"}]
+        assert res.summary()["added"] == 0
+
+
+def test_allow_duplicates_same_multiset_in_other_order_is_empty(tmp_path):
+    left = _src(tmp_path, "l", pa.table({"id": [1, 1], "v": ["x", "y"]}))
+    right = _src(tmp_path, "r", pa.table({"id": [1, 1], "v": ["y", "x"]}))
+    with diff(left, right, key=["id"], allow_duplicates=True) as res:
+        assert res.is_empty(), res.summary()
+
+
+def test_allow_duplicates_changed_value_in_duplicate_group(tmp_path):
+    left = _src(tmp_path, "l", pa.table({"id": [1, 1, 2, 3], "v": ["x", "y", "a", "b"]}))
+    right = _src(tmp_path, "r", pa.table({"id": [1, 1, 2, 3], "v": ["x", "z", "a", "B"]}))
+    with diff(left, right, key=["id"], allow_duplicates=True) as res:
+        s = res.summary()
+        # the duplicate group shows as one removed + one added row (no cell pairing exists)
+        assert (s["removed"], s["added"]) == (1, 1)
+        assert list(res.removed) == [{"id": 1, "v": "y"}]
+        assert list(res.added) == [{"id": 1, "v": "z"}]
+        # unique keys keep the normal cell-level diff
+        assert s["changed"] == 1
+        assert [(c.key, c.old, c.new) for c in res.changed_cells] == [({"id": 3}, "b", "B")]

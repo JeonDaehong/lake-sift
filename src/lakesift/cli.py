@@ -211,7 +211,7 @@ def main(
     sql_dialect: str = typer.Option(
         "duckdb", "--sql-dialect", help="SQL dialect for a sql: operand (SQLGlot dialect name)."
     ),
-    allow_duplicates: bool = typer.Option(False, "--allow-duplicates", help="Allow duplicate keys"),
+    allow_duplicates: bool = typer.Option(False, "--allow-duplicates", help="Allow duplicate keys: rows of a repeated key are compared as a multiset (surplus rows reported as removed/added)"),
     tolerance: Optional[float] = typer.Option(
         None, "--tolerance", "-t", help="Numeric tolerance (equal when abs(l-r) <= tol)"
     ),
