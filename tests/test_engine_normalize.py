@@ -119,6 +119,29 @@ def test_duckdb_ns_floors_to_us():
     assert got == (n.canonical_text(-1, n.M_TS_US), n.canonical_text(-1, n.M_TS_NS))
 
 
+@pytest.mark.parametrize("ns", [-1, -500, -999, -1000, -1001, -1_500_000_001, 1, 999, 1001,
+                                -2_208_988_800_000_000_001, 1_704_067_200_123_456_789])
+def test_duckdb_ns_to_us_floors_for_every_duckdb_version(ns):
+    """DuckDB 1.5 truncates epoch_us(TIMESTAMP_NS) toward zero; the canonical rule is floor."""
+    con = duckdb.connect()
+    sql = DuckDBDialect().canon("x", n.TS_NS, n.M_TS_US)
+    got = con.execute(f"SELECT {sql} FROM (SELECT make_timestamp_ns(CAST(? AS BIGINT)) AS x)",
+                      [ns]).fetchone()[0]
+    assert got == str(ns // 1000)
+
+
+def test_ns_floor_decides_the_verdict_against_a_microsecond_side():
+    """-0.5 µs (ns side) vs 0 µs (µs side): floor gives -1 µs, so the rows differ."""
+    from lakesift.engine import DIFFERENT, DuckDBSide, EngineOptions, compare
+
+    con = duckdb.connect()
+    con.execute("CREATE TABLE l AS SELECT 1 AS id, make_timestamp_ns(-500) AS t")
+    con.execute("CREATE TABLE r AS SELECT 1 AS id, make_timestamp(0) AS t")
+    res = compare(DuckDBSide(con, "l"), DuckDBSide(con, "r"), ["id"], options=EngineOptions(recheck=False))
+    assert res.verdict == DIFFERENT
+    assert res.diffs[0].detail == (("t", "-1", "0"),)
+
+
 @settings(max_examples=300, deadline=None)
 @given(st.lists(st.floats(allow_nan=True, allow_infinity=True), min_size=1, max_size=40))
 def test_duckdb_random_doubles(values):

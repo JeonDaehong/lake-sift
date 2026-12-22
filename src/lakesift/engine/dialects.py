@@ -194,7 +194,13 @@ class DuckDBDialect(Dialect):
         return "CAST('-inf' AS DOUBLE)"
 
     def epoch_us(self, expr: str, family: str) -> str:
-        return f"epoch_us({expr})"  # floors TIMESTAMP_NS, matching the reference
+        if family == n.TS_NS:
+            # Floor to microseconds explicitly (the reference rule). epoch_us() on a
+            # TIMESTAMP_NS floors in DuckDB 2.0 but truncates toward zero in 1.5 and earlier,
+            # which moves pre-1970 values with a sub-microsecond part up by 1 µs.
+            ns = f"epoch_ns({expr})"
+            return f"(({ns} - ((({ns} % 1000) + 1000) % 1000)) // 1000)"
+        return f"epoch_us({expr})"
 
     def epoch_ns(self, expr: str) -> str:
         return f"epoch_ns({expr})"
