@@ -45,18 +45,22 @@ def _check(result, lrows, rrows, allow_duplicates=False):
 
 
 @settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(left=rows_st, right=rows_st, buckets=st.integers(1, 40))
-def test_engine_equals_brute_force(left, right, buckets):
+@given(left=rows_st, right=rows_st, buckets=st.integers(1, 40),
+       fingerprint=st.sampled_from(["native", "portable"]), text_key=st.booleans())
+def test_engine_equals_brute_force(left, right, buckets, fingerprint, text_key):
     con = duckdb.connect()
     lrows = [(k, *v) for k, v in sorted(left.items())]
     rrows = [(k, *v) for k, v in sorted(right.items())]
     _table(con, "l", lrows)
     _table(con, "r", rrows)
-    res = compare(DuckDBSide(con, "l"), DuckDBSide(con, "r"), ["id"],
-                  options=EngineOptions(buckets=buckets))
+    if text_key:  # exercise the hashed bucket path instead of key mod B
+        for t in ("l", "r"):
+            con.execute(f"ALTER TABLE {t} ALTER id TYPE VARCHAR")
+    opts = EngineOptions(buckets=buckets, fingerprint=fingerprint)
+    res = compare(DuckDBSide(con, "l"), DuckDBSide(con, "r"), ["id"], options=opts)
+    assert res.fingerprint == fingerprint
     _check(res, lrows, rrows)
-    swapped = compare(DuckDBSide(con, "r"), DuckDBSide(con, "l"), ["id"],
-                      options=EngineOptions(buckets=buckets))
+    swapped = compare(DuckDBSide(con, "r"), DuckDBSide(con, "l"), ["id"], options=opts)
     assert sorted(d.key for d in swapped.of_kind("added")) == sorted(d.key for d in res.of_kind("removed"))
     assert sorted(d.key for d in swapped.of_kind("removed")) == sorted(d.key for d in res.of_kind("added"))
 
@@ -364,3 +368,24 @@ def test_postgres_snapshot_holds_while_another_session_writes(pg_uri):
     # Pass 1 (one snapshot) saw 'first'; the recheck saw 'third': still moving -> unknown.
     assert res.verdict == UNKNOWN
     assert [d.detail for d in res.undetermined] == [(("s", "first", "<null>"),)]
+
+
+def test_postgres_to_postgres_native_fingerprint(pg_uri):
+    import psycopg
+
+    rows = list(_mixed_rows(300))
+    _load_both(pg_uri, rows)
+    with psycopg.connect(pg_uri, autocommit=True) as pc:
+        pc.execute("DROP TABLE IF EXISTS mixed2")
+        pc.execute("CREATE TABLE mixed2 AS SELECT * FROM mixed")
+        pc.execute("ALTER TABLE mixed2 ALTER n TYPE numeric(30,10)")  # same values, other scale
+        pc.execute("UPDATE mixed2 SET f = f + 1e-12 WHERE id = 9")
+        pc.execute("DELETE FROM mixed2 WHERE id = 10")
+    l, r = PostgresSide(pg_uri, "mixed"), PostgresSide(pg_uri, "mixed2")
+    try:
+        res = compare(l, r, ["id"], options=EngineOptions(bucket_rows=30, recheck=False))
+    finally:
+        l.close(); r.close()
+    assert res.fingerprint == "native"
+    assert [(d.kind, d.key) for d in res.diffs] == [("removed", ("10",)), ("changed", ("9",))]
+    assert res.fetch_mode == "all"  # the scale change makes every bucket look different; T4 decides

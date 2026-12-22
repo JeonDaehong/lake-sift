@@ -41,6 +41,26 @@ class Dialect:
     def is_nan(self, x: str) -> str:  # pragma: no cover - abstract
         raise NotImplementedError
 
+    # -- fingerprints: a 64-bit value split into two unsigned 32-bit halves ---------------------
+    supports_native = False
+
+    def hex64(self, hex_expr: str) -> str:  # pragma: no cover - abstract
+        """The first 16 hex digits of ``hex_expr`` as a **signed** 64-bit integer (two's
+        complement), identical on every engine. Summed per bucket into an exact wide integer
+        (Postgres numeric, DuckDB HUGEINT; Redshift/Databricks would need DECIMAL(38,0))."""
+        raise NotImplementedError
+
+    def hi32(self, v: str) -> str:
+        return f"(({v} >> 32) & 4294967295)"
+
+    def lo32(self, v: str) -> str:
+        return f"({v} & 4294967295)"
+
+    def native_hash(self, cols: Sequence[tuple[str, str]], seed: int) -> str:  # pragma: no cover
+        """64-bit hash of the row's values in this engine's own exact text; ``cols`` are
+        ``(sql, family)`` pairs. Must give different values different input (no ambiguity)."""
+        raise NotImplementedError
+
     def pos_inf(self) -> str:  # pragma: no cover - abstract
         raise NotImplementedError
 
@@ -149,6 +169,24 @@ class DuckDBDialect(Dialect):
     def is_nan(self, x: str) -> str:
         return f"isnan({x})"
 
+    supports_native = True
+
+    def hex64(self, hex_expr: str) -> str:
+        u = f"CAST(CAST(('0x' || substr({hex_expr}, 1, 16)) AS UBIGINT) AS HUGEINT)"
+        return f"({u} - CASE WHEN {u} >= 9223372036854775808 THEN 18446744073709551616 ELSE 0 END)"
+
+    def hi32(self, v: str) -> str:
+        return f"CAST(({v} >> 32) AS BIGINT)"
+
+    def lo32(self, v: str) -> str:
+        return f"CAST(({v} & 4294967295) AS BIGINT)"
+
+    def native_hash(self, cols: Sequence[tuple[str, str]], seed: int) -> str:
+        # hash() takes the typed values directly (64-bit UBIGINT); stable within one DuckDB
+        # build, and both sides of a DuckDB-to-DuckDB comparison run in the same process.
+        vals = ", ".join(c for c, _ in cols)
+        return f"hash({vals}{', ' + str(int(seed)) if seed else ''})"
+
     def pos_inf(self) -> str:
         return "CAST('inf' AS DOUBLE)"
 
@@ -208,6 +246,20 @@ class PostgresDialect(Dialect):
     def is_nan(self, x: str) -> str:
         return f"{x} = 'NaN'::double precision"
 
+    supports_native = True
+
+    def hex64(self, hex_expr: str) -> str:
+        return f"CAST(CAST(('x' || substr({hex_expr}, 1, 16)) AS bit(64)) AS BIGINT)"
+
+    def native_hash(self, cols: Sequence[tuple[str, str]], seed: int) -> str:
+        # Unambiguous and ~3x cheaper than ROW(...)::text: text values are quoted with escaping
+        # (quote_nullable: NULL -> NULL, 'NULL' -> 'NULL' quoted), other supported types print
+        # without commas and never as 'N', so 'N' marks their NULL. Floats print as shortest
+        # round-trip text, so different doubles never share a text.
+        parts = [f"quote_nullable({c})" if fam == n.TEXT else f"coalesce(CAST({c} AS TEXT), 'N')"
+                 for c, fam in cols]
+        return f"hashtextextended(concat_ws(',', {', '.join(parts)}), {int(seed)})"
+
     def pos_inf(self) -> str:
         return "'Infinity'::double precision"
 
@@ -219,6 +271,12 @@ class PostgresDialect(Dialect):
 
     def blob_hex(self, expr: str) -> str:
         return f"encode({expr}, 'hex')"
+
+    def canon(self, col: str, family: str, mode: str) -> str:
+        if mode == n.M_EXACT and family == n.DECIMAL:
+            # trim_scale (PG 13+) drops trailing zeros in one call; numeric has no negative zero.
+            return f"CAST(trim_scale({col}) AS TEXT)"
+        return super().canon(col, family, mode)
 
     def float_e17(self, x: str) -> str:
         return f"ltrim(to_char({x}, '9.9999999999999999EEEE'))"

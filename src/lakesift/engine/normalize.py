@@ -241,6 +241,12 @@ def hi_lo(hex_digest: str) -> tuple[int, int]:
     return int(hex_digest[0:8], 16), int(hex_digest[8:16], 16)
 
 
+def signed64(hex_digest: str) -> int:
+    """The first 64 bits of a hex digest as a signed (two's complement) integer."""
+    v = int(hex_digest[0:16], 16)
+    return v - (1 << 64) if v >= (1 << 63) else v
+
+
 def bucket_of(key_text: str, buckets: int) -> int:
     return int(md5_hex(key_text)[0:8], 16) % buckets
 

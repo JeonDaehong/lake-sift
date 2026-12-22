@@ -154,7 +154,8 @@ class PostgresSide(Side):
     """A Postgres table or view, read in ``READ ONLY`` transactions with the session in UTC."""
 
     def __init__(self, dsn: str, table: str, *, schema: str = "public", snapshot: bool = True,
-                 label: str | None = None, connect_timeout: int = 10) -> None:
+                 label: str | None = None, connect_timeout: int = 10,
+                 parallel_workers: int | None = None) -> None:
         super().__init__()
         try:
             import psycopg  # noqa: F401
@@ -173,6 +174,10 @@ class PostgresSide(Side):
         with self._conn.cursor() as cur:
             set_utc(cur)
             cur.execute("SET extra_float_digits = 1")
+            if parallel_workers is not None:
+                # Per-session planner setting; lets the bucket scan run as a parallel query.
+                cur.execute("SELECT set_config('max_parallel_workers_per_gather', %s, false)",
+                            (str(int(parallel_workers)),))
             cur.execute("SELECT current_setting('server_version_num')::int, "
                         "current_setting('server_encoding')")
             version, encoding = cur.fetchone()
@@ -212,8 +217,11 @@ class PostgresSide(Side):
         est = float(row[0]) if row else -1
         if est >= 0:
             return int(est)
-        # Never analyzed: count, which is a full scan.
-        return int(self.run(f"SELECT count(*) FROM {self._from}", scan=True)[0][0])
+        # Never analyzed: count, which is a full scan (outside any pass; only sizes the buckets).
+        self.metrics.scans += 1
+        with self._conn.cursor() as cur:
+            cur.execute(f"SELECT count(*) FROM {self._from}")
+            return int(cur.fetchone()[0])
 
     def begin_pass(self) -> None:
         with self._conn.cursor() as cur:

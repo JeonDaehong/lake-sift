@@ -53,6 +53,9 @@ class EngineOptions:
     # key is checked for duplicates only in the rows fetched from differing buckets. That never
     # turns a difference into "same": the bucket sums compare the whole multiset of rows.
     verify_key_unique: bool = False
+    # "auto": native engine text + 64-bit hash when both sides are the same engine, else the
+    # portable md5 of the canonical text. "portable" forces the cross-engine form.
+    fingerprint: str = "auto"
     recheck: bool | None = None  # None: recheck when either side is live
     recheck_delay: float = 0.0
     recheck_rounds: int = 1
@@ -87,6 +90,7 @@ class EngineResult:
     undetermined: list[DiffItem]
     rechecks: int
     key_uniqueness: str
+    fingerprint: str
     pinned: dict[str, bool]
     metrics: dict[str, dict[str, Any]]
     collision_bound: float
@@ -136,6 +140,7 @@ class EngineResult:
             "in_flight": [item(d) for d in self.transient],
             "rechecks": self.rechecks,
             "key_uniqueness": self.key_uniqueness,
+            "fingerprint": self.fingerprint,
             "pinned": self.pinned,
             "metrics": self.metrics,
             "collision_bound": self.collision_bound,
@@ -147,13 +152,36 @@ class EngineResult:
 # ---------------------------------------------------------------------------------------------
 
 
+_P = 2147483647  # 2^31 - 1, prime
+_MULT = 1103515245
+
+
+def int_key_bucket(k: int, buckets: int) -> int:
+    """Reference for the integer-key bucket expression (tests, benchmarks)."""
+    return (((k % _P) * _MULT) % _P) % buckets
+
+
 class _SideSQL:
-    """The SQL one side runs, generated from the column plans."""
+    """The SQL one side runs, generated from the column plans.
+
+    Two fingerprint strategies for the T3 scan; both must map different rows to different
+    fingerprints (correctness) and should map equal rows to equal fingerprints (else only extra
+    drill-down, never a wrong verdict, because T4 compares the portable canonical values exactly):
+
+    * ``portable`` (sides on different engines): md5 over the length-prefixed canonical text of
+      :mod:`lakesift.engine.normalize`, identical bytes on every engine.
+    * ``native`` (both sides on the same engine): the engine's own exact text of the row
+      (Postgres ``ROW(...)::text``; shortest round-trip floats, so different doubles never print
+      the same) hashed with the engine's 64-bit hash. 2-4x cheaper; equal values printed with a
+      different scale (``1.10`` vs ``1.1``) only cost a drill-down.
+
+    A single integer key (on both sides) is bucketed by a multiplicative mix mod B — no hashing.
+    """
 
     def __init__(self, side: Side, key: Sequence[str], key_plans: Sequence[n.ColumnPlan],
-                 col_plans: Sequence[n.ColumnPlan], left: bool) -> None:
+                 col_plans: Sequence[n.ColumnPlan], left: bool, strategy: str) -> None:
         d = side.dialect
-        self.side, self.d = side, d
+        self.side, self.d, self.strategy = side, d, strategy
 
         def canon(plan: n.ColumnPlan) -> str:
             fam = plan.left_family if left else plan.right_family
@@ -166,30 +194,53 @@ class _SideSQL:
         self.row_text = d.concat([d.field(c) for c in self.col_canon])
         self.null_key = " OR ".join(f"{d.quote(k)} IS NULL" for k in key)
         self.fence = " OFFSET 0" if d.name == "postgres" else ""
+        self.int_key = (len(key_plans) == 1 and key_plans[0].left_family == n.INT
+                        and key_plans[0].right_family == n.INT)
+        fam = (lambda p: p.left_family) if left else (lambda p: p.right_family)
+        self.key_cols = [d.quote(k) for k in key]
+        self.key_typed = [(d.quote(p.name), fam(p)) for p in key_plans]
+        self.all_typed = self.key_typed + [(d.quote(p.name), fam(p)) for p in col_plans]
 
-    def bucket_expr(self, kh: str, buckets: int) -> str:
-        return f"({self.d.hex32(kh, 1)} % {int(buckets)})"
+    def bucket_expr(self, buckets: int) -> str:
+        """Bucket of a raw source row (same function on both sides)."""
+        b = int(buckets)
+        if self.int_key:
+            # Multiplicative mix so stepped keys (multiples of B, of 1000, ...) still spread.
+            # Every intermediate fits in a signed 64-bit integer on every engine.
+            k = self.key_cols[0]
+            m = f"((CAST({k} AS BIGINT) % {_P} + {_P}) % {_P})"
+            return f"coalesce((({m} * {_MULT}) % {_P}) % {b}, 0)"
+        if self.strategy == "native":
+            return f"((({self.d.native_hash(self.key_typed, 1)}) % {b} + {b}) % {b})"
+        return f"({self.d.hex32('md5(' + self.key_text + ')', 1)} % {b})"
 
     def scan_sql(self, buckets: int, distinct_keys: bool) -> str:
         d, src = self.d, self.side.source_sql()
-        l1 = (f"SELECT {self.key_text} AS __ks, {self.row_text} AS __rs, "
-              f"CASE WHEN {self.null_key} THEN 1 ELSE 0 END AS __nk FROM {src}{self.fence}")
-        l2 = f"SELECT md5(__ks) AS __kh, md5(__ks || __rs) AS __rh, __nk FROM ({l1}) l1{self.fence}"
-        l3 = (f"SELECT {self.bucket_expr('__kh', buckets)} AS __b, {d.hex32('__rh', 1)} AS __hi, "
-              f"{d.hex32('__rh', 9)} AS __lo, __kh, __nk FROM ({l2}) l2")
-        dk = "count(DISTINCT __kh)" if distinct_keys else "count(*)"
-        return (f"SELECT __b, count(*), sum(__hi), sum(__lo), {dk}, sum(__nk) "
-                f"FROM ({l3}) l3 GROUP BY __b")
+        nk = f"CASE WHEN {self.null_key} THEN 1 ELSE 0 END"
+        if self.strategy == "native":
+            # One reference to the hash and no optimization fence, so the engine can run this as
+            # a parallel aggregate. sum() of 64-bit values is exact (numeric / HUGEINT).
+            l1 = (f"SELECT {self.bucket_expr(buckets)} AS __b, "
+                  f"{d.native_hash(self.all_typed, 0)} AS __h, "
+                  f"{d.native_hash(self.key_typed, 2)} AS __kt, {nk} AS __nk FROM {src}")
+            dk = "count(DISTINCT __kt)" if distinct_keys else "count(*)"
+            return (f"SELECT __b, count(*), sum(__h), 0, {dk}, sum(__nk) FROM ({l1}) l1 GROUP BY __b")
+        # Portable: md5 of the canonical text, first 64 bits as a signed integer. The canonical
+        # text is costly, so it is computed once below a fence (measured faster than letting
+        # Postgres parallelize a plan that evaluates it twice).
+        l0 = (f"SELECT {self.bucket_expr(buckets)} AS __b, md5({self.key_text} || {self.row_text}) "
+              f"AS __rh, {self.key_text} AS __kt, {nk} AS __nk FROM {src}{self.fence}")
+        l1 = f"SELECT __b, {d.hex64('__rh')} AS __h, __kt, __nk FROM ({l0}) l0"
+        dk = "count(DISTINCT __kt)" if distinct_keys else "count(*)"
+        return f"SELECT __b, count(*), sum(__h), 0, {dk}, sum(__nk) FROM ({l1}) l1 GROUP BY __b"
 
     def fetch_sql(self, buckets: int, which: Sequence[int] | None) -> str:
+        """Canonical rows of the selected buckets; the bucket filter runs before canonicalizing."""
         src = self.side.source_sql()
         cols = [f"{c} AS __k{i}" for i, c in enumerate(self.key_canon)]
         cols += [f"{c} AS __c{i}" for i, c in enumerate(self.col_canon)]
-        names = [f"__k{i}" for i in range(len(self.key_canon))]
-        names += [f"__c{i}" for i in range(len(self.col_canon))]
-        l1 = f"SELECT {', '.join(cols)}, md5({self.key_text}) AS __kh FROM {src}{self.fence}"
-        l2 = f"SELECT {', '.join(names)}, {self.bucket_expr('__kh', buckets)} AS __b FROM ({l1}) l1"
-        sql = f"SELECT * FROM ({l2}) l2"
+        inner = f"SELECT *, {self.bucket_expr(buckets)} AS __b FROM {src}"
+        sql = f"SELECT {', '.join(cols)}, __b FROM ({inner}) s"
         if which is not None:
             # Bucket numbers are ints the engine computed; never user input.
             sql += f" WHERE __b IN ({', '.join(str(int(b)) for b in sorted(which))})"
@@ -340,8 +391,12 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
         raise EngineError("the bucket engine needs a key")
     t0 = time.time()
     key_plans, col_plans, only_left, only_right = _plans(left, right, key, columns, exclude)
-    lsql = _SideSQL(left, key, key_plans, col_plans, left=True)
-    rsql = _SideSQL(right, key, key_plans, col_plans, left=False)
+    strategy = opt.fingerprint
+    if strategy == "auto":
+        strategy = ("native" if left.dialect.name == right.dialect.name
+                    and left.dialect.supports_native else "portable")
+    lsql = _SideSQL(left, key, key_plans, col_plans, left=True, strategy=strategy)
+    rsql = _SideSQL(right, key, key_plans, col_plans, left=False, strategy=strategy)
     col_names = [p.name for p in col_plans]
 
     if opt.buckets:
@@ -446,6 +501,7 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
         only_right_columns=only_right, rows_left=rows_l, rows_right=rows_r, buckets=nb,
         differing_buckets=len(differing), fetch_mode=fetch_mode, diffs=confirmed,
         transient=transient, undetermined=undetermined, rechecks=rechecks,
+        fingerprint=strategy,
         key_uniqueness=("verified on all rows" if opt.verify_key_unique
                         else "checked in the differing buckets only"),
         pinned={"left": left.snapshot, "right": right.snapshot},

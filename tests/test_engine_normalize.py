@@ -224,3 +224,12 @@ def test_postgres_md5_bits_match(pg):
 def test_postgres_random_doubles(pg, values):
     got = [g[0] for g in _pg_canon(pg, "double precision", values, n.FLOAT, n.M_FLOAT)]
     assert got == [n.canon_float(v) for v in values]
+
+
+@pytest.mark.parametrize("text", ["4:abcd1:N", "", "é", "x" * 100])
+def test_signed64_matches_on_both_engines(pg, text):
+    want = n.signed64(n.md5_hex(text))
+    duck = duckdb.connect().execute(f"SELECT {DuckDBDialect().hex64('md5(x)')} FROM (SELECT ? AS x)",
+                                    [text]).fetchone()[0]
+    pgv = pg.execute(f"SELECT {PostgresDialect().hex64('md5(%s)')}", (text,)).fetchone()[0]
+    assert int(duck) == int(pgv) == want
