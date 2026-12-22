@@ -125,12 +125,10 @@
     ]
   },
   "tests": {
-    "summary": "1 failed, 236 passed, 1 warning in 80.65s (0:01:20)",
-    "failed": 1,
-    "passed": 236,
-    "failed_tests": [
-      "tests/test_engine_normalize.py::test_duckdb_ns_floors_to_us"
-    ],
-    "seconds": 81.9
+    "summary": "250 passed, 1 warning in 87.00s (0:01:27)",
+    "passed": 250,
+    "failed_tests": [],
+    "seconds": 88.2,
+    "commit": "e966a34"
   }
 }
