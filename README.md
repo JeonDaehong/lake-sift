@@ -24,6 +24,11 @@ and Delta versions**, in any mix. It prints the rows that exist on one side only
 rows that exist on both, every cell that changed with its old and new value. The exit
 code (`0` same, `1` differs, `2` could not compare) makes it a CI gate.
 
+> **This README follows `main`.** The latest release on PyPI is 0.6.0. Parts marked
+> *(main only)* and everything in the [unreleased section of the CHANGELOG](https://github.com/JeonDaehong/lake-sift/blob/main/CHANGELOG.md)
+> are not in it yet, and the numbers and screens on this page were made with `main`.
+> To try them now: `pip install "lake-sift[web] @ git+https://github.com/JeonDaehong/lake-sift.git@main"`
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/cards-dark.svg">
@@ -31,7 +36,7 @@ code (`0` same, `1` differs, `2` could not compare) makes it a CI gate.
   </picture>
 </p>
 <p align="center"><sub>
-  Measured on one desktop PC, no network: AMD Ryzen 5 5600X 6-Core Processor (12 threads), 32 GB RAM, NVMe SSD, Windows 11, Python 3.10.11, DuckDB 1.5.6, PyArrow 25.0.1, lake-sift 0.6.1 at commit <code>b71898d</code>, 2026-12-22. <b>1M rows</b>: two Parquet files, 5 columns, 0.1% of rows changed, median of 3 runs of the whole <code>lake-sift a.parquet b.parquet -k order_id</code> process, start-up included. <b>--preview</b>: a 5,000,000-row Iceberg table (local SQLite catalog, 10 appends), previewing the last append of 500,000 rows; bytes the process read from disk while the command ran, after imports. <b>Tests</b>: the full <code>pytest</code> suite at commit <code>e966a34</code>, 250 passed, 0 failed. Reproduce: <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/measure_local.py"><code>measure_local.py</code></a>. Slower and memory-hungry cases are in <a href="#benchmarks">Benchmarks</a>.
+  Measured on one desktop PC, no network: AMD Ryzen 5 5600X 6-Core Processor (12 threads), 32 GB RAM, NVMe SSD, Windows 11, Python 3.10.11, DuckDB 1.5.6, PyArrow 25.0.1, lake-sift 0.6.1 at commit <code>677f9d6</code>, 2026-12-22. <b>1M rows</b>: two Parquet files, 5 columns, 0.1% of rows changed, median of 3 runs of the whole <code>lake-sift a.parquet b.parquet -k order_id</code> process, start-up included. <b>--preview</b>: a 5,000,000-row Iceberg table (local SQLite catalog, 10 appends), previewing the last append of 500,000 rows; bytes the process read from disk while the command ran, after imports. <b>Tests</b>: the full <code>pytest</code> suite at commit <code>7dd031f</code>, 250 passed, 0 failed. Reproduce: <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/measure_local.py"><code>measure_local.py</code></a>. Slower and memory-hungry cases are in <a href="#benchmarks">Benchmarks</a>.
 </sub></p>
 
 <p align="center">
@@ -49,6 +54,8 @@ code (`0` same, `1` differs, `2` could not compare) makes it a CI gate.
 `pip install "lake-sift[web]"` and `lake-sift web` give you a local page that keeps every
 comparison: start one from a form, see each table's history as a colour strip, and open a
 run to see which columns changed and example rows with the old and new value.
+*(main only: the grid, the history strips, this run page and the theme switch are not in
+0.6.0 on PyPI yet; install from git as shown above to use them.)*
 
 <p align="center">
   <picture>
@@ -70,7 +77,7 @@ run to see which columns changed and example rows with the old and new value.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-dark.png">
-    <img alt="A single run in the lake-sift web UI: orders.parquet against delta:lake/orders@0 differs. Tiles show 0 added, 1,204 removed, 37 rows and 37 cells changed. A bar shows all 37 changed cells are in the amount column, and example cards show each key with the old amount struck through and the new one, such as 113.06 to 113.05." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-light.png" width="100%">
+    <img alt="A single run in the lake-sift web UI: orders.parquet against delta:lake/orders@0 differs. Tiles show 0 added, 1,204 removed, 37 rows and 37 cells changed. A bar shows all 37 changed cells are in the amount column, and example cards show each key with the old amount struck through and the new one, such as 339.32 to 339.31." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-light.png" width="100%">
   </picture>
 </p>
 
@@ -138,7 +145,8 @@ Iceberg and Delta need an extra: `pip install "lake-sift[iceberg]"` or `"lake-si
   columns that always differ (load timestamps, audit columns).
 - **Compare in SQL.** The comparison is DuckDB SQL. `NULL` equals `NULL` in value
   columns, a `NULL` or duplicate key is an error instead of a silent mismatch, and
-  timestamps are compared in UTC whatever the machine's time zone.
+  timestamps are compared in UTC whatever the machine's time zone *(main only: the `NULL`
+  key error and the UTC rule)*.
 - **Answer at the cell.** A changed row is reported as `~ [key] column: old → new`, not
   just "row hash differs".
 
@@ -251,7 +259,7 @@ network in the way.
 | 10,000,000 | 6.50 s | 1,924 MB | memory grows with rows: about 202 bytes per row per side at this size |
 | 1,000,000, Parquet vs **Delta** | 1.27 s | 313 MB | the Delta side is read through delta-rs into Arrow |
 
-- **Setup.** AMD Ryzen 5 5600X 6-Core Processor (12 threads), 32 GB RAM, NVMe SSD, Windows 11, Python 3.10.11, DuckDB 1.5.6, PyArrow 25.0.1, lake-sift 0.6.1 at commit `b71898d`, 2026-12-22. Two generated tables per size (`order_id`, `customer_id`, `status`, `amount`, `created_at`), 0.1% of `amount` values changed. Each number is the median of 3 fresh processes of the CLI; peak memory is the process's peak working set. The 10M-row split runs the same diff through the Python API: imports 0.30 s, `diff()` with counts 3.54 s, fetching and printing the changed rows 2.19 s.
+- **Setup.** AMD Ryzen 5 5600X 6-Core Processor (12 threads), 32 GB RAM, NVMe SSD, Windows 11, Python 3.10.11, DuckDB 1.5.6, PyArrow 25.0.1, lake-sift 0.6.1 at commit `677f9d6`, 2026-12-22. Two generated tables per size (`order_id`, `customer_id`, `status`, `amount`, `created_at`), 0.1% of `amount` values changed. Each number is the median of 3 fresh processes of the CLI; peak memory is the process's peak working set. The 10M-row split runs the same diff through the Python API: imports 0.30 s, `diff()` with counts 3.54 s, fetching and printing the changed rows 2.19 s.
 - **Reproduce.** [`measure_local.py`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/measure_local.py) writes every number to
   [`local-measurements.json`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/data/local-measurements.json);
   [`make_cards.py`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/make_cards.py) draws the cards and this chart from that file only.
@@ -273,7 +281,8 @@ Use something else, or wait for the [Roadmap](#roadmap), when:
   a Delta version). A moving branch such as `@main` shows rows written in between as
   differences; there is no re-check of in-flight rows yet.
 - **There is no usable key.** A key is required, a `NULL` key is an error, and duplicate
-  keys need `--allow-duplicates` (multiset comparison, no cell-level pairing).
+  keys need `--allow-duplicates` (multiset comparison, no cell-level pairing; both
+  *main only*).
 - **You want `--preview` on Delta.** The metadata-only preview is Iceberg only.
 - **You want monitoring, scheduling or data-quality rules.** lake-sift only diffs. Call it
   from Airflow, Dagster or CI.
@@ -310,9 +319,9 @@ Later:
 - **Schema diff** — added / removed columns, type changes.
 - **Row diff** — keys present only on one side (added / removed).
 - **Cell diff** — for shared keys, per-column `old → new` changes.
-- **Single & composite keys**, with duplicate-key detection. With `--allow-duplicates`, rows of a repeated key are compared as a multiset (a surplus row is reported as removed/added; such rows carry only the key and compared columns, and have no cell-level pairing).
-- **`NULL == NULL` treated as equal** in compared columns (unlike default SQL semantics). A NULL in a *key* column is an error (exit 2): it cannot identify a row.
-- **Time-zone independent** — comparisons run with the session zone pinned to UTC, so a naive `TIMESTAMP` is read as UTC and `TIMESTAMPTZ` values are reported in UTC, whatever the host's zone.
+- **Single & composite keys**, with duplicate-key detection. With `--allow-duplicates` *(main only)*, rows of a repeated key are compared as a multiset (a surplus row is reported as removed/added; such rows carry only the key and compared columns, and have no cell-level pairing).
+- **`NULL == NULL` treated as equal** in compared columns (unlike default SQL semantics). A NULL in a *key* column is an error (exit 2): it cannot identify a row *(main only)*.
+- **Time-zone independent** *(main only)* — comparisons run with the session zone pinned to UTC, so a naive `TIMESTAMP` is read as UTC and `TIMESTAMPTZ` values are reported in UTC, whatever the host's zone.
 - **Column scoping** — `--columns` (only these) / `--exclude` (skip these, e.g. `updated_at`).
 - **Schema-only mode** — `--schema-only` compares just the schemas (no key, no data read) as a pre-execution / contract gate.
 - **Predicted-schema diff** — `SqlSchemaSource` infers a SQL query's output schema (via SQLGlot) to gate a change *before it runs*.
@@ -320,7 +329,7 @@ Later:
 - **Job auditing** — `audit(table, key=[...])` wraps a Python job and diffs the Iceberg table before vs after, isolating exactly what the job did (`@^` does the same for jobs you don't control).
 - **Output modes** — human-readable color, machine-readable JSON, a Markdown report (for PR comments / CI step summaries), or summary-only.
 - **CI-friendly exit codes** — `0` equal, `1` differences, `2` error.
-- **Web UI** — `lake-sift web` serves a local run-history page: trigger a diff from a form, browse past runs with status badges and per-comparison history strips, see every comparison over time on a colour grid, and open a run for its changed columns and old → new example rows. Light and dark themes. Optional (`pip install "lake-sift[web]"`).
+- **Web UI** — `lake-sift web` serves a local run-history page: trigger a diff from a form, browse past runs with status badges, and inspect a run. On `main` only: per-comparison history strips, a colour grid of every comparison over time, a run page with changed columns and old → new example rows, and light and dark themes. Optional (`pip install "lake-sift[web]"`).
 - **Single-node engine** — heavy comparison runs as DuckDB SQL; Python is a thin orchestrator.
 
 ## Common workflows
@@ -485,6 +494,14 @@ pip install "lake-sift[iceberg]"  # with the Iceberg source (PyIceberg)
 pip install "lake-sift[delta]"    # with the Delta source (delta-rs)
 pip install "lake-sift[sql]"      # with SQL output-schema prediction (SQLGlot)
 pip install "lake-sift[web]"      # with the web UI (FastAPI + uvicorn)
+```
+
+These install the latest release on PyPI (0.6.0). Features marked *(main only)* in this
+README are not released yet; to use them, install `main` from git (any extras work the same
+way):
+
+```bash
+pip install "lake-sift[web] @ git+https://github.com/JeonDaehong/lake-sift.git@main"
 ```
 
 Or install from source (for development):
@@ -973,7 +990,8 @@ lake-sift web --host 0.0.0.0 --port 7438 --db ~/.lake-sift/history.db
 ```
 
 > **Security:** the web UI has no authentication. On the default loopback bind it refuses
-> cross-site form posts and foreign `Host` headers (CSRF / DNS rebinding). With
+> cross-site form posts and foreign `Host` headers (CSRF / DNS rebinding; *main only*, 0.6.0
+> does not refuse them). With
 > `--host 0.0.0.0`, anyone who can reach the port can run diffs with the server's
 > credentials — put it behind an authenticating proxy.
 
@@ -982,16 +1000,17 @@ open-source ports (Airflow/Jenkins 8080, Superset 8088, Grafana 3000, …).
 
 - **Runs** — every diff/schema/preview run with a status badge (identical · differences ·
   schema change · running · error), what was compared, a colour strip of that comparison's
-  recent runs, and how long it took.
+  recent runs *(main only)*, and how long it took.
 - **New diff** — a form for the two sources, key, and options; the same source syntax as the
   CLI (`iceberg:…`, `delta:…`, a Parquet path).
-- **Grid** — one row per comparison (both sides without their pinned version) and one
+- **Grid** *(main only)* — one row per comparison (both sides without their pinned version) and one
   column per day, hour or minute, each cell coloured by the latest run in it and linked to
   that run. The day-by-day view of a migration that is loaded every night.
-- **Run detail** — summary tiles, the history strip of the same comparison, changed columns
-  with bars, example rows with the old → new value, schema changes, all stored changed
-  cells, and a re-run / edit / delete action. A running diff refreshes itself until it lands.
-- **Theme** — light and dark, following the system setting until you press the Theme button.
+- **Run detail** — summary tiles, schema changes, changed cells and a re-run / edit / delete
+  action. *Main only:* the history strip of the same comparison, changed columns with bars,
+  example rows with the old → new value, and all stored changed cells. A running diff
+  refreshes itself until it lands.
+- **Theme** *(main only)* — light and dark, following the system setting until you press the Theme button.
 - **Connections** — a read-only view of what this server can reach (see below).
 
 Run history is stored in a SQLite file (default `~/.lake-sift/history.db`). Only the diff

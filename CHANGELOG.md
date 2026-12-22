@@ -59,6 +59,13 @@ Also changed in this release (behavior, not format):
   bash (script injection); exit codes other than 0/1 are errors; existing PR comments are found
   across pages (e7e1d49).
 
+### Added
+
+- Web UI: a top navigation bar, a Grid page (one row per comparison, one column per day, hour or
+  minute, each cell the latest run), a history strip per comparison on the run list and the run
+  page, changed-column bars and old → new example rows on the run page, and light and dark
+  themes.
+
 ### Added (preview, not a stable API yet)
 
 - `lakesift.engine`: bucket-hash comparison engine for DuckDB sources and Postgres 14+ (read-only,
