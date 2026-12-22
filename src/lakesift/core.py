@@ -29,6 +29,8 @@ connection, so using it as a context manager is the safe choice.
 from __future__ import annotations
 
 import math
+import os
+import tempfile
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import duckdb
@@ -43,16 +45,34 @@ if TYPE_CHECKING:
 _BATCH = 2048
 
 
-def connect() -> "duckdb.DuckDBPyConnection":
+# DuckDB's own default is 80% of RAM. The cell-change join builds a hash table holding every
+# compared column of one side (~2.2 GB for 10M rows x 7 columns), so without a cap a big diff
+# can take most of a CI runner's memory. Over the cap DuckDB spills to disk instead: measured on
+# 10M rows, 2 GB costs ~20% time (7.4 s -> 9.0 s), 1 GB ~60% (12.1 s).
+DEFAULT_MEMORY_LIMIT = "2GB"
+
+
+def connect(memory_limit: str | None = DEFAULT_MEMORY_LIMIT) -> "duckdb.DuckDBPyConnection":
     """An in-memory DuckDB connection with session settings pinned for reproducibility.
 
     TimeZone is fixed to UTC: DuckDB otherwise uses the host's zone to relate TIMESTAMP and
     TIMESTAMPTZ (and to render TIMESTAMPTZ), so the same inputs would diff differently on a
     UTC CI runner and on a laptop elsewhere. A naive TIMESTAMP is therefore read as UTC.
+
+    ``memory_limit`` (e.g. ``"2GB"``) caps DuckDB's memory; work beyond it spills to the system
+    temp directory. ``None`` keeps DuckDB's default (80% of RAM).
     """
     con = duckdb.connect()
     # GLOBAL so the cursors DiffResult opens for streaming inherit it too.
     con.execute("SET GLOBAL TimeZone = 'UTC'")
+    if memory_limit is not None:
+        try:
+            con.execute("SET GLOBAL memory_limit = ?", [str(memory_limit)])
+        except duckdb.Error as exc:
+            con.close()
+            raise DiffError(f"invalid memory limit {memory_limit!r}: {exc}") from None
+        spill = os.path.join(tempfile.gettempdir(), "lake-sift-spill")
+        con.execute("SET GLOBAL temp_directory = ?", [spill])
     return con
 
 
@@ -381,6 +401,7 @@ def diff(
     allow_duplicates: bool = False,
     tolerance: float | None = None,
     ignore_case: bool = False,
+    memory_limit: str | None = DEFAULT_MEMORY_LIMIT,
 ) -> DiffResult:
     """Compare `left` and `right` cell by cell, keyed on `key`.
 
@@ -408,7 +429,7 @@ def diff(
     # (schema-change detection is still based on the full schema).
     projection_active = columns_filter is not None or bool(exclude_set)
 
-    con = connect()  # in-memory; on success DiffResult takes ownership.
+    con = connect(memory_limit)  # in-memory; on success DiffResult takes ownership.
     try:
         if projection_active:
             # Get the schema cheaply before materializing data, to decide which columns to read.
