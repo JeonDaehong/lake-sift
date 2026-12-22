@@ -68,6 +68,7 @@ tracking that had to be enabled before the change you want to inspect.
 - **Cell diff** — for shared keys, per-column `old → new` changes.
 - **Single & composite keys**, with duplicate-key detection. With `--allow-duplicates`, rows of a repeated key are compared as a multiset (a surplus row is reported as removed/added; such rows carry only the key and compared columns, and have no cell-level pairing).
 - **`NULL == NULL` treated as equal** in compared columns (unlike default SQL semantics). A NULL in a *key* column is an error (exit 2): it cannot identify a row.
+- **Time-zone independent** — comparisons run with the session zone pinned to UTC, so a naive `TIMESTAMP` is read as UTC and `TIMESTAMPTZ` values are reported in UTC, whatever the host's zone.
 - **Column scoping** — `--columns` (only these) / `--exclude` (skip these, e.g. `updated_at`).
 - **Schema-only mode** — `--schema-only` compares just the schemas (no key, no data read) as a pre-execution / contract gate.
 - **Predicted-schema diff** — `SqlSchemaSource` infers a SQL query's output schema (via SQLGlot) to gate a change *before it runs*.

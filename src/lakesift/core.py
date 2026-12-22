@@ -42,6 +42,19 @@ if TYPE_CHECKING:
 _BATCH = 2048
 
 
+def connect() -> "duckdb.DuckDBPyConnection":
+    """An in-memory DuckDB connection with session settings pinned for reproducibility.
+
+    TimeZone is fixed to UTC: DuckDB otherwise uses the host's zone to relate TIMESTAMP and
+    TIMESTAMPTZ (and to render TIMESTAMPTZ), so the same inputs would diff differently on a
+    UTC CI runner and on a laptop elsewhere. A naive TIMESTAMP is therefore read as UTC.
+    """
+    con = duckdb.connect()
+    # GLOBAL so the cursors DiffResult opens for streaming inherit it too.
+    con.execute("SET GLOBAL TimeZone = 'UTC'")
+    return con
+
+
 class DiffError(Exception):
     """An error that prevents comparison (mapped to exit code 2 in the CLI)."""
 
@@ -343,7 +356,7 @@ def schema_diff(left: "Source", right: "Source", *, compare_types: bool = True) 
     type_changed) — a purely structural gate, appropriate when one side's types are
     best-effort predictions (e.g. a `SqlSchemaSource`).
     """
-    con = duckdb.connect()  # only used to normalize types; closed right away.
+    con = connect()  # only used to normalize types; closed right away.
     try:
         lschema = _probe_schema(con, left)
         rschema = _probe_schema(con, right)
@@ -388,7 +401,7 @@ def diff(
     # (schema-change detection is still based on the full schema).
     projection_active = columns_filter is not None or bool(exclude_set)
 
-    con = duckdb.connect()  # in-memory; on success DiffResult takes ownership.
+    con = connect()  # in-memory; on success DiffResult takes ownership.
     try:
         if projection_active:
             # Get the schema cheaply before materializing data, to decide which columns to read.

@@ -110,3 +110,36 @@ def test_retyped_int_widening_is_not_a_cell_change(tmp_path):
     with diff(left, right, key=["id"]) as res:
         assert res.summary()["changed_cells"] == 0
         assert [c.kind for c in res.schema_changes] == ["type_changed"]
+
+
+# --- results must not depend on the machine's time zone ------------------------------------
+# Before: DuckDB used the host's local zone to relate TIMESTAMP and TIMESTAMPTZ, so the same
+# files diffed differently on a UTC CI runner and on a laptop in Asia/Seoul.
+
+import datetime as _dt
+
+
+def _ts_pair(tmp_path, naive_hour: int):
+    naive = pa.array([_dt.datetime(2024, 1, 1, naive_hour)], pa.timestamp("us"))
+    aware = pa.array([_dt.datetime(2024, 1, 1, 0, tzinfo=_dt.timezone.utc)], pa.timestamp("us", tz="UTC"))
+    left = _src(tmp_path, f"l{naive_hour}", pa.table({"id": [1], "ts": naive}))
+    right = _src(tmp_path, f"r{naive_hour}", pa.table({"id": [1], "ts": aware}))
+    return left, right
+
+
+def test_naive_timestamp_is_read_as_utc(tmp_path):
+    left, right = _ts_pair(tmp_path, 0)
+    with diff(left, right, key=["id"]) as res:
+        assert res.summary()["changed_cells"] == 0
+    left, right = _ts_pair(tmp_path, 9)
+    with diff(left, right, key=["id"]) as res:
+        assert res.summary()["changed_cells"] == 1
+
+
+def test_timestamptz_values_are_reported_in_utc(tmp_path):
+    t = lambda h: pa.array([_dt.datetime(2024, 1, 1, h, tzinfo=_dt.timezone.utc)], pa.timestamp("us", tz="UTC"))
+    left = _src(tmp_path, "l", pa.table({"id": [1], "ts": t(0)}))
+    right = _src(tmp_path, "r", pa.table({"id": [1], "ts": t(1)}))
+    with diff(left, right, key=["id"]) as res:
+        (cell,) = list(res.changed_cells)
+        assert cell.new.utcoffset() == _dt.timedelta(0)
