@@ -259,7 +259,9 @@ class PreviewResult:
     def to_json(self, *, indent: int | None = 2) -> str:
         import json
 
-        return json.dumps(self.to_dict(), default=str, ensure_ascii=False, indent=indent)
+        from lakesift.result import json_dumps
+
+        return json_dumps(self.to_dict(), indent=indent)
 
 
 def preview(left: "Source", right: "Source", *, key: Sequence[str] | None = None) -> PreviewResult:

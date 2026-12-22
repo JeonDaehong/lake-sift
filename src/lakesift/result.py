@@ -48,6 +48,30 @@ def _fresh(src: _Rows) -> Iterator[Any]:
     return src() if callable(src) else iter(src)
 
 
+def _finite(obj: Any) -> Any:
+    """Replace non-finite floats with the strings "NaN" / "Infinity" / "-Infinity".
+
+    Bare NaN/Infinity tokens are not JSON (RFC 8259) and jq and most parsers reject them,
+    so `--json` output would be unreadable whenever a float column held one.
+    """
+    if isinstance(obj, float):
+        if obj != obj:
+            return "NaN"
+        if obj in (float("inf"), float("-inf")):
+            return "Infinity" if obj > 0 else "-Infinity"
+        return obj
+    if isinstance(obj, dict):
+        return {k: _finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_finite(v) for v in obj]
+    return obj
+
+
+def json_dumps(obj: Any, **kwargs: Any) -> str:
+    """Strict JSON: non-finite floats as strings, other non-JSON values via str()."""
+    return _json.dumps(_finite(obj), default=str, ensure_ascii=False, allow_nan=False, **kwargs)
+
+
 # --- JSON object shapes (shared by to_dict and the streaming write_json) ---
 def _schema_change_obj(c: "SchemaChange") -> dict[str, Any]:
     return {"column": c.column, "kind": c.kind, "old_type": c.old_type, "new_type": c.new_type}
@@ -167,7 +191,7 @@ class DiffResult:
         }
 
     def to_json(self, *, indent: int | None = 2) -> str:
-        return _json.dumps(self.to_dict(), default=str, ensure_ascii=False, indent=indent)
+        return json_dumps(self.to_dict(), indent=indent)
 
     def write_json(self, stream) -> None:
         """Stream the JSON output one row/cell at a time (no full materialization).
@@ -177,7 +201,7 @@ class DiffResult:
         """
 
         def dump(obj: Any) -> str:
-            return _json.dumps(obj, default=str, ensure_ascii=False, separators=(",", ":"))
+            return json_dumps(obj, separators=(",", ":"))
 
         def array(items: Iterable[Any], to_obj: Callable[[Any], Any]) -> None:
             stream.write("[")

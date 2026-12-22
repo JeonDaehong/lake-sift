@@ -198,3 +198,29 @@ def test_render_failure_exits_2(tmp_path, monkeypatch, flag):
     monkeypatch.setattr(DiffResult, "write_json", boom)
     r = CliRunner().invoke(_cli.app, [str(tmp_path / "a.parquet"), str(tmp_path / "b.parquet"), "-k", "id", *flag])
     assert r.exit_code == 2, r.output
+
+
+# --- --json must be strict JSON even with NaN / Infinity values ----------------------------
+# Before: json.dumps wrote bare NaN / Infinity tokens, which jq and most JSON parsers reject.
+
+import io as _io
+import json as _json
+
+
+def _strict_loads(text):
+    def bad(token):
+        raise ValueError(f"non-standard JSON token {token}")
+
+    return _json.loads(text, parse_constant=bad)
+
+
+def test_json_output_is_strict_with_non_finite_floats(tmp_path):
+    left = _src(tmp_path, "l", pa.table({"id": [1, 2], "v": [float("nan"), 1.0]}))
+    right = _src(tmp_path, "r", pa.table({"id": [1, 3], "v": [2.0, float("inf")]}))
+    with diff(left, right, key=["id"]) as res:
+        buf = _io.StringIO()
+        res.write_json(buf)
+        doc = _strict_loads(buf.getvalue())
+        assert doc["added"] == [{"id": 3, "v": "Infinity"}]
+        assert doc["changed_cells"][0]["old"] == "NaN"
+        _strict_loads(res.to_json())
