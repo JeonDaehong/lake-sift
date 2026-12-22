@@ -34,12 +34,12 @@ DATES = [dt.date(1970, 1, 1), dt.date(1969, 12, 31), dt.date(2000, 2, 29), dt.da
 
 
 def test_canonical_float_text_layouts():
-    assert n.canon_float(0.1) == "0.10000000000000001e0"
-    assert n.canon_float(1e22) == "0.1e23"
-    assert n.canon_float(-1.5e-07) == "-0.14999999999999999e-6"
-    assert n.canon_float(0.5) == "0.5e0"
+    assert n.canon_float(0.1) == "1.0000000000000001e-01"
+    assert n.canon_float(1e22) == "1.0000000000000000e+22"
+    assert n.canon_float(-1.5e-07) == "-1.4999999999999999e-07"
+    assert n.canon_float(1.5e300) == "1.5000000000000001e+300"
     # A double whose "shortest" text differs between Postgres (Ryu) and Python/DuckDB.
-    assert n.canon_float(2.806635194614889e16) == "0.28066351946148888e17"
+    assert n.canon_float(2.806635194614889e16) == "2.8066351946148888e+16"
     assert n.canon_float(-0.0) == "0"
     assert n.canon_float(float("nan")) == "NaN"
     # Exact, not rounded: neighbouring doubles stay different.

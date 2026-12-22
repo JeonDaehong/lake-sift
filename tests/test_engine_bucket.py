@@ -138,7 +138,13 @@ def test_null_key_and_duplicate_key_are_errors():
     with pytest.raises(EngineError, match="NULL key"):
         _pair(con, "id INT, x INT", [(None, 1)], [(None, 1)])
     with pytest.raises(EngineError, match="duplicate"):
-        _pair(con, "id INT, x INT", [(1, 1), (1, 1)], [(1, 1), (1, 1)])
+        _pair(con, "id INT, x INT", [(1, 1), (1, 1)], [(1, 1), (1, 2)])
+    # Identical duplicates on both sides are multiset-equal: "same" without the optional check,
+    # an error with it.
+    assert _pair(con, "id INT, x INT", [(1, 1), (1, 1)], [(1, 1), (1, 1)]).verdict == SAME
+    with pytest.raises(EngineError, match="duplicate"):
+        compare(DuckDBSide(con, "l"), DuckDBSide(con, "r"), ["id"],
+                options=EngineOptions(buckets=4, verify_key_unique=True))
 
 
 def test_missing_column_is_different_and_types_are_reported():

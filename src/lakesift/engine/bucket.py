@@ -5,7 +5,7 @@ Flow for one table pair:
 1. **T3 scan** — one query per side. Rows are spread over ``B`` buckets by a hash of the
    canonical key (no sort order, so collations and text keys do not matter). Per bucket the engine
    gets ``count``, the integer sums of the high and low 32 bits of the first 64 bits of
-   ``md5(key fields || row fields)``, the number of distinct keys and the number of NULL keys.
+   ``md5(key fields || row fields)`` and the number of NULL keys. Both sides run concurrently.
 2. Buckets whose checksums differ are drilled into; if more than ``full_fetch_ratio`` of the
    buckets differ, all rows are fetched instead (a scattered 1% difference touches nearly every
    bucket).
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -48,6 +49,10 @@ class EngineOptions:
     buckets: int | None = None  # fixed bucket count (tests, tuning)
     full_fetch_ratio: float = 0.3
     allow_duplicates: bool = False
+    # Count distinct keys in the bucket scan (costly: ~6 s per 1M rows on Postgres). Without it the
+    # key is checked for duplicates only in the rows fetched from differing buckets. That never
+    # turns a difference into "same": the bucket sums compare the whole multiset of rows.
+    verify_key_unique: bool = False
     recheck: bool | None = None  # None: recheck when either side is live
     recheck_delay: float = 0.0
     recheck_rounds: int = 1
@@ -81,6 +86,7 @@ class EngineResult:
     transient: list[DiffItem]
     undetermined: list[DiffItem]
     rechecks: int
+    key_uniqueness: str
     pinned: dict[str, bool]
     metrics: dict[str, dict[str, Any]]
     collision_bound: float
@@ -129,6 +135,7 @@ class EngineResult:
             "undetermined": [item(d) for d in self.undetermined],
             "in_flight": [item(d) for d in self.transient],
             "rechecks": self.rechecks,
+            "key_uniqueness": self.key_uniqueness,
             "pinned": self.pinned,
             "metrics": self.metrics,
             "collision_bound": self.collision_bound,
@@ -163,14 +170,15 @@ class _SideSQL:
     def bucket_expr(self, kh: str, buckets: int) -> str:
         return f"({self.d.hex32(kh, 1)} % {int(buckets)})"
 
-    def scan_sql(self, buckets: int) -> str:
+    def scan_sql(self, buckets: int, distinct_keys: bool) -> str:
         d, src = self.d, self.side.source_sql()
         l1 = (f"SELECT {self.key_text} AS __ks, {self.row_text} AS __rs, "
               f"CASE WHEN {self.null_key} THEN 1 ELSE 0 END AS __nk FROM {src}{self.fence}")
         l2 = f"SELECT md5(__ks) AS __kh, md5(__ks || __rs) AS __rh, __nk FROM ({l1}) l1{self.fence}"
         l3 = (f"SELECT {self.bucket_expr('__kh', buckets)} AS __b, {d.hex32('__rh', 1)} AS __hi, "
               f"{d.hex32('__rh', 9)} AS __lo, __kh, __nk FROM ({l2}) l2")
-        return (f"SELECT __b, count(*), sum(__hi), sum(__lo), count(DISTINCT __kh), sum(__nk) "
+        dk = "count(DISTINCT __kh)" if distinct_keys else "count(*)"
+        return (f"SELECT __b, count(*), sum(__hi), sum(__lo), {dk}, sum(__nk) "
                 f"FROM ({l3}) l3 GROUP BY __b")
 
     def fetch_sql(self, buckets: int, which: Sequence[int] | None) -> str:
@@ -215,8 +223,16 @@ def _plans(left: Side, right: Side, key: Sequence[str], columns: Sequence[str] |
     return key_plans, col_plans, only_left, only_right
 
 
-def _scan(sql: _SideSQL, buckets: int) -> dict[int, tuple[int, int, int, int, int]]:
-    rows = sql.side.run(sql.scan_sql(buckets), scan=True)
+def _both(fn, left_arg, right_arg):
+    """Run ``fn`` for both sides concurrently (each side has its own connection)."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lf = pool.submit(fn, *left_arg)
+        rf = pool.submit(fn, *right_arg)
+        return lf.result(), rf.result()
+
+
+def _scan(sql: _SideSQL, buckets: int, distinct_keys: bool) -> dict[int, tuple[int, int, int, int, int]]:
+    rows = sql.side.run(sql.scan_sql(buckets, distinct_keys), scan=True)
     return {int(b): (int(c), int(h), int(l), int(dk), int(nk or 0)) for b, c, h, l, dk, nk in rows}
 
 
@@ -246,6 +262,14 @@ def _compare_rows(lt: pa.Table, rt: pa.Table, nkey: int, col_names: Sequence[str
         def vals(row, start):
             return tuple(row[start:])
 
+        if not allow_duplicates:
+            for name, t in (("left", "lt"), ("right", "rt")):
+                dups = con.execute(f"SELECT count(*) FROM (SELECT {klist} FROM {t} GROUP BY ALL "
+                                   f"HAVING count(*) > 1)").fetchone()[0]
+                if dups:
+                    raise EngineError(f"duplicate key(s) on the {name} side ({dups} key value(s) in "
+                                      "the differing buckets); pass allow_duplicates for a "
+                                      "multiset comparison")
         if allow_duplicates:
             con.execute(f"CREATE TEMP TABLE dupk AS SELECT {klist} FROM (SELECT {klist} FROM lt "
                         f"GROUP BY ALL HAVING count(*) > 1 UNION SELECT {klist} FROM rt GROUP BY ALL "
@@ -335,8 +359,7 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
     for s in (left, right):
         s.begin_pass()
     try:
-        lb = _scan(lsql, nb)
-        rb = _scan(rsql, nb)
+        lb, rb = _both(_scan, (lsql, nb, opt.verify_key_unique), (rsql, nb, opt.verify_key_unique))
         hook("scanned")
         rows_l = sum(v[0] for v in lb.values())
         rows_r = sum(v[0] for v in rb.values())
@@ -360,8 +383,7 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
             fetch_mode = "buckets"
             if len(differing) > opt.full_fetch_ratio * max(1, nonempty):
                 which, fetch_mode = None, "all"
-            lt = _fetch(lsql, nb, which, len(key))
-            rt = _fetch(rsql, nb, which, len(key))
+            lt, rt = _both(_fetch, (lsql, nb, which, len(key)), (rsql, nb, which, len(key)))
             hook("fetched")
             diffs = _compare_rows(lt, rt, len(key), col_names, opt.allow_duplicates)
     finally:
@@ -384,8 +406,8 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
             for s in (left, right):
                 s.begin_pass()
             try:
-                lt = _fetch(lsql, nb, again_buckets, len(key))
-                rt = _fetch(rsql, nb, again_buckets, len(key))
+                lt, rt = _both(_fetch, (lsql, nb, again_buckets, len(key)),
+                               (rsql, nb, again_buckets, len(key)))
             finally:
                 for s in (left, right):
                     s.end_pass()
@@ -424,6 +446,8 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
         only_right_columns=only_right, rows_left=rows_l, rows_right=rows_r, buckets=nb,
         differing_buckets=len(differing), fetch_mode=fetch_mode, diffs=confirmed,
         transient=transient, undetermined=undetermined, rechecks=rechecks,
+        key_uniqueness=("verified on all rows" if opt.verify_key_unique
+                        else "checked in the differing buckets only"),
         pinned={"left": left.snapshot, "right": right.snapshot},
         metrics={"left": left.metrics.to_dict(), "right": right.metrics.to_dict()},
         collision_bound=same_buckets * 2.0 ** -64, window=(t0, t1), notes=notes,

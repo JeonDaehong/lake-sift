@@ -61,23 +61,6 @@ class Dialect:
         raise NotImplementedError
 
     # -- canonical text ----------------------------------------------------------------------
-    def _float_layout(self, t: str) -> str:
-        """``[-]0.<digits>e<exp>`` from an engine's ``%.16e`` text ``t`` (finite, != 0).
-
-        Mirrors :func:`lakesift.engine.normalize.canonical_float_text`.
-        """
-        tt = self.text_type
-        m = f"split_part({t}, 'e', 1)"
-        e = f"(CASE WHEN strpos({t}, 'e') > 0 THEN CAST(split_part({t}, 'e', 2) AS INTEGER) ELSE 0 END)"
-        s = f"(CASE WHEN left({t}, 1) = '-' THEN '-' ELSE '' END)"
-        a = f"ltrim({m}, '-')"
-        ip = f"split_part({a}, '.', 1)"
-        fp = f"split_part({a}, '.', 2)"
-        d = f"({ip} || {fp})"
-        lz = f"(length({d}) - length(ltrim({d}, '0')))"
-        digits = f"rtrim(ltrim({d}, '0'), '0')"
-        return f"({s} || '0.' || {digits} || 'e' || CAST({e} + length({ip}) - {lz} AS {tt}))"
-
     def canon(self, col: str, family: str, mode: str) -> str:
         """SQL expression: canonical text of column expression ``col`` (NULL stays NULL)."""
         if mode == n.M_EXACT:
@@ -94,7 +77,7 @@ class Dialect:
                 f" WHEN {x} = {self.pos_inf()} THEN 'Inf'"
                 f" WHEN {x} = {self.neg_inf()} THEN '-Inf'"
                 f" WHEN {x} = 0 THEN '0'"
-                f" ELSE {self._float_layout(self.float_e17(x))} END)"
+                f" ELSE {self.float_e17(x)} END)"
             )
         if mode == n.M_BOOL:
             return f"(CASE WHEN {col} IS NULL THEN NULL WHEN {col} THEN 't' ELSE 'f' END)"

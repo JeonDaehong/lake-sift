@@ -11,8 +11,9 @@ conformance tests check this against the functions below, which are the single s
 Precision policy: never blur a value into "same".
 
 * FLOAT/DOUBLE are compared **exactly**: the double printed correctly rounded to 17 significant
-  digits (``%.16e``), which identifies an IEEE-754 double uniquely, re-written as
-  ``[-]0.<digits>e<exp>``. "Shortest round-trip" text is *not* portable: at rounding boundaries
+  digits, C ``%.16e`` layout (``1.0000000000000001e-01``), which identifies an IEEE-754 double
+  uniquely and is printed byte-identically by Python, DuckDB ``printf`` and Postgres ``to_char``.
+  "Shortest round-trip" text is *not* portable: at rounding boundaries
   Postgres' Ryu printer and Python/DuckDB pick different digits for the same double (measured:
   2.806635194614889e16 vs 2.8066351946148888e+16). REAL/FLOAT4 is widened to double first (exact).
 * TIMESTAMP is compared as an integer count of microseconds since the epoch; nanoseconds when
@@ -153,24 +154,6 @@ def plan_column(name: str, left_family: str, right_family: str) -> ColumnPlan:
 # Python reference implementation
 
 
-def canonical_float_text(text: str) -> str:
-    """Re-lay a finite, non-zero float string as ``[-]0.<digits>e<exp>``.
-
-    Accepts ``%e`` and plain layouts (``1.0000000000000001e-01``, ``1e+22``, ``123.456``).
-    Mirrors the SQL generators step by step.
-    """
-    t = text.strip().lower()
-    mant, _, exp = t.partition("e")
-    e = int(exp) if exp else 0
-    sign = "-" if mant.startswith("-") else ""
-    a = mant.lstrip("-")
-    ip, _, fp = a.partition(".")
-    d = ip + fp
-    lz = len(d) - len(d.lstrip("0"))
-    digits = d.lstrip("0").rstrip("0")
-    return f"{sign}0.{digits}e{e + len(ip) - lz}"
-
-
 def canon_float(v: float) -> str:
     v = float(v)
     if math.isnan(v):
@@ -179,7 +162,7 @@ def canon_float(v: float) -> str:
         return "Inf" if v > 0 else "-Inf"
     if v == 0:
         return "0"
-    return canonical_float_text(format(v, ".16e"))
+    return format(v, ".16e")
 
 
 def canon_exact(v: Any) -> str:
