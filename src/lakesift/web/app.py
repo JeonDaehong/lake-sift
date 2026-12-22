@@ -27,9 +27,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from lakesift import __version__
@@ -93,9 +94,46 @@ def _comma(n) -> str:
         return "0" if n is None else str(n)
 
 
-def create_app(store: RunStore) -> FastAPI:
+_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _hostname(netloc: str) -> str:
+    """Host part of a `host[:port]` / `[v6]:port` string, lower-cased."""
+    netloc = netloc.strip().lower()
+    if netloc.startswith("["):
+        return netloc[1:].split("]", 1)[0]
+    return netloc.rsplit(":", 1)[0] if netloc.count(":") == 1 else netloc
+
+
+def create_app(store: RunStore, *, allowed_hosts: Optional[set[str]] = None) -> FastAPI:
+    """Build the dashboard app.
+
+    `allowed_hosts`: hostnames the `Host` header may carry (None = no check). `lake-sift web`
+    passes the loopback names when bound to loopback, which defeats DNS rebinding (a page on
+    an attacker's hostname that resolves to 127.0.0.1). Independently, a state-changing
+    request whose `Origin` is a different site is refused, so a page in the user's browser
+    cannot start runs or delete history (CSRF). There is still no authentication: do not
+    expose the UI on a shared network without a proxy that adds it.
+    """
     app = FastAPI(title="lake-sift", docs_url=None, redoc_url=None)
     app.state.store = store
+    hosts = {h.lower() for h in allowed_hosts} if allowed_hosts is not None else None
+
+    @app.middleware("http")
+    async def _same_origin_guard(request: Request, call_next):
+        host = request.headers.get("host", "")
+        if hosts is not None and _hostname(host) not in hosts:
+            return PlainTextResponse("unexpected Host header", status_code=400)
+        if request.method in _UNSAFE_METHODS:
+            origin = request.headers.get("origin")
+            if origin is None and request.headers.get("referer"):
+                origin = request.headers["referer"]
+            if origin is not None:
+                parsed = urlsplit(origin)
+                if origin == "null" or parsed.netloc.lower() != host.lower():
+                    return PlainTextResponse("cross-origin request refused", status_code=403)
+        return await call_next(request)
     app.state.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lakesift-run")
 
     # Prefill values come either as lists (stored params, for a re-run) or as raw strings

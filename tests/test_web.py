@@ -229,3 +229,42 @@ def test_redact_uri_strips_credentials():
 def test_run_not_found(client):
     assert client.get("/runs/9999").status_code == 404
     assert client.get("/runs/9999/json").status_code == 404
+
+
+# --- cross-site requests and DNS rebinding (2026-12 audit) -------------------------------
+# Before: any web page the user visited could POST a form to http://127.0.0.1:7438/runs
+# (start diffs over arbitrary local paths, or delete history), and a rebinding hostname could
+# read the dashboard, since nothing checked Origin or Host.
+
+
+def test_cross_origin_post_is_rejected(client, sources):
+    left, right = sources
+    r = client.post(
+        "/runs",
+        data={"mode": "diff", "left": left, "right": right, "key": "id"},
+        headers={"Origin": "https://evil.example"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 403
+    assert client.store.list() == []  # nothing was started
+
+
+def test_same_origin_post_is_allowed(client, sources):
+    left, right = sources
+    r = client.post(
+        "/runs",
+        data={"mode": "diff", "left": left, "right": right, "key": "id"},
+        headers={"Origin": "http://testserver"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
+
+
+def test_unexpected_host_header_is_rejected(tmp_path):
+    from lakesift.web.app import create_app
+
+    app = create_app(RunStore(tmp_path / "h.db"), allowed_hosts={"127.0.0.1", "localhost"})
+    c = TestClient(app, base_url="http://rebind.evil.example")
+    assert c.get("/runs").status_code == 400
+    ok = TestClient(app, base_url="http://127.0.0.1:7438")
+    assert ok.get("/runs").status_code == 200

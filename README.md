@@ -655,6 +655,11 @@ lake-sift web                       # serves http://127.0.0.1:7438
 lake-sift web --host 0.0.0.0 --port 7438 --db ~/.lake-sift/history.db
 ```
 
+> **Security:** the web UI has no authentication. On the default loopback bind it refuses
+> cross-site form posts and foreign `Host` headers (CSRF / DNS rebinding). With
+> `--host 0.0.0.0`, anyone who can reach the port can run diffs with the server's
+> credentials — put it behind an authenticating proxy.
+
 The default port is **7438** (`SIFT` on a phone keypad) — chosen to avoid the usual
 open-source ports (Airflow/Jenkins 8080, Superset 8088, Grafana 3000, …).
 
