@@ -89,3 +89,24 @@ def test_null_in_one_part_of_composite_key_is_an_error(tmp_path):
     right = _src(tmp_path, "r", pa.table({"a": [1], "b": [2], "v": ["y"]}))
     with pytest.raises(DiffError, match="left.*NULL"):
         diff(left, right, key=["a", "b"])
+
+
+# --- a column whose type changed must not be compared through an implicit cast -----------
+# Before: VARCHAR '01' vs INTEGER 1 went through DuckDB's implicit VARCHAR->INTEGER cast and
+# compared equal, so the cell change was silently dropped (only the schema change showed).
+
+
+def test_retyped_text_vs_int_cell_is_reported(tmp_path):
+    left = _src(tmp_path, "l", pa.table({"id": [1, 2], "v": ["01", "2"]}))
+    right = _src(tmp_path, "r", pa.table({"id": [1, 2], "v": [1, 2]}))
+    with diff(left, right, key=["id"]) as res:
+        assert [c.key for c in res.changed_cells] == [{"id": 1}]
+        assert res.summary()["changed_cells"] == 1
+
+
+def test_retyped_int_widening_is_not_a_cell_change(tmp_path):
+    left = _src(tmp_path, "l", pa.table({"id": [1], "v": pa.array([5], pa.int32())}))
+    right = _src(tmp_path, "r", pa.table({"id": [1], "v": pa.array([5], pa.int64())}))
+    with diff(left, right, key=["id"]) as res:
+        assert res.summary()["changed_cells"] == 0
+        assert [c.kind for c in res.schema_changes] == ["type_changed"]

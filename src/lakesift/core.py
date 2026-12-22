@@ -131,15 +131,51 @@ def _is_text(t: str) -> bool:
     return _type_matches(t, _TEXT_HINTS)
 
 
-def _diff_pred(col: str, ltype: str, *, tolerance: float | None, ignore_case: bool) -> str:
+_TEMPORAL_HINTS = ("TIMESTAMP", "DATE", "TIME")
+
+
+def _family(t: str) -> str:
+    """Coarse comparison family of a DuckDB type string."""
+    u = t.upper()
+    if "[]" in u or u.startswith(("STRUCT", "MAP", "UNION")):
+        return "nested"
+    if "INTERVAL" in u:  # before the numeric check: "INTERVAL" contains "INT"
+        return "INTERVAL"
+    if _type_matches(u, _TEMPORAL_HINTS):
+        return "temporal"
+    if _is_numeric(u):
+        return "numeric"
+    if _is_text(u):
+        return "text"
+    return u  # anything else is only comparable to its own type
+
+
+def _diff_pred(
+    col: str,
+    ltype: str,
+    *,
+    tolerance: float | None,
+    ignore_case: bool,
+    rtype: str | None = None,
+) -> str:
     """SQL boolean expression that is TRUE when a cell is considered 'different'.
 
     The default is `IS DISTINCT FROM` (NULL==NULL equal). Options:
     - tolerance: numeric columns are equal when `abs(l-r) <= tol`.
     - ignore_case: text columns are compared case-insensitively.
     Only one applies, based on the column type (left side).
+
+    When the two sides have different types from different families (e.g. VARCHAR vs
+    INTEGER), the values are compared as text. Leaving it to DuckDB's implicit cast would
+    coerce '01' to 1 and silently call the cell unchanged. Types of one family (INTEGER vs
+    BIGINT, DECIMAL vs DOUBLE, DATE vs TIMESTAMP) keep the engine's typed comparison.
     """
     lc, rc = f"l.{_q(col)}", f"r.{_q(col)}"
+    if rtype is not None and rtype != ltype and _family(ltype) != _family(rtype):
+        lv, rv = f"CAST({lc} AS VARCHAR)", f"CAST({rc} AS VARCHAR)"
+        if ignore_case:
+            lv, rv = f"lower({lv})", f"lower({rv})"
+        return f"{lv} IS DISTINCT FROM {rv}"
     if tolerance is not None and _is_numeric(ltype):
         tol = repr(float(tolerance))  # a float, so inlining is injection-safe
         # different = NOT (both NULL, or both non-NULL and within tol)
@@ -430,7 +466,9 @@ def diff(
 
         # Build the per-column diff predicate once, shared by counting/streaming (reflects tolerance/ignore_case).
         preds = {
-            c: _diff_pred(c, lschema[c], tolerance=tolerance, ignore_case=ignore_case)
+            c: _diff_pred(
+                c, lschema[c], tolerance=tolerance, ignore_case=ignore_case, rtype=rschema[c]
+            )
             for c in compare_cols
         }
 
