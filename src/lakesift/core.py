@@ -189,12 +189,15 @@ def _diff_pred(
         if ignore_case:
             lv, rv = f"lower({lv})", f"lower({rv})"
         return f"{lv} IS DISTINCT FROM {rv}"
-    if tolerance is not None and _is_numeric(ltype):
+    if tolerance is not None and _is_numeric(ltype) and (rtype is None or _is_numeric(rtype)):
         tol = repr(float(tolerance))  # a float, so inlining is injection-safe
-        # different = NOT (both NULL, or both non-NULL and within tol)
+        # different = NOT (identical — NULL==NULL, NaN==NaN, inf==inf — or both finite and
+        # within tol). The finiteness guard matters: arithmetic on NaN/inf yields NaN, and
+        # a NaN must never be "within tolerance" of a number.
+        fin = lambda c: f"isfinite(CAST({c} AS DOUBLE))"  # noqa: E731
         return (
-            f"NOT ( ({lc} IS NULL AND {rc} IS NULL) OR "
-            f"({lc} IS NOT NULL AND {rc} IS NOT NULL AND abs({lc} - {rc}) <= {tol}) )"
+            f"NOT ( {lc} IS NOT DISTINCT FROM {rc} OR "
+            f"({fin(lc)} AND {fin(rc)} AND abs({lc} - {rc}) <= {tol}) )"
         )
     if ignore_case and _is_text(ltype):
         return f"lower({lc}) IS DISTINCT FROM lower({rc})"

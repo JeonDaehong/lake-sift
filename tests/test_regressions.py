@@ -143,3 +143,30 @@ def test_timestamptz_values_are_reported_in_utc(tmp_path):
     with diff(left, right, key=["id"]) as res:
         (cell,) = list(res.changed_cells)
         assert cell.new.utcoffset() == _dt.timedelta(0)
+
+
+# --- --tolerance: equal non-finite values, and only numeric-vs-numeric -------------------
+# Before: abs(NaN - NaN) and abs(inf - inf) are NaN, never <= tol, so identical NaN/inf
+# cells were reported as changed only when a tolerance was given. And a column that was
+# numeric on the left but text on the right crashed with a Binder error (exit 2).
+
+
+def test_tolerance_keeps_equal_nan_and_inf_equal(tmp_path):
+    t = pa.table({"id": [1, 2, 3], "v": [float("nan"), float("inf"), float("-inf")]})
+    left, right = _src(tmp_path, "l", t), _src(tmp_path, "r", t)
+    with diff(left, right, key=["id"], tolerance=0.01) as res:
+        assert res.is_empty(), res.summary()
+
+
+def test_tolerance_still_flags_nan_vs_number(tmp_path):
+    left = _src(tmp_path, "l", pa.table({"id": [1, 2], "v": [float("nan"), 1.0]}))
+    right = _src(tmp_path, "r", pa.table({"id": [1, 2], "v": [1.0, 1.005]}))
+    with diff(left, right, key=["id"], tolerance=0.01) as res:
+        assert [c.key for c in res.changed_cells] == [{"id": 1}]
+
+
+def test_tolerance_ignored_for_numeric_vs_text_column(tmp_path):
+    left = _src(tmp_path, "l", pa.table({"id": [1], "v": [1.0]}))
+    right = _src(tmp_path, "r", pa.table({"id": [1], "v": ["abc"]}))
+    with diff(left, right, key=["id"], tolerance=0.1) as res:
+        assert res.summary()["changed_cells"] == 1
