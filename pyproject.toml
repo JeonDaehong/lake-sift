@@ -19,6 +19,9 @@ classifiers = [
 ]
 dependencies = [
     "duckdb>=0.10",
+    # DuckDB 1.x imports pytz to hand TIMESTAMPTZ values to Python (sample rows in reports);
+    # without it a diff of a TIMESTAMPTZ column fails with "Required module 'pytz'".
+    "pytz>=2020.1",
     "pyarrow>=14",
     "typer>=0.12",
     "rich>=13",

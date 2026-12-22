@@ -338,3 +338,17 @@ def test_diff_caps_engine_memory_and_spills(tmp_path):
 
     with pytest.raises(DiffError, match="memory limit"):
         diff(left, right, key=["id"], memory_limit="lots")
+
+
+def test_pytz_is_a_declared_dependency():
+    """DuckDB 1.x needs pytz to fetch TIMESTAMPTZ values; a clean `pip install lake-sift` must
+    bring it (repro: Python 3.10 venv with DuckDB 1.5.6 and no pytz ->
+    test_timestamptz_values_are_reported_in_utc failed with "Required module 'pytz'")."""
+    import pathlib
+    import re
+
+    text = (pathlib.Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    block = re.search(r"^dependencies = \[(.*?)^\]", text, re.S | re.M).group(1)
+    names = {re.match(r'\s*"([A-Za-z0-9_.-]+)', line).group(1).lower()
+             for line in block.splitlines() if line.strip().startswith('"')}
+    assert "pytz" in names
