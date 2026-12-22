@@ -99,12 +99,32 @@ class IcebergSource:
             selected_fields=selected_fields,
         )
 
+    def _resolved_snapshot(self) -> Any:
+        """The snapshot this source reads (ref / snapshot_id / parent applied), or None."""
+        if self.parent:
+            return self.table.snapshot_by_id(self._parent_snapshot_id())
+        return self._base_snapshot()
+
+    def _read_schema(self) -> Any:
+        """The Iceberg schema rows are read with: the resolved snapshot's own schema.
+
+        Using the table's *current* schema for an older snapshot would hide every schema
+        change made since then (an added, dropped or re-added column).
+        """
+        snap = self._resolved_snapshot()
+        schema_id = getattr(snap, "schema_id", None) if snap is not None else None
+        if schema_id is not None:
+            schema = self.table.schemas().get(schema_id)
+            if schema is not None:
+                return schema
+        return self.table.schema()
+
     def arrow_schema(self) -> Any:
-        """Return the table schema as an Arrow schema without reading data (metadata)."""
+        """Return the snapshot's schema as an Arrow schema without reading data (metadata)."""
         require("pyiceberg", "iceberg")
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
-        return schema_to_pyarrow(self.table.schema())
+        return schema_to_pyarrow(self._read_schema())
 
     def _base_snapshot(self) -> Any:
         """The snapshot this source resolves to before `parent` is applied.
