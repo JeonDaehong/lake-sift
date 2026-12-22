@@ -1,0 +1,102 @@
+{# SPDX-License-Identifier: Apache-2.0
+   Copyright 2026 JeonDaehong
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License. -#}
+{% extends "base.html" %}
+{% block title %}Grid · lake-sift{% endblock %}
+{% block body %}
+  <div class="head">
+    <h1>Grid</h1>
+    <div class="filters" style="margin:0">
+      <span class="kv">columns by</span>
+      {% for g in ('day', 'hour', 'minute') %}
+        <a href="/grid?by={{ g }}{{ '&kind=' ~ kind if kind else '' }}" class="{{ 'on' if grid.by == g else '' }}">{{ g }}</a>
+      {% endfor %}
+    </div>
+  </div>
+  <p class="sub">One row per comparison (both sides without their pinned version), one column per {{ grid.by }}.
+    A cell is the latest run in that {{ grid.by }}; click it to open the run.</p>
+
+  <div class="legend">
+    <span><i class="cell st-ok"></i>identical</span>
+    <span><i class="cell st-diff"></i>differences</span>
+    <span><i class="cell st-schema"></i>schema change</span>
+    <span><i class="cell st-error"></i>could not compare</span>
+    <span><i class="cell st-running"></i>running</span>
+    <span><i class="cell empty-cell"></i>no run</span>
+  </div>
+
+  {% if not grid.rows %}
+    <div class="empty">No runs yet. <a href="/runs/new">Start a diff</a>.</div>
+  {% else %}
+  <div class="tablewrap">
+  <table class="grid gridview">
+    <thead>
+      <tr>
+        <th>Comparison</th>
+        <th style="width:130px">Latest</th>
+        {% for c in grid.columns %}
+          <th class="gcol" title="{{ c.bucket }}"><span>{{ c.label[0] }}</span><b>{{ c.label[1] }}</b></th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in grid.rows %}
+      {% set last = row.latest %}
+      <tr>
+        <td>
+          <div class="pair">
+            <span class="op" title="{{ last.left }}">{{ unpinned(last.left) }}</span>
+            <span class="op" title="{{ last.right }}"><span class="arrow">&rarr;</span>{{ unpinned(last.right) }}</span>
+          </div>
+          <div class="kv" style="margin-top:3px">{{ row.total }} run{{ 's' if row.total != 1 else '' }} · key {{ last.key or '—' }}</div>
+        </td>
+        <td><span class="badge {{ status_class(last.status) }}">{{ status_label(last.status) }}</span>
+            <div class="chg" style="margin-top:5px">{{ changes_short(last) }}</div></td>
+        {% for cell in row.cells %}
+          <td class="gc">
+          {%- if cell -%}
+            {%- set r = cell.run -%}
+            <a class="cell {{ status_class(r.status) }}" href="/runs/{{ r.id }}"
+               title="#{{ r.id }} · {{ status_label(r.status) }} · {{ r.right }}{{ ' · ' ~ cell.count ~ ' runs' if cell.count > 1 else '' }}"
+               aria-label="run {{ r.id }}, {{ status_label(r.status) }}"></a>
+          {%- else -%}
+            <span class="cell empty-cell" aria-label="no run"></span>
+          {%- endif -%}
+          </td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <p class="kv" style="margin-top:10px">{{ n_runs }} runs · newest column on the right</p>
+  {% endif %}
+  <style>
+    .gridview th.gcol { text-align: center; padding: 6px 4px; font-size: 10px; line-height: 1.25; min-width: 44px; }
+    .gridview th.gcol span { display: block; font-weight: 500; }
+    .gridview th.gcol b { display: block; color: var(--ink); font-size: 11.5px; font-family: var(--mono); }
+    .gridview td.gc { text-align: center; padding: 9px 4px; vertical-align: middle; }
+    .gridview .cell { width: 22px; height: 22px; border-radius: 5px; }
+  </style>
+{% endblock %}
+
+{% macro changes_short(r) %}
+  {%- set s = r.summary or {} -%}
+  {%- if r.kind == 'diff' and r.status == 'differences' -%}
+    <span class="c-add">{{ s.get('added', 0) | comma }}+</span>
+    <span class="c-rem">{{ s.get('removed', 0) | comma }}-</span>
+    <span class="c-chg">{{ s.get('changed_cells', 0) | comma }}~</span>
+  {%- elif r.status == 'error' -%}<span class="kv">error</span>
+  {%- else -%}<span class="kv">no change</span>{%- endif -%}
+{% endmacro %}

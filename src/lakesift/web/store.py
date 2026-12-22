@@ -53,8 +53,11 @@ CREATE INDEX IF NOT EXISTS runs_created_idx ON runs (created_at DESC);
 
 
 def _dumps(obj: Any) -> Optional[str]:
-    # default=str keeps datetimes/decimals/bytes from blowing up serialization.
-    return None if obj is None else json.dumps(obj, default=str, ensure_ascii=False)
+    # Strict JSON (non-finite floats as strings; datetimes/decimals/bytes via str) — the
+    # stored payload is served back by /runs/{id}/json, which rejects NaN/Infinity.
+    from lakesift.result import json_dumps
+
+    return None if obj is None else json_dumps(obj)
 
 
 def _loads(text: Optional[str]) -> Any:

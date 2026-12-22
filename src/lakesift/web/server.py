@@ -64,7 +64,17 @@ def run(argv: Optional[Sequence[str]] = None) -> None:
 
     db_path = args.db or str(default_db_path())
     store = RunStore(db_path)
-    app = create_app(store)
+    from lakesift.web.app import LOOPBACK_HOSTS
+
+    loopback = args.host in LOOPBACK_HOSTS
+    # Bound to loopback: only accept loopback Host headers (defeats DNS rebinding).
+    app = create_app(store, allowed_hosts=set(LOOPBACK_HOSTS) if loopback else None)
+    if not loopback:
+        sys.stderr.write(
+            "  WARNING: bound to a non-loopback address. The web UI has no authentication;\n"
+            "           anyone who can reach this port can run diffs with this process's\n"
+            "           credentials. Put it behind an authenticating proxy.\n"
+        )
 
     sys.stderr.write(
         f"lake-sift {__version__} - web UI\n"

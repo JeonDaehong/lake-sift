@@ -1,0 +1,74 @@
+# Changelog
+
+## 0.7.0 — unreleased
+
+### BREAKING — read this before upgrading
+
+Each item changes what an existing command prints or returns. All of them fix a wrong or unsafe
+result; none removes a flag.
+
+1. **`--allow-duplicates` compares repeated keys as multisets** (a726fa7).
+   Before: a row present twice on one side and once on the other could be reported as *identical*
+   (exit 0), and reordered duplicates showed up as cell changes. Now rows of a repeated key are
+   compared as a multiset: surplus rows are reported as removed/added rows, never as cell changes.
+   *Migrate:* if a CI gate relied on duplicates passing, expect exit 1 where the data really
+   differs. Counts of "changed cells" for duplicated keys move to "added/removed".
+2. **A NULL in a key column is an error (exit 2)** (caf248c).
+   Before: NULL-key rows were paired with unrelated NULL-key rows on the other side.
+   *Migrate:* filter (`WHERE key IS NOT NULL`) or fill NULL keys before diffing, or choose a key
+   without NULLs.
+3. **The DuckDB session time zone is pinned to UTC** (075f5f8).
+   Before: TIMESTAMP vs TIMESTAMPTZ comparisons and printed TIMESTAMPTZ values depended on the
+   machine's time zone. Now a naive TIMESTAMP is read as UTC everywhere.
+   *Migrate:* if your naive timestamps are local time, convert them (`col AT TIME ZONE '...'`)
+   before comparing with a TIMESTAMPTZ column; expect printed TIMESTAMPTZ values in UTC.
+4. **Web UI refuses cross-site POSTs (403) and, on loopback, foreign Host headers (400)** (bfce409).
+   *Migrate:* if you put the UI behind a reverse proxy, forward the original `Host` and keep the
+   same origin; scripts that POST to the UI must send a same-origin `Origin`/`Referer` or none.
+5. **`--json` writes NaN/Infinity as the strings `"NaN"`, `"Infinity"`, `"-Infinity"`** (bd658d3).
+   Before: bare `NaN` tokens made the output invalid JSON (jq and most parsers failed).
+   *Migrate:* consumers that parsed with a lenient parser and expected float NaN should map these
+   strings back.
+6. **Markdown (PR comment) samples are inside a code fence** (d4e0bd5).
+   Before: values were rendered as Markdown, so `@name` pinged people and `</details>` broke the
+   comment. *Migrate:* scripts scraping the comment should read the fenced `text` block.
+7. **An invalid `--tolerance` (NaN, infinite, negative) is an error (exit 2)** (6392974).
+   Before: an opaque SQL error, or every value silently reported as different.
+
+Also changed in this release (behavior, not format):
+
+8. **Plain value display** (fafc322): human and Markdown output print timestamps, dates, decimals
+   and UUIDs as plain text (`2024-01-01 00:00:00`, `1.50`) instead of Python reprs
+   (`datetime.datetime(2024, 1, 1, 0, 0)`, `Decimal('1.50')`). Strings stay quoted.
+9. **Engine memory is capped at 2GB by default and spills to disk** (548f5e8). Large diffs that
+   used to hold everything in RAM (3.8 GB for 10M rows measured) now stay under the cap and may be
+   ~20% slower. *Migrate:* `--memory-limit 8GB` (or `none` for DuckDB's 80%-of-RAM default) to
+   trade memory for speed.
+
+### Fixed (no change in output format)
+
+- Iceberg `--preview` reported "proven identical" after a column was dropped and re-added with the
+  same name and type (280e4d4).
+- Iceberg `--schema-only` between snapshots compared the table's current schema instead of each
+  snapshot's (2e31340).
+- `--tolerance` treated NaN as equal to numbers and NaN/inf as different from themselves (7956c2f).
+- A retyped column (`VARCHAR '01'` vs `INTEGER 1`) was compared through an implicit cast and
+  reported equal (e923f2b).
+- A failure while writing results exited 1 ("differences") instead of 2 (1d015ed).
+- GitHub Action: inputs are passed through the environment instead of being interpolated into
+  bash (script injection); exit codes other than 0/1 are errors; existing PR comments are found
+  across pages (e7e1d49).
+
+### Added
+
+- Web UI: a top navigation bar, a Grid page (one row per comparison, one column per day, hour or
+  minute, each cell the latest run), a history strip per comparison on the run list and the run
+  page, changed-column bars and old → new example rows on the run page, and light and dark
+  themes.
+
+### Added (preview, not a stable API yet)
+
+- `lakesift.engine`: bucket-hash comparison engine for DuckDB sources and Postgres 14+ (read-only,
+  snapshot per pass, recheck of in-flight rows). Redshift and Databricks are **not supported**;
+  they are design targets only.
+- `pip install 'lake-sift[postgres]'` extra (psycopg).

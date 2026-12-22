@@ -28,6 +28,9 @@ connection, so using it as a context manager is the safe choice.
 
 from __future__ import annotations
 
+import math
+import os
+import tempfile
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import duckdb
@@ -40,6 +43,37 @@ if TYPE_CHECKING:
 
 # Number of rows pulled from a cursor at once. Too small = round-trip cost, too large = memory.
 _BATCH = 2048
+
+
+# DuckDB's own default is 80% of RAM. The cell-change join builds a hash table holding every
+# compared column of one side (~2.2 GB for 10M rows x 7 columns), so without a cap a big diff
+# can take most of a CI runner's memory. Over the cap DuckDB spills to disk instead: measured on
+# 10M rows, 2 GB costs ~20% time (7.4 s -> 9.0 s), 1 GB ~60% (12.1 s).
+DEFAULT_MEMORY_LIMIT = "2GB"
+
+
+def connect(memory_limit: str | None = DEFAULT_MEMORY_LIMIT) -> "duckdb.DuckDBPyConnection":
+    """An in-memory DuckDB connection with session settings pinned for reproducibility.
+
+    TimeZone is fixed to UTC: DuckDB otherwise uses the host's zone to relate TIMESTAMP and
+    TIMESTAMPTZ (and to render TIMESTAMPTZ), so the same inputs would diff differently on a
+    UTC CI runner and on a laptop elsewhere. A naive TIMESTAMP is therefore read as UTC.
+
+    ``memory_limit`` (e.g. ``"2GB"``) caps DuckDB's memory; work beyond it spills to the system
+    temp directory. ``None`` keeps DuckDB's default (80% of RAM).
+    """
+    con = duckdb.connect()
+    # GLOBAL so the cursors DiffResult opens for streaming inherit it too.
+    con.execute("SET GLOBAL TimeZone = 'UTC'")
+    if memory_limit is not None:
+        try:
+            con.execute("SET GLOBAL memory_limit = ?", [str(memory_limit)])
+        except duckdb.Error as exc:
+            con.close()
+            raise DiffError(f"invalid memory limit {memory_limit!r}: {exc}") from None
+        spill = os.path.join(tempfile.gettempdir(), "lake-sift-spill")
+        con.execute("SET GLOBAL temp_directory = ?", [spill])
+    return con
 
 
 class DiffError(Exception):
@@ -79,6 +113,12 @@ def _has_duplicate_keys(con, view: str, key: Sequence[str]) -> bool:
     cols = ", ".join(_q(k) for k in key)
     sql = f"SELECT 1 FROM {view} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1"
     return con.execute(sql).fetchone() is not None
+
+
+def _null_key_count(con, view: str, key: Sequence[str]) -> int:
+    """Rows whose key has a NULL in any key column."""
+    cond = " OR ".join(f"{_q(k)} IS NULL" for k in key)
+    return int(con.execute(f"SELECT count(*) FROM {view} WHERE {cond}").fetchone()[0])
 
 
 def _anti_join(select: str, outer: str, inner: str, on: str) -> str:
@@ -125,21 +165,60 @@ def _is_text(t: str) -> bool:
     return _type_matches(t, _TEXT_HINTS)
 
 
-def _diff_pred(col: str, ltype: str, *, tolerance: float | None, ignore_case: bool) -> str:
+_TEMPORAL_HINTS = ("TIMESTAMP", "DATE", "TIME")
+
+
+def _family(t: str) -> str:
+    """Coarse comparison family of a DuckDB type string."""
+    u = t.upper()
+    if "[]" in u or u.startswith(("STRUCT", "MAP", "UNION")):
+        return "nested"
+    if "INTERVAL" in u:  # before the numeric check: "INTERVAL" contains "INT"
+        return "INTERVAL"
+    if _type_matches(u, _TEMPORAL_HINTS):
+        return "temporal"
+    if _is_numeric(u):
+        return "numeric"
+    if _is_text(u):
+        return "text"
+    return u  # anything else is only comparable to its own type
+
+
+def _diff_pred(
+    col: str,
+    ltype: str,
+    *,
+    tolerance: float | None,
+    ignore_case: bool,
+    rtype: str | None = None,
+) -> str:
     """SQL boolean expression that is TRUE when a cell is considered 'different'.
 
     The default is `IS DISTINCT FROM` (NULL==NULL equal). Options:
     - tolerance: numeric columns are equal when `abs(l-r) <= tol`.
     - ignore_case: text columns are compared case-insensitively.
     Only one applies, based on the column type (left side).
+
+    When the two sides have different types from different families (e.g. VARCHAR vs
+    INTEGER), the values are compared as text. Leaving it to DuckDB's implicit cast would
+    coerce '01' to 1 and silently call the cell unchanged. Types of one family (INTEGER vs
+    BIGINT, DECIMAL vs DOUBLE, DATE vs TIMESTAMP) keep the engine's typed comparison.
     """
     lc, rc = f"l.{_q(col)}", f"r.{_q(col)}"
-    if tolerance is not None and _is_numeric(ltype):
+    if rtype is not None and rtype != ltype and _family(ltype) != _family(rtype):
+        lv, rv = f"CAST({lc} AS VARCHAR)", f"CAST({rc} AS VARCHAR)"
+        if ignore_case:
+            lv, rv = f"lower({lv})", f"lower({rv})"
+        return f"{lv} IS DISTINCT FROM {rv}"
+    if tolerance is not None and _is_numeric(ltype) and (rtype is None or _is_numeric(rtype)):
         tol = repr(float(tolerance))  # a float, so inlining is injection-safe
-        # different = NOT (both NULL, or both non-NULL and within tol)
+        # different = NOT (identical — NULL==NULL, NaN==NaN, inf==inf — or both finite and
+        # within tol). The finiteness guard matters: arithmetic on NaN/inf yields NaN, and
+        # a NaN must never be "within tolerance" of a number.
+        fin = lambda c: f"isfinite(CAST({c} AS DOUBLE))"  # noqa: E731
         return (
-            f"NOT ( ({lc} IS NULL AND {rc} IS NULL) OR "
-            f"({lc} IS NOT NULL AND {rc} IS NOT NULL AND abs({lc} - {rc}) <= {tol}) )"
+            f"NOT ( {lc} IS NOT DISTINCT FROM {rc} OR "
+            f"({fin(lc)} AND {fin(rc)} AND abs({lc} - {rc}) <= {tol}) )"
         )
     if ignore_case and _is_text(ltype):
         return f"lower({lc}) IS DISTINCT FROM lower({rc})"
@@ -194,6 +273,67 @@ def _stream_cells(con, key: list[str], compare_cols: list[str], key_join: str, p
     return factory
 
 
+def _chain(*factories):
+    """Generator factory yielding every row of each factory in turn."""
+
+    def factory() -> Iterator[Any]:
+        for f in factories:
+            yield from f()
+
+    return factory
+
+
+# Internal column name for multiset counts; prefixed so it cannot collide with user columns.
+_N = "__lakesift_n"
+
+
+def _split_duplicate_keys(con, key: Sequence[str], proj: Sequence[str]) -> None:
+    """With duplicates allowed, route keys that repeat on either side to a multiset path.
+
+    Registers `l`/`r` (rows whose key is unique on *both* sides — compared cell by cell as
+    usual) and `lm`/`rm` (`proj` + multiplicity for rows of the repeated keys). A repeated
+    key has no well-defined cell pairing, so those rows are compared as multisets: a row
+    surplus on one side is a removal/addition, however the rows are ordered.
+    """
+    kcols = ", ".join(_q(k) for k in key)
+    on = " AND ".join(f"a.{_q(k)} IS NOT DISTINCT FROM d.{_q(k)}" for k in key)
+    pcols = ", ".join(_q(c) for c in proj)
+    con.execute(
+        f"CREATE OR REPLACE VIEW dupk AS "
+        f"SELECT {kcols} FROM l_all GROUP BY {kcols} HAVING count(*) > 1 "
+        f"UNION SELECT {kcols} FROM r_all GROUP BY {kcols} HAVING count(*) > 1"
+    )
+    for side in ("l", "r"):
+        con.execute(
+            f"CREATE OR REPLACE VIEW {side} AS "
+            f"SELECT a.* FROM {side}_all a ANTI JOIN dupk d ON {on}"
+        )
+        con.execute(
+            f"CREATE OR REPLACE VIEW {side}m AS "
+            f"SELECT {', '.join('a.' + _q(c) for c in proj)}, count(*) AS {_N} "
+            f"FROM {side}_all a SEMI JOIN dupk d ON {on} GROUP BY {pcols}"
+        )
+
+
+def _surplus_sql(outer: str, inner: str, proj: Sequence[str], select: str) -> str:
+    """Rows of multiset `outer` in excess of `inner`, repeated by the excess count.
+
+    `select` is `count`-mode (`"count"` -> total surplus) or row mode (anything else)."""
+    on = " AND ".join(f"o.{_q(c)} IS NOT DISTINCT FROM i.{_q(c)}" for c in proj)
+    ocols = ", ".join(f"o.{_q(c)}" for c in proj)
+    excess = (
+        f"SELECT {ocols}, o.{_N} - coalesce(i.{_N}, 0) AS __d "
+        f"FROM {outer} o LEFT JOIN {inner} i ON {on}"
+    )
+    if select == "count":
+        return f"SELECT coalesce(sum(__d), 0) FROM ({excess}) WHERE __d > 0"
+    cols = ", ".join(_q(c) for c in proj)
+    return (
+        f"SELECT {cols} FROM (SELECT *, unnest(range(__d)) AS __i "
+        f"FROM ({excess}) WHERE __d > 0)"
+    )
+
+
 def _change_stats(
     con, key_join: str, compare_cols: list[str], preds: dict[str, str]
 ) -> tuple[int, int, list[tuple[str, int]]]:
@@ -240,7 +380,7 @@ def schema_diff(left: "Source", right: "Source", *, compare_types: bool = True) 
     type_changed) — a purely structural gate, appropriate when one side's types are
     best-effort predictions (e.g. a `SqlSchemaSource`).
     """
-    con = duckdb.connect()  # only used to normalize types; closed right away.
+    con = connect()  # only used to normalize types; closed right away.
     try:
         lschema = _probe_schema(con, left)
         rschema = _probe_schema(con, right)
@@ -261,6 +401,7 @@ def diff(
     allow_duplicates: bool = False,
     tolerance: float | None = None,
     ignore_case: bool = False,
+    memory_limit: str | None = DEFAULT_MEMORY_LIMIT,
 ) -> DiffResult:
     """Compare `left` and `right` cell by cell, keyed on `key`.
 
@@ -277,6 +418,9 @@ def diff(
         # v0: no set-diff fallback. Stop with an explicit error.
         raise DiffError("a key is required (set-diff fallback is not supported yet).")
 
+    if tolerance is not None and not (math.isfinite(tolerance) and tolerance >= 0):
+        raise DiffError(f"tolerance must be a finite number >= 0, got {tolerance!r}")
+
     exclude_set = set(exclude or [])
     columns_filter = set(columns) if columns else None
     # Projection is only enabled when the user narrows the comparison (--columns/--exclude).
@@ -285,7 +429,7 @@ def diff(
     # (schema-change detection is still based on the full schema).
     projection_active = columns_filter is not None or bool(exclude_set)
 
-    con = duckdb.connect()  # in-memory; on success DiffResult takes ownership.
+    con = connect(memory_limit)  # in-memory; on success DiffResult takes ownership.
     try:
         if projection_active:
             # Get the schema cheaply before materializing data, to decide which columns to read.
@@ -332,22 +476,40 @@ def diff(
             proj = key + compare_cols  # compare_cols excludes key, so no duplicates
             lrel = left.to_relation(con, columns=proj)
             rrel = right.to_relation(con, columns=proj)
-        lrel.create_view("l", replace=True)
-        rrel.create_view("r", replace=True)
+        lrel.create_view("l_all", replace=True)
+        rrel.create_view("r_all", replace=True)
+
+        # --- NULL key ---
+        # A NULL key has no identity: pairing it with the other side's NULL-key row would
+        # compare two unrelated rows. Refuse instead of guessing (always, duplicates or not).
+        for view, label in (("l_all", "left"), ("r_all", "right")):
+            n_null = _null_key_count(con, view, key)
+            if n_null:
+                raise DiffError(
+                    f"{label} has {n_null} row(s) with NULL in key columns {key}; "
+                    "a NULL key cannot identify a row. Filter or fill them first."
+                )
 
         # --- duplicate key ---
-        if not allow_duplicates:
-            for view, label in (("l", "left"), ("r", "right")):
+        if allow_duplicates:
+            # Repeated keys go to a multiset comparison; unique keys stay cell-level.
+            _split_duplicate_keys(con, key, key + compare_cols)
+        else:
+            for view, label in (("l_all", "left"), ("r_all", "right")):
                 if _has_duplicate_keys(con, view, key):
                     raise DiffError(
                         f"{label} has duplicate keys. Use --allow-duplicates to bypass."
                     )
+            con.execute("CREATE OR REPLACE VIEW l AS SELECT * FROM l_all")
+            con.execute("CREATE OR REPLACE VIEW r AS SELECT * FROM r_all")
 
         key_join = " AND ".join(f"l.{_q(k)} IS NOT DISTINCT FROM r.{_q(k)}" for k in key)
 
         # Build the per-column diff predicate once, shared by counting/streaming (reflects tolerance/ignore_case).
         preds = {
-            c: _diff_pred(c, lschema[c], tolerance=tolerance, ignore_case=ignore_case)
+            c: _diff_pred(
+                c, lschema[c], tolerance=tolerance, ignore_case=ignore_case, rtype=rschema[c]
+            )
             for c in compare_cols
         }
 
@@ -359,14 +521,24 @@ def diff(
             con, key_join, compare_cols, preds
         )
 
-        removed_sql = _anti_join("l.*", "l", "r", key_join)
-        added_sql = _anti_join("r.*", "r", "l", key_join)
+        removed_rows = _stream_dicts(con, _anti_join("l.*", "l", "r", key_join))
+        added_rows = _stream_dicts(con, _anti_join("r.*", "r", "l", key_join))
+        if allow_duplicates:
+            proj = key + compare_cols
+            n_removed += con.execute(_surplus_sql("lm", "rm", proj, "count")).fetchone()[0]
+            n_added += con.execute(_surplus_sql("rm", "lm", proj, "count")).fetchone()[0]
+            removed_rows = _chain(
+                removed_rows, _stream_dicts(con, _surplus_sql("lm", "rm", proj, "rows"))
+            )
+            added_rows = _chain(
+                added_rows, _stream_dicts(con, _surplus_sql("rm", "lm", proj, "rows"))
+            )
 
         return DiffResult(
             key=key,
             schema_changes=schema_changes,
-            added=_stream_dicts(con, added_sql),
-            removed=_stream_dicts(con, removed_sql),
+            added=added_rows,
+            removed=removed_rows,
             changed_cells=_stream_cells(con, key, compare_cols, key_join, preds),
             changed_rows=changed_rows,
             changed_by_column=changed_by_column,

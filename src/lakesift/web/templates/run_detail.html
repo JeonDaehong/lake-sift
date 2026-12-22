@@ -22,10 +22,10 @@
   {% set s = run.summary or {} %}
   <div class="crumb"><a href="/runs">Runs</a> / #{{ run.id }}</div>
 
-  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
-    <h1 style="margin-bottom:6px">
+  <div class="head">
+    <h1 style="margin-bottom:8px">
       <span class="dot {{ status_class(run.status) }}"></span>
-      Run #{{ run.id }} — {{ status_label(run.status) }}
+      Run #{{ run.id }} <span class="badge {{ status_class(run.status) }}" style="vertical-align:middle;margin-left:6px">{{ status_label(run.status) }}</span>
     </h1>
     <div class="actions">
       <a class="btn ghost" href="/runs/new?from_={{ run.id }}">Edit &amp; re-run</a>
@@ -39,20 +39,46 @@
     </div>
   </div>
 
-  <div class="panel" style="margin-bottom:6px">
-    <table style="border:none">
-      <tr><td class="kv" style="padding:2px 14px 2px 0">Mode</td>
-          <td>{{ kind_label(run.kind) }}</td></tr>
-      <tr><td class="kv" style="padding:2px 14px 2px 0">Left</td>
-          <td class="mono" style="overflow-wrap:anywhere">{{ run.left }} <span class="pill">{{ run.source_kind }}</span></td></tr>
-      <tr><td class="kv" style="padding:2px 14px 2px 0">Right</td>
-          <td class="mono" style="overflow-wrap:anywhere">{{ run.right }}</td></tr>
-      <tr><td class="kv" style="padding:2px 14px 2px 0">Key</td>
-          <td class="mono">{{ run.key or '—' }}</td></tr>
-      <tr><td class="kv" style="padding:2px 14px 2px 0">Duration</td>
-          <td>{{ run.duration_ms | dur }} · <span title="{{ run.created_at | when }}">{{ run.created_at | ago }}</span></td></tr>
-    </table>
+  <div class="panel meta" style="margin-bottom:14px">
+    <div class="meta-grid">
+      <div><div class="k">Left</div><div class="mono v">{{ run.left }}</div></div>
+      <div><div class="k">Right</div><div class="mono v">{{ run.right }}</div></div>
+      <div><div class="k">Key</div><div class="mono v">{{ run.key or '—' }}</div></div>
+      <div><div class="k">Mode · source</div><div class="v">{{ kind_label(run.kind) }} · <span class="pill">{{ run.source_kind }}</span></div></div>
+      <div><div class="k">Took</div><div class="mono v">{{ run.duration_ms | dur }}</div></div>
+      <div><div class="k">When</div><div class="v" title="{{ run.created_at | when }}">{{ run.created_at | when }}</div></div>
+    </div>
+    {% if history | length > 1 %}
+    <div class="hist">
+      <span class="k">This comparison over time</span>
+      <span class="strip">
+      {%- for h in history -%}
+        <a class="cell {{ status_class(h.status) }}{{ ' cur' if h.id == run.id else '' }}" href="/runs/{{ h.id }}"
+           title="#{{ h.id }} · {{ status_label(h.status) }} · {{ h.right }}" aria-label="run {{ h.id }}, {{ status_label(h.status) }}"></a>
+      {%- endfor -%}
+      </span>
+      <span class="kv">{{ history | length }} runs, oldest left</span>
+    </div>
+    {% endif %}
   </div>
+  <style>
+    .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px 22px; }
+    .meta .k, .hist .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+    .meta .v { margin-top: 3px; overflow-wrap: anywhere; }
+    .hist { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px;
+            border-top: 1px solid var(--line-soft); }
+    .hist .strip .cell { width: 14px; height: 22px; }
+    .ex { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+    .ex-card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; box-shadow: var(--shadow); }
+    .ex-key { font-family: var(--mono); font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+    .ex-row { display: grid; grid-template-columns: 110px 1fr; gap: 8px; align-items: baseline; padding: 4px 0;
+              border-top: 1px dashed var(--line-soft); font-family: var(--mono); font-size: 12.5px; }
+    .ex-row:first-of-type { border-top: none; }
+    .ex-row .col { color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
+    .o { background: var(--old-bg); color: var(--diff); text-decoration: line-through; padding: 1px 5px; border-radius: 4px; }
+    .n { background: var(--new-bg); color: var(--ok); padding: 1px 5px; border-radius: 4px; font-weight: 600; }
+    .colbars td { vertical-align: middle; }
+  </style>
 
   {% if run.status == 'running' %}
     <div class="empty">Running… this page refreshes automatically.</div>
@@ -92,8 +118,8 @@
   {% else %}
     {# ---- value diff ---- #}
     <div class="tiles">
-      <div class="tile {{ 'hi' if s.added else '' }}"><div class="k">Added</div><div class="v">{{ s.added | comma }}</div></div>
-      <div class="tile {{ 'hi' if s.removed else '' }}"><div class="k">Removed</div><div class="v">{{ s.removed | comma }}</div></div>
+      <div class="tile t-add {{ 'hi' if s.added else '' }}"><div class="k">Added rows</div><div class="v">{{ s.added | comma }}</div></div>
+      <div class="tile t-rem {{ 'hi' if s.removed else '' }}"><div class="k">Removed rows</div><div class="v">{{ s.removed | comma }}</div></div>
       <div class="tile {{ 'hi' if s.changed else '' }}"><div class="k">Rows changed</div><div class="v">{{ s.changed | comma }}</div></div>
       <div class="tile {{ 'hi' if s.changed_cells else '' }}"><div class="k">Cells changed</div><div class="v">{{ s.changed_cells | comma }}</div></div>
       <div class="tile"><div class="k">Schema Δ</div><div class="v">{{ s.schema_changes | comma }}</div></div>
@@ -105,33 +131,52 @@
 
     {% if d.schema_changes %}{{ schema_table(d.schema_changes) }}{% endif %}
 
-    {% if d.changed_by_column %}
-      <h2>Top changed columns</h2>
-      <table class="grid" style="max-width:420px">
-        <thead><tr><th>Column</th><th class="num">Changed cells</th></tr></thead>
+    {% if bars %}
+      <h2>Changed columns</h2>
+      <table class="grid colbars" style="max-width:720px">
+        <thead><tr><th style="width:190px">Column</th><th>Changed cells</th><th class="num" style="width:110px">Count</th></tr></thead>
         <tbody>
-        {% for c in d.changed_by_column %}
-          <tr><td class="mono">{{ c.column }}</td><td class="num">{{ c.count | comma }}</td></tr>
+        {% for c in bars %}
+          <tr><td class="mono">{{ c.column }}</td>
+              <td><div class="bartrack"><div class="bar" style="width:{{ c.pct }}%"></div></div></td>
+              <td class="num">{{ c.count | comma }}</td></tr>
         {% endfor %}
         </tbody>
       </table>
     {% endif %}
 
+    {% if examples %}
+      <h2>Example rows <span class="kv" style="font-weight:400">— old value → new value, grouped by key{{ sample_note(s.changed_cells, d.changed_cells, d.caps.cells) }}</span></h2>
+      <div class="ex">
+      {% for e in examples %}
+        <div class="ex-card">
+          <div class="ex-key">{{ e.key }}</div>
+          {% for c in e.cells %}
+            <div class="ex-row"><span class="col">{{ c.column }}</span>
+              <span><span class="o">{{ c.old }}</span> <span class="arrow">&rarr;</span> <span class="n">{{ c.new }}</span></span></div>
+          {% endfor %}
+        </div>
+      {% endfor %}
+      </div>
+    {% endif %}
+
     {% if d.changed_cells %}
-      <h2>Changed cells {{ sample_note(s.changed_cells, d.changed_cells, d.caps.cells) }}</h2>
-      <table class="grid">
-        <thead><tr><th>Key</th><th>Column</th><th>Old</th><th>New</th></tr></thead>
-        <tbody>
-        {% for c in d.changed_cells %}
-          <tr>
-            <td class="mono kv">{{ c.key }}</td>
-            <td class="mono">{{ c.column }}</td>
-            <td class="mono old">{{ c.old }}</td>
-            <td class="mono new">{{ c.new }}</td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table>
+      <details style="margin-top:14px">
+        <summary class="kv" style="cursor:pointer">All stored changed cells ({{ d.changed_cells | length }})</summary>
+        <table class="grid" style="margin-top:8px">
+          <thead><tr><th>Key</th><th>Column</th><th>Old</th><th>New</th></tr></thead>
+          <tbody>
+          {% for c in d.changed_cells %}
+            <tr>
+              <td class="mono kv">{{ c.key }}</td>
+              <td class="mono">{{ c.column }}</td>
+              <td class="mono old">{{ c.old }}</td>
+              <td class="mono new">{{ c.new }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </details>
     {% endif %}
 
     {{ rows_table('Added rows', d.added, s.added, d.caps.rows if d.caps else 0, 'new') }}

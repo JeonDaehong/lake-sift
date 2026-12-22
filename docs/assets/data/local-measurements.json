@@ -1,0 +1,134 @@
+{
+  "machine": {
+    "cpu": "AMD Ryzen 5 5600X 6-Core Processor",
+    "logical_cpus": 12,
+    "ram_gb": 32,
+    "os": "Windows 11",
+    "python": "3.10.11",
+    "lake_sift": "0.6.1",
+    "commit": "677f9d6",
+    "duckdb": "1.5.6",
+    "pyarrow": "25.0.1",
+    "date": "2026-12-22"
+  },
+  "repeat": 3,
+  "scaling": [
+    {
+      "rows": 100000,
+      "changed_rows": 100,
+      "format": "parquet-parquet",
+      "wall_s": 0.6205218000104651,
+      "peak_rss_mb": 95.60546875,
+      "walls": [
+        0.662,
+        0.621,
+        0.608
+      ],
+      "exit": 1,
+      "first_line": [
+        "+0 added  -0 removed  ~100 changed rows (100 cells)"
+      ]
+    },
+    {
+      "rows": 1000000,
+      "changed_rows": 1000,
+      "format": "parquet-parquet",
+      "wall_s": 1.147249300032854,
+      "peak_rss_mb": 253.32421875,
+      "walls": [
+        1.147,
+        1.16,
+        1.128
+      ],
+      "exit": 1,
+      "first_line": [
+        "+0 added  -0 removed  ~1000 changed rows (1000 cells)"
+      ]
+    },
+    {
+      "rows": 1000000,
+      "changed_rows": 1000,
+      "format": "parquet-delta",
+      "wall_s": 1.2715462999767624,
+      "peak_rss_mb": 312.671875,
+      "walls": [
+        1.272,
+        1.266,
+        1.33
+      ],
+      "exit": 1,
+      "first_line": [
+        "+0 added  -0 removed  ~1000 changed rows (1000 cells)"
+      ]
+    },
+    {
+      "rows": 3000000,
+      "changed_rows": 3000,
+      "format": "parquet-parquet",
+      "wall_s": 2.167293199978303,
+      "peak_rss_mb": 618.16015625,
+      "walls": [
+        2.167,
+        2.062,
+        2.228
+      ],
+      "exit": 1,
+      "first_line": [
+        "+0 added  -0 removed  ~3000 changed rows (3000 cells)"
+      ]
+    },
+    {
+      "rows": 10000000,
+      "changed_rows": 10000,
+      "format": "parquet-parquet",
+      "wall_s": 6.500647499982733,
+      "peak_rss_mb": 1924.40625,
+      "walls": [
+        6.143,
+        6.662,
+        6.501
+      ],
+      "exit": 1,
+      "first_line": [
+        "+0 added  -0 removed  ~10000 changed rows (10000 cells)"
+      ]
+    }
+  ],
+  "phases": {
+    "rows": 10000000,
+    "imports_s": 0.2954236000077799,
+    "diff_s": 3.5409859000355937,
+    "render_s": 2.190874099964276,
+    "wall_s": 6.44780590001028,
+    "summary": {
+      "added": 0,
+      "removed": 0,
+      "changed": 10000,
+      "changed_cells": 10000,
+      "schema_changes": 0
+    }
+  },
+  "preview": {
+    "rows_total": 5000000,
+    "rows_added_by_change": 500000,
+    "commits": 10,
+    "data_bytes": 25103167,
+    "metadata_bytes_all_snapshots": 122035,
+    "command_s": 0.09608230000594631,
+    "wall_s": 1.2772924000164494,
+    "read_bytes": 750796,
+    "exit": 1,
+    "output": [
+      "blast radius (from metadata only, no data read)",
+      "  files            1 of 19 differ  9 shared \u2192 provably identical",
+      "  rows to scan     500,000 of 9,500,000  5.3% of a full diff"
+    ]
+  },
+  "tests": {
+    "summary": "250 passed, 1 warning in 87.00s (0:01:27)",
+    "passed": 250,
+    "failed_tests": [],
+    "seconds": 88.2,
+    "commit": "7dd031f"
+  }
+}

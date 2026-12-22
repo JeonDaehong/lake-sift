@@ -1,46 +1,173 @@
-# lake-sift
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/banner-compact-dark.svg">
+    <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/banner-compact-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/banner-dark.svg">
+    <img alt="lake-sift: validate Parquet, Iceberg and Delta migrations in one command. See exactly which rows and cells differ. Two tables pass through a sieve; matching rows fade out and only the changed, removed and added rows remain." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/banner-light.svg" width="100%">
+  </picture>
+</p>
 
-[![PyPI](https://img.shields.io/pypi/v/lake-sift.svg)](https://pypi.org/project/lake-sift/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![CI](https://github.com/JeonDaehong/lake-sift/actions/workflows/ci.yml/badge.svg)](https://github.com/JeonDaehong/lake-sift/actions/workflows/ci.yml)
-[![Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-lake--sift-blue?logo=github)](https://github.com/marketplace/actions/lake-sift-data-diff)
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+<p align="center">
+  <a href="https://pypi.org/project/lake-sift/"><img alt="PyPI" src="https://img.shields.io/pypi/v/lake-sift.svg"></a>
+  <a href="https://github.com/JeonDaehong/lake-sift/blob/main/LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-blue.svg"></a>
+  <a href="https://github.com/JeonDaehong/lake-sift/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/JeonDaehong/lake-sift/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/marketplace/actions/lake-sift-data-diff"><img alt="GitHub Marketplace" src="https://img.shields.io/badge/GitHub%20Marketplace-lake--sift-blue?logo=github"></a>
+  <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue.svg"></a>
+</p>
 
-**Value-level data diff for the lakehouse era.**
+**Validate Parquet, Iceberg and Delta migrations in one command, not a pile of
+hand-written queries. See exactly which rows and cells differ.**
 
-`lake-sift` compares two datasets down to the individual cell — on a single node,
-with **no Spark, no warehouse, and no framework lock-in**. It diffs Parquet files,
-Iceberg snapshots, and Delta versions today, mixing them freely through pluggable
-source adapters.
+`lake-sift` compares two datasets row by row and cell by cell, on one machine, with no
+Spark, no warehouse and no framework. Today it reads **Parquet files, Iceberg snapshots
+and Delta versions**, in any mix. It prints the rows that exist on one side only, and for
+rows that exist on both, every cell that changed with its old and new value. The exit
+code (`0` same, `1` differs, `2` could not compare) makes it a CI gate.
+
+> **This README follows `main`.** The latest release on PyPI is 0.6.0. Parts marked
+> *(main only)* and everything in the [unreleased section of the CHANGELOG](https://github.com/JeonDaehong/lake-sift/blob/main/CHANGELOG.md)
+> are not in it yet, and the numbers and screens on this page were made with `main`.
+> To try them now: `pip install "lake-sift[web] @ git+https://github.com/JeonDaehong/lake-sift.git@main"`
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/cards-dark.svg">
+    <img alt="Measured on one desktop PC: 1.1 seconds to compare 1 million rows per side; Iceberg --preview in 96 ms reading 733 KB of a 23.9 MB table; 250 tests passed; 0 servers to run." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/cards-light.svg" width="100%">
+  </picture>
+</p>
+<p align="center"><sub>
+  Measured on one desktop PC, no network: AMD Ryzen 5 5600X 6-Core Processor (12 threads), 32 GB RAM, NVMe SSD, Windows 11, Python 3.10.11, DuckDB 1.5.6, PyArrow 25.0.1, lake-sift 0.6.1 at commit <code>677f9d6</code>, 2026-12-22. <b>1M rows</b>: two Parquet files, 5 columns, 0.1% of rows changed, median of 3 runs of the whole <code>lake-sift a.parquet b.parquet -k order_id</code> process, start-up included. <b>--preview</b>: a 5,000,000-row Iceberg table (local SQLite catalog, 10 appends), previewing the last append of 500,000 rows; bytes the process read from disk while the command ran, after imports. <b>Tests</b>: the full <code>pytest</code> suite at commit <code>7dd031f</code>, 250 passed, 0 failed. Reproduce: <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/measure_local.py"><code>measure_local.py</code></a>. Slower and memory-hungry cases are in <a href="#benchmarks">Benchmarks</a>.
+</sub></p>
+
+<p align="center">
+  <img alt="An animated terminal recording of lake-sift on a 1,000,000-row orders table, a Parquet export of the old system against the migrated Delta table. The first command shows 999,998 rows differing because the loader rewrote updated_at. The second, with -x updated_at, reports 1 added row, 2 removed rows and 4 changed cells: one status from shipped to paid and three amounts off by one cent. The wall-clock time is printed under each command. With reduced motion the full transcript is shown." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/terminal-demo.svg" width="800">
+</p>
+<p align="center"><sub>
+  Played back from a real run, at real speed (only the typing is simulated):
+  <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/record_terminal.py"><code>record_terminal.py</code></a>
+  builds the two tables, runs the commands in a pseudo-terminal and records when each line arrived
+  (<a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/terminal-demo.txt">plain transcript</a>). 1,000,000 rows per side on a Windows PC.
+</sub></p>
+
+### Every run, kept and browsable
+
+`pip install "lake-sift[web]"` and `lake-sift web` give you a local page that keeps every
+comparison: start one from a form, see each table's history as a colour strip, and open a
+run to see which columns changed and example rows with the old and new value.
+*(main only: the grid, the history strips, this run page and the theme switch are not in
+0.6.0 on PyPI yet; install from git as shown above to use them.)*
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-grid-dark.png">
+    <img alt="The lake-sift web UI grid page: one row per comparison (customers, orders, payments, products, shipments, each a legacy Parquet export against a Delta table) and one column per nightly load. Cells are red where the load differed, grey where the comparison could not run, green where it matched; the latest shipments load is red again." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-grid-light.png" width="100%">
+  </picture>
+</p>
+
+<details open>
+<summary>Run list and a single run</summary>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-runs-dark.png">
+    <img alt="The lake-sift web UI run list: totals of 25 runs, 16 identical, 8 with differences, 1 error, then one row per run with its status badge, the two sides, the key, the change counts, a history strip of that comparison and the time it took." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-runs-light.png" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-dark.png">
+    <img alt="A single run in the lake-sift web UI: orders.parquet against delta:lake/orders@0 differs. Tiles show 0 added, 1,204 removed, 37 rows and 37 cells changed. A bar shows all 37 changed cells are in the amount column, and example cards show each key with the old amount struck through and the new one, such as 339.32 to 339.31." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-light.png" width="100%">
+  </picture>
+</p>
+
+</details>
+
+<p align="center"><sub>
+  Screenshots of the real web UI on demo data: a made-up shop migration with five tables
+  and five nightly loads, built and captured by
+  <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/make_web_demo.py"><code>make_web_demo.py</code></a>.
+  The theme button switches light and dark; these follow your GitHub theme.
+</sub></p>
+
+**Contents** ·
+[Web UI](#every-run-kept-and-browsable) ·
+[Try it in 30 seconds](#try-it-in-30-seconds) ·
+[How it works](#how-it-works) ·
+[How it compares](#how-it-compares) ·
+[Benchmarks](#benchmarks) ·
+[What it is bad at](#what-it-is-bad-at) ·
+[Roadmap](#roadmap) ·
+[Features](#features) ·
+[Usage](#usage) ·
+[GitHub Action](#github-action)
+
+## Try it in 30 seconds
+
+```bash
+pip install lake-sift
+
+# two tiny Parquet files: id 2 is removed, id 4 is added, id 3 changes
+python -c "import pyarrow as pa, pyarrow.parquet as pq; pq.write_table(pa.table({'id':[1,2,3],'amount':[10.0,4.25,19.9]}),'a.parquet'); pq.write_table(pa.table({'id':[1,3,4],'amount':[10.0,21.9,12.0]}),'b.parquet')"
+
+lake-sift a.parquet b.parquet --key id
+```
 
 ```console
-$ lake-sift a.parquet b.parquet --key id
 +1 added  -1 removed  ~1 changed rows (1 cells)
-  top changed columns: v (1)
-- id=1, v='a'
-+ id=4, v='d'
-~ [id=3] v: 'c' → 'C'
+  top changed columns: amount (1)
+- id=2, amount=4.25
++ id=4, amount=12.0
+~ [id=3] amount: 19.9 → 21.9
 ```
 
-It is a library with a thin CLI on top, so the same diff powers both an
-interactive review and a CI gate (via exit codes).
+The exit code is `1` because the files differ. Point it at your own data next:
 
-**Use it in CI** straight from the
-[GitHub Marketplace](https://github.com/marketplace/actions/lake-sift-data-diff):
-
-```yaml
-- uses: JeonDaehong/lake-sift@v0
-  with:
-    left: "iceberg:prod/sales.orders@main"
-    right: "iceberg:prod/sales.orders@staging"
-    key: order_id
-    extras: iceberg
-    fail-on-diff: "true"   # block the PR when the data differs
+```bash
+lake-sift export.parquet "delta:/data/orders@12" -k order_id -x updated_at   # Parquet vs a Delta version
+lake-sift "iceberg:prod/sales.orders@1001" "iceberg:prod/sales.orders@1042" -k order_id   # two snapshots
 ```
 
-See [GitHub Action](#github-action) below for the full input list.
+Iceberg and Delta need an extra: `pip install "lake-sift[iceberg]"` or `"lake-sift[delta]"`
+([all extras](#installation)). To gate a pull request, use the
+[GitHub Action](#github-action).
 
-## Why lake-sift
+## How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/how-it-works-dark.svg">
+    <img alt="How lake-sift works today. 1: name two sides, such as a Parquet file and an Iceberg snapshot or Delta version. 2: source adapters read only the key and the compared columns; Parquet is scanned in place, Iceberg and Delta go through PyIceberg or delta-rs into Arrow. 3: DuckDB SQL on a single node rejects NULL or duplicate keys, finds rows on one side with an ANTI JOIN, and joins on the key to compare each column with IS DISTINCT FROM; counts come first and rows are streamed. 4: the answer is removed, added and changed rows in the terminal, JSON or Markdown, with exit code 0, 1 or 2. Separately, --preview reads only Iceberg manifests to bound a diff without reading data." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/how-it-works-light.svg" width="100%">
+  </picture>
+</p>
+
+- **Read less.** Only the key and the columns you compare are read; `--exclude` drops
+  columns that always differ (load timestamps, audit columns).
+- **Compare in SQL.** The comparison is DuckDB SQL. `NULL` equals `NULL` in value
+  columns, a `NULL` or duplicate key is an error instead of a silent mismatch, and
+  timestamps are compared in UTC whatever the machine's time zone *(main only: the `NULL`
+  key error and the UTC rule)*.
+- **Answer at the cell.** A changed row is reported as `~ [key] column: old → new`, not
+  just "row hash differs".
+
+## How it compares
+
+What each tool does today, from its own docs and issues (checked December 2026).
+
+| | Compares | Parquet / Iceberg / Delta, row by row | Databases | Many tables per run | Runs on | License |
+|---|---|---|---|---|---|---|
+| **lake-sift** | files and lakehouse snapshots, mixed | **Yes** | No ([Roadmap](#roadmap)) | No ([Roadmap](#roadmap)) | one machine (DuckDB) | Apache-2.0 |
+| [reladiff](https://github.com/erezsh/reladiff) | two database tables | No (only through a DuckDB view, unverified) | Yes | No | one machine, hashing in the DB | MIT |
+| [data-validation-tool](https://github.com/GoogleCloudPlatform/professional-services-data-validator) | databases via Ibis | No row validation on file sources; no Iceberg/Delta | Yes | Yes | one machine | Apache-2.0 |
+| [Lakebridge Reconcile](https://github.com/databrickslabs/lakebridge) | a source against Databricks | Only Delta, as the Databricks target | Yes, target must be Databricks | Yes | Databricks | Databricks License |
+| [datacompy](https://github.com/capitalone/datacompy) | dataframes you already loaded | You load them | You load them | No | Pandas / Polars / Spark | Apache-2.0 |
+| [SQLMesh `table_diff`](https://sqlmesh.readthedocs.io/en/stable/guides/tablediff/) | two tables in one engine | Only what that engine can query | Yes, one engine (cross-engine is paid Tobiko Cloud) | Yes, by model | SQLMesh project | Apache-2.0 |
+
+Pick lake-sift when both sides are files or lakehouse tables and you want the exact rows
+and cells. Pick a database tool when both sides live in databases today.
+
+<details>
+<summary>Why lake-sift stays small</summary>
 
 Most data-diff tools are bound to something heavier — a warehouse, a transform
 framework, a JVM cluster, or a catalog. `lake-sift` deliberately stays small and
@@ -61,13 +188,140 @@ Being format-native also buys speed rather than costing it: `--preview` bounds a
 Iceberg's own manifests in milliseconds, reading no data — no Spark, and no change
 tracking that had to be enabled before the change you want to inspect.
 
+</details>
+
+## Benchmarks
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/bench-dark.svg">
+    <img alt="Bar chart. Comparing two 10-million-row PostgreSQL tables: reladiff 0.6.0 with 8 threads took 11.2 s when identical, 15.1 s with 20 differing keys and 44.9 s with 1% scattered differences; pulling both tables into DuckDB and joining was fastest at 2.3, 2.3 and 2.4 s, with the database and the client on the same machine so almost nothing crossed a network, and it held about 1,650 MB in memory. The new lake-sift engine is not measured yet. Peak client memory in the 1% case: reladiff 248 MB, DuckDB pull 1,668 MB, lake-sift 0.6.0 on a Parquet export of the same data 3,839 MB." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/bench-light.svg" width="860">
+  </picture>
+</p>
+
+This is the baseline the next engine has to beat. **lake-sift does not read PostgreSQL
+yet**, so its new engine has an empty slot until it is measured on the same setup.
+
+> **The fastest column is "pull everything + DuckDB join", and that is not hidden here.**
+> It ran with PostgreSQL and the client on the same machine over a unix socket, so moving
+> all 20,000,000 rows cost almost no network time, and it held **1,649–1,668 MB** of memory
+> doing so. Across a real network the same pull has to move about 2.26 GB, roughly 18 s at
+> 1 Gbps (calculated, not measured).
+
+| 10M rows per side (time · peak client memory) | reladiff 0.6.0, 8 threads | Pull all + DuckDB join (same host, no network) | lake-sift 0.6.0 | lake-sift new engine |
+|---|---:|---:|---:|---:|
+| Identical | 11.2 s · 32 MB | **2.3 s** · 1,649 MB | n/a (no PostgreSQL) | not measured yet |
+| 20 keys differ | 15.1 s · 55 MB | **2.3 s** · 1,650 MB | n/a | not measured yet |
+| 1% differ, scattered | 44.9 s · 248 MB | **2.4 s** · 1,668 MB | 5.5 s · **3,839 MB** on a Parquet export | not measured yet |
+| Rows sent to the client, identical case | 208 | all 20,000,000 | n/a | not measured yet |
+<!-- new-engine: fill the last column from bench results with tool = "lake-sift-engine", then re-run docs/assets/scripts/make_charts.py -->
+
+- **Setup.** PostgreSQL 16 with both tables on one AWS EC2 `m7i.2xlarge` (8 vCPU, 32 GB,
+  Ubuntu 24.04), client on the same host over a unix socket, so there is **no network
+  cost**. 7 columns (`bigint` key, text, float, numeric, timestamptz, text, int with 10%
+  NULL), about 1.37 GB per table. Measured 2026-12-22, one run each.
+- **What it says.** On one host, pulling everything and joining is fastest but costs
+  memory and moves every row; across a real network that changes (about 18 s per 1 Gbps
+  just to move 2.26 GB, calculated, not measured). reladiff moves almost nothing when
+  tables match but re-scans them at every step, and downloads everything when differences
+  are scattered.
+- **Where lake-sift loses today.** 3.8 GB peak memory for 10M rows of Parquet, and
+  Iceberg/Delta tables are loaded whole into memory. See [What it is bad at](#what-it-is-bad-at).
+- **Correctness probes** on the same setup: reladiff reported 4 known-different cases as
+  equal (key separator collision, `NULL` vs the text `'<null>'`, `DECIMAL` scale, timestamp
+  precision), rounded away a 5.5e-17 float difference by design, and failed with an error
+  on 2 (`NULL` vs `''`, text keys). With the server in a
+  non-UTC zone and 8 threads it reported 166,025 false differences on identical tables
+  ([reladiff#96](https://github.com/erezsh/reladiff/issues/96)). The plain DuckDB join got
+  every case right except a duplicated key, which a join hides.
+- **Reproduce.** Scripts and raw results:
+  [`bench/reladiff_baseline/`](https://github.com/JeonDaehong/lake-sift/tree/main/bench/reladiff_baseline).
+  Every number and condition: [`bench/reladiff_baseline/README.md`](https://github.com/JeonDaehong/lake-sift/blob/main/bench/reladiff_baseline/README.md).
+  Chart: [`make_charts.py`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/make_charts.py).
+
+### How lake-sift grows with rows, on one PC
+
+These are the numbers behind the cards at the top, measured on one desktop PC with no
+network in the way.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/scaling-dark.svg">
+    <img alt="Line charts of wall time and peak memory against rows per side: 100k rows 0.6 s and 96 MB, 1M rows 1.1 s and 253 MB, 3M rows 2.2 s and 618 MB, 10M rows 6.5 s and 1,924 MB. A bar splits the 10M-row run into imports 0.30 s, diff 3.54 s and printing 2.19 s." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/scaling-light.svg" width="860">
+  </picture>
+</p>
+
+| Rows per side (Parquet vs Parquet, 0.1% changed) | Wall time, whole CLI run | Peak memory | What to notice |
+|---|---:|---:|---|
+| 100,000 | 0.62 s | 96 MB | mostly start-up: Python, DuckDB and the imports |
+| 1,000,000 | 1.15 s | 253 MB | the 1M card |
+| 3,000,000 | 2.17 s | 618 MB | 3× the rows, 1.9× the time |
+| 10,000,000 | 6.50 s | 1,924 MB | memory grows with rows: about 202 bytes per row per side at this size |
+| 1,000,000, Parquet vs **Delta** | 1.27 s | 313 MB | the Delta side is read through delta-rs into Arrow |
+
+- **Setup.** AMD Ryzen 5 5600X 6-Core Processor (12 threads), 32 GB RAM, NVMe SSD, Windows 11, Python 3.10.11, DuckDB 1.5.6, PyArrow 25.0.1, lake-sift 0.6.1 at commit `677f9d6`, 2026-12-22. Two generated tables per size (`order_id`, `customer_id`, `status`, `amount`, `created_at`), 0.1% of `amount` values changed. Each number is the median of 3 fresh processes of the CLI; peak memory is the process's peak working set. The 10M-row split runs the same diff through the Python API: imports 0.30 s, `diff()` with counts 3.54 s, fetching and printing the changed rows 2.19 s.
+- **Reproduce.** [`measure_local.py`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/measure_local.py) writes every number to
+  [`local-measurements.json`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/data/local-measurements.json);
+  [`make_cards.py`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/make_cards.py) draws the cards and this chart from that file only.
+
+## What it is bad at
+
+Use something else, or wait for the [Roadmap](#roadmap), when:
+
+- **Either side is a database.** lake-sift has no PostgreSQL, MySQL, Redshift, Databricks
+  SQL or Snowflake connector. Today you would export to Parquet first.
+- **Tables are very large Iceberg or Delta tables.** The selected columns of the whole
+  table are loaded into memory through Arrow. Hundreds of millions of rows will run out
+  of memory before anything else. Parquet is scanned lazily, but memory still grows with
+  rows: 1.9 GB peak for 10M rows × 5 columns on the PC above, and 3.8 GB for
+  10M rows × 7 columns in the PostgreSQL-export benchmark.
+- **You need to check a whole schema.** One command compares one pair of tables. There is
+  no table list, automatic pairing, key guessing or "rerun only the failures" yet.
+- **The data is still changing.** Pin immutable versions (a file, an Iceberg snapshot id,
+  a Delta version). A moving branch such as `@main` shows rows written in between as
+  differences; there is no re-check of in-flight rows yet.
+- **There is no usable key.** A key is required, a `NULL` key is an error, and duplicate
+  keys need `--allow-duplicates` (multiset comparison, no cell-level pairing; both
+  *main only*).
+- **You want `--preview` on Delta.** The metadata-only preview is Iceberg only.
+- **You want monitoring, scheduling or data-quality rules.** lake-sift only diffs. Call it
+  from Airflow, Dagster or CI.
+
+## Roadmap
+
+> **Not available yet.** Everything below is planned work, not a feature of any released
+> version.
+
+Next (planned for 0.7):
+
+- **PostgreSQL as a source** (read-only, snapshot-pinned), compared with Parquet, Iceberg,
+  Delta or another PostgreSQL table.
+- **A new engine** that hashes rows into buckets inside each source in one scan, compares
+  bucket sums, and fetches only the buckets that differ. One normalization spec for every
+  engine, tested so it gives the same answer as a full comparison.
+- **Migration runs**: a schema or a list of tables in one command, automatic table and
+  column pairing, key guessing that is verified before use, cheap checks first (schema,
+  row count, aggregates) then row level, concurrency and cost limits, rerun only the
+  failures, and one status report: same / different / could not check.
+- **Data that changes during the check**: pin a point in time where the engine allows it,
+  and re-check reported rows so rows still being replicated are labelled as in flight
+  instead of as differences.
+
+Later:
+
+- **Redshift and Databricks.** SQL generation and conformance tests come first. They will
+  be called supported only after those tests pass against real accounts.
+- Streaming reads for large Iceberg and Delta tables, metadata skipping for Delta, and a
+  native core where measurements show it pays off.
+
 ## Features
 
 - **Schema diff** — added / removed columns, type changes.
 - **Row diff** — keys present only on one side (added / removed).
 - **Cell diff** — for shared keys, per-column `old → new` changes.
-- **Single & composite keys**, with duplicate-key detection.
-- **`NULL == NULL` treated as equal** (unlike default SQL semantics).
+- **Single & composite keys**, with duplicate-key detection. With `--allow-duplicates` *(main only)*, rows of a repeated key are compared as a multiset (a surplus row is reported as removed/added; such rows carry only the key and compared columns, and have no cell-level pairing).
+- **`NULL == NULL` treated as equal** in compared columns (unlike default SQL semantics). A NULL in a *key* column is an error (exit 2): it cannot identify a row *(main only)*.
+- **Time-zone independent** *(main only)* — comparisons run with the session zone pinned to UTC, so a naive `TIMESTAMP` is read as UTC and `TIMESTAMPTZ` values are reported in UTC, whatever the host's zone.
 - **Column scoping** — `--columns` (only these) / `--exclude` (skip these, e.g. `updated_at`).
 - **Schema-only mode** — `--schema-only` compares just the schemas (no key, no data read) as a pre-execution / contract gate.
 - **Predicted-schema diff** — `SqlSchemaSource` infers a SQL query's output schema (via SQLGlot) to gate a change *before it runs*.
@@ -75,7 +329,7 @@ tracking that had to be enabled before the change you want to inspect.
 - **Job auditing** — `audit(table, key=[...])` wraps a Python job and diffs the Iceberg table before vs after, isolating exactly what the job did (`@^` does the same for jobs you don't control).
 - **Output modes** — human-readable color, machine-readable JSON, a Markdown report (for PR comments / CI step summaries), or summary-only.
 - **CI-friendly exit codes** — `0` equal, `1` differences, `2` error.
-- **Web UI** — `lake-sift web` serves a run-history dashboard: trigger a diff from a form, browse past runs with status badges, and inspect results. Optional (`pip install "lake-sift[web]"`).
+- **Web UI** — `lake-sift web` serves a local run-history page: trigger a diff from a form, browse past runs with status badges, and inspect a run. On `main` only: per-comparison history strips, a colour grid of every comparison over time, a run page with changed columns and old → new example rows, and light and dark themes. Optional (`pip install "lake-sift[web]"`).
 - **Single-node engine** — heavy comparison runs as DuckDB SQL; Python is a thin orchestrator.
 
 ## Common workflows
@@ -84,6 +338,9 @@ The real situations teams reach for `lake-sift`. Each is a short recipe — the
 [Usage](#usage) section below has the full flag reference and the Python API.
 
 ### 1. Review a data-pipeline change the way you review code
+
+<details>
+<summary>Show the recipe</summary>
 
 You changed a SQL model in a PR. You want to see *how the output moves* — not
 whether the source data happened to drift overnight. Pin **one immutable input**,
@@ -98,9 +355,14 @@ python examples/deployment-gate/run_gate.py \
 ```
 
 Try it with zero setup: `python examples/deployment-gate/run_gate.py --demo`.
-Full write-up in [`examples/deployment-gate/`](examples/deployment-gate).
+Full write-up in [`examples/deployment-gate/`](https://github.com/JeonDaehong/lake-sift/tree/main/examples/deployment-gate).
+
+</details>
 
 ### 2. Block a breaking schema change *before* the pipeline runs
+
+<details>
+<summary>Show the recipe</summary>
 
 A PR renames or drops a column a downstream table depends on. Catch it
 statically — no data read, no pipeline run — by diffing the schema the new query
@@ -112,7 +374,12 @@ lake-sift "iceberg:prod/sales.orders" "sql:model.sql" --schema-only \
 # - column discount (DOUBLE)     ← the downstream contract would break; exit 1 fails the check
 ```
 
+</details>
+
 ### 3. Know a diff's blast radius *before* you run it
+
+<details>
+<summary>Show the recipe</summary>
 
 Diffing a billion-row table is expensive, and most of the time the answer is "almost
 nothing changed". Ask the table's own metadata first — `--preview` reads manifests only,
@@ -134,7 +401,12 @@ lake-sift "iceberg:prod/sales.orders@1001" "iceberg:prod/sales.orders@1042" -k o
 The last line is a *proof*, not an estimate: nothing existing was modified. Details in
 [Metadata-only diff preview](#metadata-only-diff-preview).
 
+</details>
+
 ### 4. See exactly what a job just did (`@^`)
+
+<details>
+<summary>Show the recipe</summary>
 
 A Spark job finished and committed to Iceberg. What did it actually change? The table
 only records where it is *now* — but every commit has a parent, so `@^` makes "just
@@ -154,7 +426,12 @@ job is your **own Python** — an Airflow `PythonOperator`, a Dagster op, a cron
 [`audit()`](#audit-a-python-job-audit) wraps the same before/after diff around the
 block and stays exact even when the write spans several snapshots.
 
+</details>
+
 ### 5. Audit a change before you publish it (Write-Audit-Publish)
+
+<details>
+<summary>Show the recipe</summary>
 
 Write to an isolated staging branch, diff it against `main`, and only merge if the
 diff is what you expect. The non-zero exit code makes it an orchestration gate:
@@ -164,7 +441,12 @@ lake-sift "iceberg:prod/sales.orders@main" "iceberg:prod/sales.orders@staging" -
   || echo "staging differs from main — review before publishing"
 ```
 
+</details>
+
 ### 6. Validate a migration, backfill, or export
+
+<details>
+<summary>Show the recipe</summary>
 
 Did the Parquet export match the live table? Did a backfill land exactly the rows
 you expected? Mix formats freely — the diff reads the same across all of them:
@@ -174,11 +456,16 @@ lake-sift export.parquet "iceberg:prod/sales.orders@1042" -k order_id   # export
 lake-sift "delta:/data/sales@11" "delta:/data/sales@12" -k order_id     # audit two Delta versions
 ```
 
+</details>
+
 ### 7. Turn any of the above into a CI gate with a PR comment
+
+<details>
+<summary>Show the recipe</summary>
 
 Drop the diff into GitHub Actions: it writes the report to the job summary, posts
 it as a sticky PR comment, and fails the check when the data differs. Copy a
-workflow from [`examples/github-actions/`](examples/github-actions):
+workflow from [`examples/github-actions/`](https://github.com/JeonDaehong/lake-sift/tree/main/examples/github-actions):
 
 ```yaml
 - uses: JeonDaehong/lake-sift@v0
@@ -197,6 +484,8 @@ workflow from [`examples/github-actions/`](examples/github-actions):
 > writes and shows those in-between rows as spurious diffs. See
 > [Iceberg snapshots & branches](#iceberg-snapshots--branches) for details.
 
+</details>
+
 ## Installation
 
 ```bash
@@ -205,6 +494,14 @@ pip install "lake-sift[iceberg]"  # with the Iceberg source (PyIceberg)
 pip install "lake-sift[delta]"    # with the Delta source (delta-rs)
 pip install "lake-sift[sql]"      # with SQL output-schema prediction (SQLGlot)
 pip install "lake-sift[web]"      # with the web UI (FastAPI + uvicorn)
+```
+
+These install the latest release on PyPI (0.6.0). Features marked *(main only)* in this
+README are not released yet; to use them, install `main` from git (any extras work the same
+way):
+
+```bash
+pip install "lake-sift[web] @ git+https://github.com/JeonDaehong/lake-sift.git@main"
 ```
 
 Or install from source (for development):
@@ -239,6 +536,9 @@ Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 `--sample/-n`, `--top`, `--version`.
 
 ### Schema-only checks (pre-execution gate)
+
+<details>
+<summary>Show details</summary>
 
 `--schema-only` compares just the two **schemas** — no `--key`, and **no data is
 read** (Iceberg/Delta report their schema from metadata; Parquet reads only the
@@ -313,7 +613,12 @@ Without these flags, the full rows are read and shown as before. A column named 
 `--columns` that exists on *neither* side is treated as an error (exit `2`) rather
 than silently ignored, so a typo can't quietly turn a CI gate into a no-op.
 
+</details>
+
 ### Metadata-only diff preview
+
+<details>
+<summary>Show details</summary>
 
 `--preview` answers *"is it worth running the real diff, and what would it cost?"* — from
 the table's metadata alone, reading **no data at all**. It is the value-level counterpart
@@ -397,7 +702,12 @@ p.partitions_touched  # [{"dt": "2026-07-15"}, ...]
 p.to_dict()           # / p.to_json()
 ```
 
+</details>
+
 ### Iceberg snapshots & branches
+
+<details>
+<summary>Show details</summary>
 
 Either operand may be an Iceberg table instead of a file, using the form
 `iceberg:<catalog>/<namespace>.<table>[@<snapshot_id-or-ref>[^]]`. After `@`, an
@@ -462,7 +772,12 @@ Requires the `iceberg` extra (`pip install "lake-sift[iceberg]"`). For finer
 control (branch/tag `ref`, row filters, field projection, an already-loaded table) use
 `IcebergSource` from the Python API.
 
+</details>
+
 ### Delta tables
+
+<details>
+<summary>Show details</summary>
 
 Either operand may be a Delta Lake table, using the form
 `delta:<path-or-uri>[@<version>]`. The path is a local directory or any URI
@@ -481,7 +796,12 @@ Requires the `delta` extra (`pip install "lake-sift[delta]"`). For finer control
 (column projection, predicate filters, storage credentials, an already-loaded
 table) use `DeltaSource` from the Python API.
 
+</details>
+
 ### Deployment gate — attributing a value diff to a code change
+
+<details>
+<summary>Show details</summary>
 
 A value diff of *yesterday's production table* vs *today's freshly built table* is
 **confounded by time**: it mixes the pipeline change you want to review with source
@@ -499,7 +819,7 @@ pinned input  ─┬─▶  OLD sql  ─▶  output_old ─┐
 
 lake-sift is the comparator on the right; the thin "pin, run old, run new"
 orchestration on the left is a copy-pasteable recipe in
-[`examples/deployment-gate/`](examples/deployment-gate) (single-node DuckDB, no
+[`examples/deployment-gate/`](https://github.com/JeonDaehong/lake-sift/tree/main/examples/deployment-gate) (single-node DuckDB, no
 warehouse — the framework-free analogue of Datafold / SQLMesh `table_diff`). Try it
 with zero setup:
 
@@ -511,7 +831,12 @@ This complements the two static gates above: `--schema-only` (+ `sql:` predictio
 catches a *schema* break before the pipeline runs; the deployment gate catches how
 the *values* move once it does.
 
+</details>
+
 ### GitHub Action
+
+<details>
+<summary>Show details</summary>
 
 Run the diff as a CI step: it writes the Markdown report to the job summary,
 optionally posts it as a sticky pull-request comment, and (by default) fails the
@@ -540,13 +865,18 @@ Key inputs: `left`, `right`, `key` (required); `columns`, `exclude`, `tolerance`
 Outputs: `diff` (`true`/`false`), `exit-code`, `report` (path to the Markdown file).
 Lakehouse credentials are supplied by your workflow's `env`/`secrets` — the action
 only invokes lake-sift. Full examples live in
-[`examples/github-actions/`](examples/github-actions).
+[`examples/github-actions/`](https://github.com/JeonDaehong/lake-sift/tree/main/examples/github-actions).
 
 **Versioning.** `@v0` is a moving tag that always points at the latest `0.x`
 release — convenient, and safe while the API is pre-1.0. Pin an exact release
 (`@v0.6.1`) if you'd rather opt into upgrades deliberately.
 
+</details>
+
 ### Python API
+
+<details>
+<summary>Show details</summary>
 
 The CLI is a thin wrapper over the library — both share the same core.
 
@@ -641,7 +971,12 @@ with diff(left, right, key=["order_id"]) as result:
     print(result.summary())
 ```
 
+</details>
+
 ### Web UI
+
+<details>
+<summary>Show details</summary>
 
 A small run-history dashboard over the same engine — for when you'd rather click than
 type, or want a shared record of who diffed what. It never re-implements comparison logic;
@@ -654,15 +989,28 @@ lake-sift web                       # serves http://127.0.0.1:7438
 lake-sift web --host 0.0.0.0 --port 7438 --db ~/.lake-sift/history.db
 ```
 
+> **Security:** the web UI has no authentication. On the default loopback bind it refuses
+> cross-site form posts and foreign `Host` headers (CSRF / DNS rebinding; *main only*, 0.6.0
+> does not refuse them). With
+> `--host 0.0.0.0`, anyone who can reach the port can run diffs with the server's
+> credentials — put it behind an authenticating proxy.
+
 The default port is **7438** (`SIFT` on a phone keypad) — chosen to avoid the usual
 open-source ports (Airflow/Jenkins 8080, Superset 8088, Grafana 3000, …).
 
 - **Runs** — every diff/schema/preview run with a status badge (identical · differences ·
-  schema change · running · error), what was compared, and how long it took.
+  schema change · running · error), what was compared, a colour strip of that comparison's
+  recent runs *(main only)*, and how long it took.
 - **New diff** — a form for the two sources, key, and options; the same source syntax as the
   CLI (`iceberg:…`, `delta:…`, a Parquet path).
-- **Run detail** — summary tiles, schema changes, changed cells, and a re-run / edit / delete
-  action. A running diff refreshes itself until it lands.
+- **Grid** *(main only)* — one row per comparison (both sides without their pinned version) and one
+  column per day, hour or minute, each cell coloured by the latest run in it and linked to
+  that run. The day-by-day view of a migration that is loaded every night.
+- **Run detail** — summary tiles, schema changes, changed cells and a re-run / edit / delete
+  action. *Main only:* the history strip of the same comparison, changed columns with bars,
+  example rows with the old → new value, and all stored changed cells. A running diff
+  refreshes itself until it lands.
+- **Theme** *(main only)* — light and dark, following the system setting until you press the Theme button.
 - **Connections** — a read-only view of what this server can reach (see below).
 
 Run history is stored in a SQLite file (default `~/.lake-sift/history.db`). Only the diff
@@ -716,13 +1064,15 @@ is loadable, and the catalogs found in `~/.pyiceberg.yaml`. It shows only that s
 set, **never a secret value** — there is no place in the UI to enter or store credentials, by
 design.
 
+</details>
+
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Identical — no differences |
 | `1` | Differences found |
-| `2` | Error — comparison not possible (missing key, unreadable input, duplicate keys, …) |
+| `2` | Error — comparison not possible (missing key, NULL in a key column, unreadable input, duplicate keys, …) |
 
 ## Non-goals
 
@@ -743,7 +1093,10 @@ lake-sift/
 │   ├── render/          # human (color) and json renderers
 │   ├── web/             # optional web UI (FastAPI) — run-history dashboard
 │   └── cli.py           # typer CLI
-└── tests/
+├── tests/
+├── bench/               # reproducible benchmark scripts and raw results
+└── docs/
+    └── assets/          # README images and the scripts that draw them
 ```
 
 ## Contributing
@@ -763,8 +1116,8 @@ license — no separate CLA is required.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE) © 2026 JeonDaehong.
-See [NOTICE](NOTICE) for attribution notices.
+Licensed under the [Apache License, Version 2.0](https://github.com/JeonDaehong/lake-sift/blob/main/LICENSE) © 2026 JeonDaehong.
+See [NOTICE](https://github.com/JeonDaehong/lake-sift/blob/main/NOTICE) for attribution notices.
 
 ```
 Unless required by applicable law or agreed to in writing, software

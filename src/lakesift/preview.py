@@ -50,7 +50,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
 import duckdb
 
-from lakesift.core import DiffError, _probe_schema, _schema_changes
+from lakesift.core import DiffError, _probe_schema, _schema_changes, connect
 from lakesift.result import SchemaChange
 from lakesift.sources.base import DataFileStats
 
@@ -259,7 +259,9 @@ class PreviewResult:
     def to_json(self, *, indent: int | None = 2) -> str:
         import json
 
-        return json.dumps(self.to_dict(), default=str, ensure_ascii=False, indent=indent)
+        from lakesift.result import json_dumps
+
+        return json_dumps(self.to_dict(), indent=indent)
 
 
 def preview(left: "Source", right: "Source", *, key: Sequence[str] | None = None) -> PreviewResult:
@@ -290,7 +292,7 @@ def preview(left: "Source", right: "Source", *, key: Sequence[str] | None = None
     # --- key-range proofs over what is left ---
     l_matched, r_matched = _split_by_overlap(lonly, ronly, key) if key else (lonly, ronly)
 
-    con = duckdb.connect()  # only used to normalize schema types; closed right away
+    con = connect()  # only used to normalize schema types; closed right away
     try:
         schema_changes = _schema_changes(_probe_schema(con, left), _probe_schema(con, right))
     finally:
