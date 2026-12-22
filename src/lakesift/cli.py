@@ -259,12 +259,16 @@ def main(
         except Exception as e:
             err.print(f"[red]error:[/red] {e}")
             raise typer.Exit(code=2)
-        if json_out:
-            sys.stdout.write(p.to_json() + "\n")
-        elif markdown:
-            sys.stdout.write(render_preview_markdown(p))
-        else:
-            render_preview_human(p, console=console)
+        try:
+            if json_out:
+                sys.stdout.write(p.to_json() + "\n")
+            elif markdown:
+                sys.stdout.write(render_preview_markdown(p))
+            else:
+                render_preview_human(p, console=console)
+        except Exception as e:
+            err.print(f"[red]error:[/red] failed while writing results (output is incomplete): {e}")
+            raise typer.Exit(code=2)
         # 0 only when the sides are provably identical; otherwise they *may* differ.
         raise typer.Exit(code=0 if p.is_empty() else 1)
 
@@ -297,21 +301,27 @@ def main(
     # Only override the renderer's default row cap when --sample was given.
     row_cap = {} if sample is None else {"max_rows": sample}
 
-    # result owns a live connection — close it for sure with `with`.
-    with result:
-        if json_out:
-            # Stream rows/cells one at a time (bypassing rich buffering/coloring).
-            result.write_json(sys.stdout)
-            sys.stdout.write("\n")
-        elif markdown:
-            sys.stdout.write(
-                render_markdown(result, summary_only=summary, top_columns=top, **row_cap)
-            )
-        else:
-            render_human(
-                result, console=console, summary_only=summary, top_columns=top, **row_cap
-            )
-        empty = result.is_empty()
+    # result owns a live connection — close it for sure with `with`. Rows are streamed while
+    # rendering, so a read can still fail here; that is an error (2), never "differences"
+    # (1) — a CI gate must not mistake a broken run for a diff.
+    try:
+        with result:
+            if json_out:
+                # Stream rows/cells one at a time (bypassing rich buffering/coloring).
+                result.write_json(sys.stdout)
+                sys.stdout.write("\n")
+            elif markdown:
+                sys.stdout.write(
+                    render_markdown(result, summary_only=summary, top_columns=top, **row_cap)
+                )
+            else:
+                render_human(
+                    result, console=console, summary_only=summary, top_columns=top, **row_cap
+                )
+            empty = result.is_empty()
+    except Exception as e:
+        err.print(f"[red]error:[/red] failed while writing results (output is incomplete): {e}")
+        raise typer.Exit(code=2)
 
     raise typer.Exit(code=0 if empty else 1)
 

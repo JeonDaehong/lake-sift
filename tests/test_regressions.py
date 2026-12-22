@@ -170,3 +170,31 @@ def test_tolerance_ignored_for_numeric_vs_text_column(tmp_path):
     right = _src(tmp_path, "r", pa.table({"id": [1], "v": ["abc"]}))
     with diff(left, right, key=["id"], tolerance=0.1) as res:
         assert res.summary()["changed_cells"] == 1
+
+
+# --- an error while streaming/rendering results is exit 2, not 1 --------------------------
+# Before: rendering ran outside the error handler, so a failure mid-stream (a file vanishing,
+# a dropped S3 connection, a broken pipe) escaped as a traceback with exit 1, which means
+# "differences found". The Action then reported a diff instead of an error, and with
+# fail-on-diff=false the failed run passed.
+
+from typer.testing import CliRunner
+
+from lakesift import cli as _cli
+from lakesift.result import DiffResult
+
+
+@pytest.mark.parametrize("flag", [[], ["--json"], ["--markdown"]])
+def test_render_failure_exits_2(tmp_path, monkeypatch, flag):
+    t = pa.table({"id": [1], "v": ["a"]})
+    pq.write_table(t, tmp_path / "a.parquet")
+    pq.write_table(pa.table({"id": [1], "v": ["b"]}), tmp_path / "b.parquet")
+
+    def boom(*a, **k):
+        raise OSError("connection reset while streaming")
+
+    monkeypatch.setattr(_cli, "render_human", boom)
+    monkeypatch.setattr(_cli, "render_markdown", boom)
+    monkeypatch.setattr(DiffResult, "write_json", boom)
+    r = CliRunner().invoke(_cli.app, [str(tmp_path / "a.parquet"), str(tmp_path / "b.parquet"), "-k", "id", *flag])
+    assert r.exit_code == 2, r.output
