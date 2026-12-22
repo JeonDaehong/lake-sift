@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+import re
+
 from typing import TYPE_CHECKING
 
 from lakesift.render._shared import (
@@ -143,10 +145,17 @@ def render_markdown(
 
     body = removed + added + changed
     if body:
-        # Collapse the row detail so the summary table stays the headline.
+        # Collapse the row detail so the summary table stays the headline. Data values go
+        # in a code fence so none of them is read as Markdown/HTML: in a PR comment an
+        # "@name" cell would ping that user and a "</details>" cell would break the report.
+        # The fence is longer than any backtick run in the data, so it cannot be closed early.
+        longest = max((len(m) for line in body for m in re.findall(r"`+", line)), default=0)
+        fence = "`" * max(3, longest + 1)
         lines.append("<details><summary>Sample changes</summary>")
         lines.append("")
-        lines += [f"- {line}" for line in body]
+        lines.append(fence + "text")
+        lines += body
+        lines.append(fence)
         lines.append("")
         lines.append("</details>")
 

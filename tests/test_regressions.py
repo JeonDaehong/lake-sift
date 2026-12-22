@@ -258,3 +258,26 @@ def test_action_run_blocks_have_no_expression_interpolation():
     assert blocks, "no run: blocks found"
     offenders = [b for b in blocks if "${{" in b]
     assert not offenders, offenders[0][:300]
+
+
+# --- data values must not be interpreted as Markdown in the report -------------------------
+# Before: sample rows went into the PR-comment Markdown verbatim, so a cell value such as
+# "@someone" pinged that GitHub user and "</details>" or "# heading" broke the report.
+
+from lakesift.render.markdown import render_markdown
+
+
+def test_markdown_samples_are_inert(tmp_path):
+    evil = "@octocat </details> # owned ```"
+    left = _src(tmp_path, "l", pa.table({"id": [1], "v": ["a"]}))
+    right = _src(tmp_path, "r", pa.table({"id": [1], "v": [evil]}))
+    with diff(left, right, key=["id"]) as res:
+        md = render_markdown(res)
+    body = md.split("<details><summary>Sample changes</summary>", 1)[1]
+    fence = body.strip().splitlines()[0].removesuffix("text")
+    assert set(fence) == {"`"} and len(fence) > 3  # longer than any backtick run in the data
+    inside = body.split(fence)[1]
+    assert evil in inside
+    assert md.count("</details>") == 1 + body.count(evil)  # only the real closing tag outside
+    outside = md.replace(inside, "")
+    assert "@octocat" not in outside
