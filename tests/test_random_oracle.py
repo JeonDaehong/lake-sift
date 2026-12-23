@@ -177,3 +177,93 @@ def test_random_mixed_type_keys_match_python(tmp_path, seed):
     added, removed, cells = _actual(tmp_path, left_t, right_t, key="k")
     assert (added, removed) == (exp_added, exp_removed)
     assert cells == exp_cells
+
+
+TOLERANCES = [0.0, 0.01, 0.5, 1.0, 1e18, 1e30, 1e40]
+
+
+def _rand_decimal(rng: random.Random, scale: int) -> Decimal:
+    digits = 38 - scale
+    kind = rng.random()
+    if kind < 0.2:
+        intpart = "9" * digits
+    elif kind < 0.4:
+        intpart = "0"
+    else:
+        intpart = str(rng.randrange(10 ** rng.randint(1, max(digits, 1))))[:max(digits, 1)]
+    frac = "".join(rng.choice("09123") for _ in range(scale))
+    sign = "-" if rng.random() < 0.4 else ""
+    return Decimal(f"{sign}{intpart}.{frac}" if scale else f"{sign}{intpart}")
+
+
+def _within_rule(a: Decimal, b: Decimal, scale: int, tol: float) -> bool:
+    """The documented rule, worked out with Python decimals."""
+    import decimal
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = 200
+        ulp = Decimal(1).scaleb(-scale)
+        top = Decimal(10) ** (38 - scale) - ulp
+        if abs(a) > top or abs(b) > top:
+            return False  # does not fit DECIMAL(38, scale): never within
+        t = Decimal(repr(tol))
+        if t >= 2 * top:
+            return True
+        bound = min(t, top).quantize(ulp, rounding=decimal.ROUND_FLOOR)
+        return abs(a - b) <= bound
+
+
+@pytest.mark.parametrize("seed", range(SEEDS))
+def test_random_wide_decimals_with_tolerance(tmp_path, seed):
+    """DECIMAL(38, s) with a different scale on each side, under --tolerance."""
+    import decimal
+
+    rng = random.Random(20_000 + seed)
+    s1, s2 = rng.sample([0, 2, 10, 20, 30, 37], 2)
+    tol = rng.choice(TOLERANCES)
+    n = rng.randint(1, 20)
+    lv, rv = [], []
+    for _ in range(n):
+        a = _rand_decimal(rng, s1)
+        r = rng.random()
+        if r < 0.15:
+            b = None
+        elif r < 0.5:
+            with decimal.localcontext() as ctx:
+                ctx.prec = 200
+                b = a.quantize(Decimal(1).scaleb(-s2), rounding=decimal.ROUND_DOWN)
+                b += rng.choice([0, 1, -1, 50, -50]) * Decimal(1).scaleb(-s2)
+            if len(b.as_tuple().digits) > 38 or b.adjusted() >= 38 - s2:
+                b = _rand_decimal(rng, s2)
+        else:
+            b = _rand_decimal(rng, s2)
+        lv.append(None if rng.random() < 0.1 else a)
+        rv.append(b)
+    ids = list(range(n))
+    left_t = pa.table({"id": ids, "v": pa.array(lv, pa.decimal128(38, s1))})
+    right_t = pa.table({"id": ids, "v": pa.array(rv, pa.decimal128(38, s2))})
+
+    scale = max(s1, s2)
+    exp = set()
+    for i, (a, b) in enumerate(zip(lv, rv)):
+        if a is None or b is None:
+            if not (a is None and b is None):
+                exp.add((i, "v"))
+            continue
+        if a == b:
+            continue
+        if not _within_rule(a, b, scale, tol):
+            exp.add((i, "v"))
+        else:
+            assert abs(a - b) <= Decimal(repr(tol))  # the rule never calls a difference equal
+
+    pq.write_table(left_t, tmp_path / "l.parquet")
+    pq.write_table(right_t, tmp_path / "r.parquet")
+    with diff(
+        ParquetSource(tmp_path / "l.parquet"), ParquetSource(tmp_path / "r.parquet"),
+        key=["id"], tolerance=tol,
+    ) as res:
+        cells = {(c.key["id"], c.column) for c in res.changed_cells}
+        assert res.summary()["changed_cells"] == len(cells)
+    assert exp - cells == set(), "reported equal, but the values differ"
+    assert cells - exp == set(), "reported changed, but the values are within tolerance"
