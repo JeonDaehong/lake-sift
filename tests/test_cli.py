@@ -346,3 +346,29 @@ def test_interrupt_exits_2(monkeypatch, extra):
         monkeypatch.setattr(cli, name, interrupted)
     r = CliRunner().invoke(cli.app, ["a.parquet", "b.parquet", "-k", "id", *extra])
     assert r.exit_code == 2
+
+
+def _run_cp949(*args):
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "PYTHONIOENCODING": "cp949"}
+    code = "import sys; from lakesift.cli import main_entry; sys.argv[0] = 'lake-sift'; main_entry()"
+    return subprocess.run(
+        [sys.executable, "-c", code, *args], env=env, capture_output=True, timeout=120
+    )
+
+
+def test_help_works_on_a_cp949_console():
+    r = _run_cp949("--help")
+    assert r.returncode == 0, r.stderr.decode("cp949", "replace")
+    assert b"Usage" in r.stdout
+
+
+def test_values_the_console_cannot_encode_do_not_crash(tmp_path):
+    a = _write(tmp_path / "a.parquet", {"id": [1], "v": ["a"]})
+    b = _write(tmp_path / "b.parquet", {"id": [1], "v": ["\u2014\U0001F600"]})
+    r = _run_cp949(a, b, "-k", "id", "--show-values")
+    assert r.returncode == 1, r.stderr.decode("cp949", "replace")
+    assert b"\\u2014" in r.stdout
