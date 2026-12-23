@@ -224,7 +224,9 @@ def test_data_files_reports_decoded_bounds_and_partition(orders):
     assert f.record_count == 2
     assert f.size_bytes > 0
     assert f.lower_bounds["order_id"] == 1 and f.upper_bounds["order_id"] == 2
-    assert f.lower_bounds["amount"] == 10.0 and f.upper_bounds["amount"] == 20.0
+    # A float column's bounds leave NaN out, and PyIceberg records no NaN counts, so a
+    # float bound cannot be trusted and is dropped (see test_nan_float_key_*).
+    assert "amount" not in f.lower_bounds and "amount" not in f.upper_bounds
     assert f.delete_files == frozenset()
 
 
@@ -371,3 +373,158 @@ def test_row_filter_still_works_for_a_real_diff(orders):
     right = IcebergSource(t, snapshot_id=a, row_filter=EqualTo("status", "paid"))
     with diff(left, right, key=["order_id"]) as r:
         assert r.is_empty()
+
+
+# --- NaN keys, merge-on-read deletes, retyped keys ---------------------------
+
+
+def _one_table(tmp_path, name: str, data: pa.Table, **props):
+    wh = tmp_path / f"wh_{name}"
+    os.makedirs(wh, exist_ok=True)
+    cat = SqlCatalog(
+        name,
+        uri=f"sqlite:///{tmp_path / (name + '.db')}",
+        warehouse="file://" + str(wh).replace("\\", "/"),
+    )
+    cat.create_namespace("ns")
+    t = cat.create_table(f"ns.{name}", schema=data.schema, properties=props)
+    t.append(data)
+    return t
+
+
+def _cross_check(t, a, b, key):
+    p = preview(IcebergSource(t, snapshot_id=a), IcebergSource(t, snapshot_id=b), key=key)
+    with diff(IcebergSource(t, snapshot_id=a), IcebergSource(t, snapshot_id=b), key=key) as r:
+        s = r.summary()
+    assert s["changed"] <= p.max_changed_rows, (s, p)
+    assert s["added"] >= p.provably_added, (s, p)
+    assert s["removed"] >= p.provably_removed, (s, p)
+    if p.is_pure_append():
+        assert s["changed"] == 0
+    return p, s
+
+
+@pytest.mark.parametrize("ftype", [pa.float64(), pa.float32()])
+def test_nan_float_key_is_not_proven_disjoint(tmp_path, ftype):
+    """Iceberg float bounds leave NaN out, but a diff pairs NaN keys with each other.
+
+    Regression: keys [NaN, 1.0] overwritten by [NaN, 5.0] with the NaN row's value changed
+    had bounds [1, 1] vs [5, 5], so preview proved a pure append (0 changed) while the real
+    diff reports the NaN row as changed.
+    """
+    nan = float("nan")
+    t = _one_table(tmp_path, "fk", pa.table({"k": pa.array([nan, 1.0], ftype), "v": ["a", "b"]}))
+    a = _snap(t)
+    t.overwrite(pa.table({"k": pa.array([nan, 5.0], ftype), "v": ["CHANGED", "b"]}))
+    b = _snap(t)
+
+    p, s = _cross_check(t, a, b, ["k"])
+    assert s["changed"] == 1
+    assert not p.is_pure_append()
+
+
+def test_nan_in_composite_key_float_part(tmp_path):
+    """A float column of a composite key cannot prove disjointness either; an integer
+    column of the same key still can."""
+    nan = float("nan")
+    t = _one_table(tmp_path, "ck", pa.table({
+        "g": pa.array([1, 1], pa.int64()), "k": pa.array([nan, 1.0]), "v": ["a", "b"],
+    }))
+    a = _snap(t)
+    t.overwrite(pa.table({"g": pa.array([1, 1], pa.int64()), "k": pa.array([nan, 5.0]), "v": ["X", "b"]}))
+    b = _snap(t)
+    p, s = _cross_check(t, a, b, ["g", "k"])
+    assert s["changed"] == 1 and not p.is_pure_append()
+
+    # disjoint on the integer column -> still provable
+    t.append(pa.table({"g": pa.array([9], pa.int64()), "k": pa.array([nan]), "v": ["n"]}))
+    c = _snap(t)
+    p, s = _cross_check(t, b, c, ["g", "k"])
+    assert p.is_pure_append() and p.provably_added == 1
+
+
+def test_float_bounds_are_kept_when_the_file_records_no_nan(tmp_path, monkeypatch):
+    """A writer that records nan_value_counts = 0 makes the float bound sound again."""
+    t = _one_table(tmp_path, "fz", pa.table({"k": pa.array([1.0, 2.0]), "v": ["a", "b"]}))
+    src = IcebergSource(t)
+    real_scan = src._scan
+
+    class _Scan:
+        def __init__(self, scan):
+            self._scan = scan
+
+        def plan_files(self):
+            from types import SimpleNamespace
+
+            for task in self._scan.plan_files():
+                f = task.file
+                fake = SimpleNamespace(
+                    **{n: getattr(f, n) for n in (
+                        "file_path", "record_count", "file_size_in_bytes", "spec_id",
+                        "partition", "lower_bounds", "upper_bounds",
+                    )},
+                    nan_value_counts={1: 0},
+                )
+                yield SimpleNamespace(file=fake, delete_files=task.delete_files)
+
+    monkeypatch.setattr(src, "_scan", lambda fields: _Scan(real_scan(fields)))
+    f = src.data_files()[0]
+    assert f.lower_bounds["k"] == 1.0 and f.upper_bounds["k"] == 2.0
+
+
+def _add_position_delete(t, target_path, positions, tmp_path):
+    """Commit a position-delete file against `target_path` (merge-on-read)."""
+    import pyarrow.parquet as pq
+    from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
+
+    target = next(task.file for task in t.scan().plan_files() if task.file.file_path == target_path)
+    path = tmp_path / f"pos-{len(positions)}.parquet"
+    pq.write_table(
+        pa.table({"file_path": [target_path] * len(positions), "pos": pa.array(positions, pa.int64())}),
+        path,
+    )
+    df = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_path="file://" + str(path).replace("\\", "/"),
+        file_format=FileFormat.PARQUET,
+        partition=target.partition,
+        record_count=len(positions),
+        file_size_in_bytes=os.path.getsize(path),
+    )
+    df.spec_id = target.spec_id
+    with t.transaction() as tx:
+        with tx.update_snapshot().fast_append() as fa:
+            fa.append_data_file(df)
+
+
+def test_merge_on_read_deletes_do_not_inflate_lower_bounds(tmp_path):
+    """record_count counts rows before deletes, so it is not a lower bound on what a
+    file with deletes yields.
+
+    Regression: rows appended and then removed by a position delete were reported as
+    'provably added' (2) while the real diff adds nothing.
+    """
+    t = _one_table(tmp_path, "mor", pa.table({"k": pa.array([1, 2, 3], pa.int64()), "v": ["a", "b", "c"]}),
+                   **{"format-version": "2"})
+    a = _snap(t)
+    t.append(pa.table({"k": pa.array([10, 11], pa.int64()), "v": ["x", "y"]}))
+    t.refresh()
+    new_file = next(task.file.file_path for task in t.scan().plan_files() if task.file.record_count == 2)
+    _add_position_delete(t, new_file, [0, 1], tmp_path)
+    b = _snap(t)
+
+    p, s = _cross_check(t, a, b, ["k"])
+    assert p.has_deletes
+    assert s == {"added": 0, "removed": 0, "changed": 0, "changed_cells": 0, "schema_changes": 0}
+    assert p.provably_added == 0
+    assert not p.is_empty()  # the delete makes the files differ; nothing is proven identical
+
+
+def test_retyped_key_column_is_not_used_for_proofs(tmp_path):
+    """Bounds of a key whose type differs between the sides live in different domains."""
+    left = _one_table(tmp_path, "rl", pa.table({"k": pa.array([1, 2], pa.int32()), "v": ["a", "b"]}))
+    right = _one_table(tmp_path, "rr", pa.table({"k": pa.array([5, 6], pa.int64()), "v": ["a", "b"]}))
+    p = preview(IcebergSource(left), IcebergSource(right), key=["k"])
+    assert [c.column for c in p.schema_changes] == ["k"]
+    assert not p.is_pure_append()
+    assert p.provably_added == 0 and p.provably_removed == 0

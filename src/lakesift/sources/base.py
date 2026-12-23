@@ -39,6 +39,11 @@ class DataFileStats:
     values in the file are within the bounds. (Iceberg truncates long string bounds
     outward — down for lower, up for upper — precisely to preserve this.) A column absent
     from either dict simply has no bound, and callers must then assume any value.
+
+    "Sound" includes NaN: a diff pairs a NaN key with a NaN key, but Iceberg leaves NaN out
+    of its float bounds. A source must therefore omit a float column's bounds unless the
+    file records that the column holds no NaN. NULLs are outside the bounds too; that is
+    safe for key columns only because `diff()` refuses NULL keys outright.
     """
 
     path: str

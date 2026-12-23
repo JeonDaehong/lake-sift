@@ -49,6 +49,14 @@ Also changed in this release (behavior, not format):
 
 - Iceberg `--preview` reported "proven identical" after a column was dropped and re-added with the
   same name and type (280e4d4).
+- Iceberg `--preview` proved a pure append (0 changed rows) for a float key holding NaN: Iceberg
+  leaves NaN out of float bounds, but a diff pairs NaN keys. Float bounds are now used only when
+  the file records zero NaNs (PyIceberg's own writer records none, so float keys are never pruned
+  for its tables).
+- Iceberg `--preview` counted rows removed by merge-on-read deletes (position, equality, deletion
+  vectors) into "provably added/removed", which are lower bounds. Files with deletes now count 0
+  toward them.
+- Iceberg `--preview` compared key bounds across a key column whose type differs between the sides.
 - Iceberg `--schema-only` between snapshots compared the table's current schema instead of each
   snapshot's (2e31340).
 - `--tolerance` treated NaN as equal to numbers and NaN/inf as different from themselves (7956c2f).

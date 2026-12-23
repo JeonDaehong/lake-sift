@@ -67,6 +67,17 @@ def _rows(files: Iterable[DataFileStats]) -> int:
     return sum(f.record_count for f in files)
 
 
+def _rows_at_least(files: Iterable[DataFileStats]) -> int:
+    """A lower bound on the rows `files` actually yield.
+
+    `record_count` counts the rows written to a file, before merge-on-read deletes (position
+    deletes, equality deletes, deletion vectors) drop some of them. How many a delete set
+    removes is not in the data file's own metadata, so a file with any deletes contributes
+    nothing here. Use `_rows` wherever an upper bound is wanted.
+    """
+    return sum(f.record_count for f in files if not f.delete_files)
+
+
 def _bytes(files: Iterable[DataFileStats]) -> int:
     return sum(f.size_bytes for f in files)
 
@@ -289,14 +300,24 @@ def preview(left: "Source", right: "Source", *, key: Sequence[str] | None = None
     lonly = [f for f in lfiles if f.identity not in rids]
     ronly = [f for f in rfiles if f.identity not in lids]
 
-    # --- key-range proofs over what is left ---
-    l_matched, r_matched = _split_by_overlap(lonly, ronly, key) if key else (lonly, ronly)
-
     con = connect()  # only used to normalize schema types; closed right away
     try:
         schema_changes = _schema_changes(_probe_schema(con, left), _probe_schema(con, right))
     finally:
         con.close()
+
+    # --- key-range proofs over what is left ---
+    # A key column whose type differs between the sides has bounds in two different
+    # domains (days vs. microseconds, say), so comparing them proves nothing.
+    retyped = {c.column for c in schema_changes}
+    prunable = [k for k in key if k not in retyped]
+    if prunable:
+        l_matched, r_matched = _split_by_overlap(lonly, ronly, prunable)
+    else:
+        l_matched, r_matched = list(lonly), list(ronly)
+    lm_ids, rm_ids = {id(f) for f in l_matched}, {id(f) for f in r_matched}
+    l_unmatched = [f for f in lonly if id(f) not in lm_ids]
+    r_unmatched = [f for f in ronly if id(f) not in rm_ids]
 
     return PreviewResult(
         key=key,
@@ -312,8 +333,9 @@ def preview(left: "Source", right: "Source", *, key: Sequence[str] | None = None
         bytes_to_scan=_bytes(lonly) + _bytes(ronly),
         key_pruned=bool(key),
         # Rows in files that match nothing on the other side cannot be "changed" rows.
-        provably_removed=_rows(lonly) - _rows(l_matched) if key else 0,
-        provably_added=_rows(ronly) - _rows(r_matched) if key else 0,
+        # Counted only over files without merge-on-read deletes, so they stay lower bounds.
+        provably_removed=_rows_at_least(l_unmatched) if key else 0,
+        provably_added=_rows_at_least(r_unmatched) if key else 0,
         # A changed row needs its key on both sides, so it must live in a matched file on
         # *each* side — whichever side has fewer such rows caps the count.
         max_changed_rows=min(_rows(l_matched), _rows(r_matched)) if key else 0,
