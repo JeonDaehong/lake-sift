@@ -152,7 +152,10 @@ runs:
         # it never carries cell values: lake-sift masks them by default, and the action
         # offers no way to turn that off. A lake-sift too old to mask (no --show-values
         # flag) gets --summary instead: counts and column names, no rows at all.
-        if ! COLUMNS=200 lake-sift --help 2>/dev/null | grep -qF -- '--show-values'; then
+        # Capture the help first: under pipefail, `lake-sift --help | grep -q` can fail when
+        # grep exits early and lake-sift then writes into a closed pipe.
+        help_text="$(COLUMNS=200 lake-sift --help 2>/dev/null || true)"
+        if [[ "$help_text" != *--show-values* ]]; then
           echo "::notice::this lake-sift version cannot mask values; the report shows counts only."
           args+=( --summary )
         fi

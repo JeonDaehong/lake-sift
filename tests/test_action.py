@@ -298,3 +298,29 @@ def test_a_lake_sift_that_cannot_mask_reports_counts_only(runner, tmp_path):
     summary = (tmp_path / "gh_summary").read_text(encoding="utf-8")
     assert SECRET not in summary and "Sample changes" not in summary
     assert "| ➕ added rows | 1 |" in summary
+
+
+def test_mask_detection_survives_a_help_screen_cut_by_a_closed_pipe(runner, tmp_path):
+    """The help check must not depend on lake-sift outliving a `grep -q` under pipefail.
+
+    The shim prints --show-values early, then a lot more and exits 141 if stdout is closed
+    (as a real process killed by SIGPIPE would). A pipeline `lake-sift --help | grep -q`
+    sees that failure and wrongly decides the version cannot mask values.
+    """
+    _secret_pair(tmp_path)
+    shim = tmp_path / "bin" / "lake-sift"
+    shim.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "--help" ]; then\n'
+        '  echo "  --show-values  Print cell values." || exit 141\n'
+        '  for i in $(seq 1 20000); do echo "padding line $i of a long help screen" || exit 141; done\n'
+        "  exit 0\n"
+        "fi\n"
+        f'exec "{_posix(sys.executable)}" -m lakesift.cli "$@"\n'
+    )
+    for _ in range(3):
+        code, out, text = runner(left="s1.parquet", right="s2.parquet", fail_on_diff="false")
+        assert out["exit_code"] == "1"
+        summary = (tmp_path / "gh_summary").read_text(encoding="utf-8")
+        assert "Sample changes" in summary and "cannot mask" not in text
+        assert SECRET not in summary
