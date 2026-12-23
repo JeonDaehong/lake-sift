@@ -27,10 +27,12 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from lakesift import __version__
 from lakesift.core import DiffError, diff, schema_diff
 from lakesift.preview import preview as preview_diff
+from lakesift.redact import error_text
 from lakesift.render.human import render_human, render_preview_human
 from lakesift.render.markdown import render_markdown, render_preview_markdown
 from lakesift.sources.base import Source
@@ -226,6 +228,13 @@ def main(
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
     ),
+    show_values: bool = typer.Option(
+        False,
+        "--show-values",
+        help="Print cell values. By default only keys, column names and counts are shown "
+        "and every other value is masked as ***. Keep it off for anything that leaves your "
+        "machine (CI logs, PR comments, shared files).",
+    ),
     top: int = typer.Option(
         5, "--top", min=0, help="Show the top K columns by changed cells (0 = off)"
     ),
@@ -246,6 +255,39 @@ def main(
     (@^, @1042^, @main^) to reference that snapshot's parent — diff the current
     snapshot against its parent to isolate exactly what the last commit changed.
     """
+    try:
+        _main(**locals())
+    except KeyboardInterrupt:
+        # An interrupted run compared nothing to the end. Left to click/typer, Ctrl-C exits
+        # 1 ("differences") or 130 depending on their versions; it is an error (2).
+        Console(stderr=True).print("[red]error:[/red] interrupted; the comparison did not finish.")
+        raise typer.Exit(code=2)
+
+
+def _main(
+    *,
+    left: str,
+    right: str,
+    key: Optional[str],
+    exclude: Optional[str],
+    columns: Optional[str],
+    json_out: bool,
+    markdown: bool,
+    summary: bool,
+    schema_only: bool,
+    preview: bool,
+    structural_only: bool,
+    upstream: Optional[list[str]],
+    sql_dialect: str,
+    allow_duplicates: bool,
+    tolerance: Optional[float],
+    ignore_case: bool,
+    memory_limit: str,
+    sample: Optional[int],
+    show_values: bool,
+    top: int,
+    version: Optional[bool],
+) -> None:
     console = Console()
     err = Console(stderr=True)
 
@@ -262,17 +304,20 @@ def main(
         try:
             p = preview_diff(_source(left), _source(right), key=keys)
         except Exception as e:
-            err.print(f"[red]error:[/red] {e}")
+            err.print(f"[red]error:[/red] {escape(error_text(e, show_values))}")
             raise typer.Exit(code=2)
         try:
             if json_out:
-                sys.stdout.write(p.to_json() + "\n")
+                sys.stdout.write(p.to_json(show_values=show_values) + "\n")
             elif markdown:
-                sys.stdout.write(render_preview_markdown(p))
+                sys.stdout.write(render_preview_markdown(p, show_values=show_values))
             else:
-                render_preview_human(p, console=console)
+                render_preview_human(p, console=console, show_values=show_values)
         except Exception as e:
-            err.print(f"[red]error:[/red] failed while writing results (output is incomplete): {e}")
+            err.print(
+                "[red]error:[/red] failed while writing results (output is incomplete): "
+                + escape(error_text(e, show_values))
+            )
             raise typer.Exit(code=2)
         # 0 only when the sides are provably identical; otherwise they *may* differ.
         raise typer.Exit(code=0 if p.is_empty() else 1)
@@ -301,7 +346,7 @@ def main(
     except Exception as e:
         # DiffError is the expected case; any other exception (read failures, etc.) is
         # also treated as comparison-not-possible and mapped to exit code 2.
-        err.print(f"[red]error:[/red] {e}")
+        err.print(f"[red]error:[/red] {escape(error_text(e, show_values))}")
         raise typer.Exit(code=2)
 
     # Only override the renderer's default row cap when --sample was given.
@@ -314,19 +359,33 @@ def main(
         with result:
             if json_out:
                 # Stream rows/cells one at a time (bypassing rich buffering/coloring).
-                result.write_json(sys.stdout)
+                result.write_json(sys.stdout, show_values=show_values)
                 sys.stdout.write("\n")
             elif markdown:
                 sys.stdout.write(
-                    render_markdown(result, summary_only=summary, top_columns=top, **row_cap)
+                    render_markdown(
+                        result,
+                        summary_only=summary,
+                        top_columns=top,
+                        show_values=show_values,
+                        **row_cap,
+                    )
                 )
             else:
                 render_human(
-                    result, console=console, summary_only=summary, top_columns=top, **row_cap
+                    result,
+                    console=console,
+                    summary_only=summary,
+                    top_columns=top,
+                    show_values=show_values,
+                    **row_cap,
                 )
             empty = result.is_empty()
     except Exception as e:
-        err.print(f"[red]error:[/red] failed while writing results (output is incomplete): {e}")
+        err.print(
+                "[red]error:[/red] failed while writing results (output is incomplete): "
+                + escape(error_text(e, show_values))
+            )
         raise typer.Exit(code=2)
 
     raise typer.Exit(code=0 if empty else 1)

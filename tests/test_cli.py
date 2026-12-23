@@ -319,3 +319,22 @@ def test_preview_and_schema_only_are_exclusive(tmp_path):
     r = runner.invoke(app, [a, b, "--preview", "--schema-only"])
     assert r.exit_code == 2
     assert "cannot be combined" in r.stderr
+
+
+# --- an interrupted run is an error, never "differences" -----------------------------------
+# Before: Ctrl-C was left to click/typer, which exit 1 ("differences") or 130 depending on
+# their versions. A run that did not finish must exit 2.
+
+
+@pytest.mark.parametrize("extra", [[], ["--preview"], ["--schema-only"]])
+def test_interrupt_exits_2(monkeypatch, extra):
+    import lakesift.cli as cli
+    from typer.testing import CliRunner
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    for name in ("diff", "preview_diff", "schema_diff", "_source"):
+        monkeypatch.setattr(cli, name, interrupted)
+    r = CliRunner().invoke(cli.app, ["a.parquet", "b.parquet", "-k", "id", *extra])
+    assert r.exit_code == 2

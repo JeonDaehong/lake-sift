@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 from lakesift.render._shared import (
     DEFAULT_MAX_ROWS,
     fmt_cell_change,
-    fmt_pairs as _fmt_pairs,
+    fmt_row,
     preview_bounds,
     preview_facts,
     sampled,
@@ -53,8 +53,12 @@ def _schema_bullets(result) -> list[str]:
     )
 
 
-def render_preview_markdown(preview: "PreviewResult", *, title: str = "lake-sift preview") -> str:
-    """Render a metadata-only preview as a Markdown report (PR comment / step summary)."""
+def render_preview_markdown(
+    preview: "PreviewResult", *, title: str = "lake-sift preview", show_values: bool = False
+) -> str:
+    """Render a metadata-only preview as a Markdown report (PR comment / step summary).
+
+    Partition values are shown only with `show_values`."""
     lines: list[str] = [f"### {title}", ""]
 
     if preview.is_empty():
@@ -71,7 +75,7 @@ def render_preview_markdown(preview: "PreviewResult", *, title: str = "lake-sift
         "| | | |",
         "| --- | ---: | --- |",
     ]
-    lines += [f"| {label} | {value} | {note} |" for label, value, note in preview_facts(preview)]
+    lines += [f"| {label} | {value} | {note} |" for label, value, note in preview_facts(preview, show_values)]
     lines.append("")
 
     bounds = preview_bounds(preview)
@@ -101,8 +105,13 @@ def render_markdown(
     max_rows: int = DEFAULT_MAX_ROWS,
     top_columns: int = 5,
     summary_only: bool = False,
+    show_values: bool = False,
 ) -> str:
-    """Render `result` as a GitHub-flavored Markdown report string."""
+    """Render `result` as a GitHub-flavored Markdown report string.
+
+    Rows and cells show the key and column names; other values are masked as `***` unless
+    `show_values`. A report meant for a PR comment or job summary should keep the default.
+    """
     lines: list[str] = [f"### {title}", ""]
 
     if result.is_empty():
@@ -134,12 +143,16 @@ def render_markdown(
     if summary_only:
         return "\n".join(lines).rstrip() + "\n"
 
-    removed = _sample(result.removed, s["removed"], lambda r: f"➖ {_fmt_pairs(r)}", max_rows)
-    added = _sample(result.added, s["added"], lambda r: f"➕ {_fmt_pairs(r)}", max_rows)
+    removed = _sample(
+        result.removed, s["removed"], lambda r: f"➖ {fmt_row(r, result.key, show_values)}", max_rows
+    )
+    added = _sample(
+        result.added, s["added"], lambda r: f"➕ {fmt_row(r, result.key, show_values)}", max_rows
+    )
     changed = _sample(
         result.changed_cells,
         s["changed_cells"],
-        lambda c: f"🔁 {fmt_cell_change(c)}",
+        lambda c: f"🔁 {fmt_cell_change(c, show_values)}",
         max_rows,
     )
 
@@ -158,5 +171,8 @@ def render_markdown(
         lines.append(fence)
         lines.append("")
         lines.append("</details>")
+        if not show_values:
+            lines.append("")
+            lines.append("_Values other than the key are hidden (`***`)._")
 
     return "\n".join(lines).rstrip() + "\n"

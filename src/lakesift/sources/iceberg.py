@@ -217,6 +217,7 @@ class IcebergSource:
         """
         require("pyiceberg", "iceberg")
         from pyiceberg.conversions import from_bytes
+        from pyiceberg.types import DoubleType, FloatType
 
         if self.row_filter is not None:
             raise DiffError(
@@ -230,10 +231,16 @@ class IcebergSource:
         names = {f.field_id: f.name for f in schema.fields}
         specs = self.table.specs()
 
-        def decode(raw_bounds: Any) -> dict[str, Any]:
+        def decode(raw_bounds: Any, nan_counts: dict[int, int]) -> dict[str, Any]:
             out: dict[str, Any] = {}
             for fid, raw in (raw_bounds or {}).items():
                 if fid not in types:  # nested/dropped field — no top-level column to key it by
+                    continue
+                if isinstance(types[fid], (FloatType, DoubleType)) and nan_counts.get(fid) != 0:
+                    # Iceberg leaves NaN out of float bounds, yet a diff pairs NaN keys with
+                    # each other. A float bound covers every value only when the file
+                    # records that it holds no NaN; without that record (PyIceberg's own
+                    # writer records none) the bound proves nothing, so drop it.
                     continue
                 try:
                     out[names[fid]] = from_bytes(types[fid], raw)
@@ -264,14 +271,15 @@ class IcebergSource:
         out: list[DataFileStats] = []
         for task in self._scan(("*",)).plan_files():
             f = task.file
+            nan_counts = dict(f.nan_value_counts or {})
             out.append(
                 DataFileStats(
                     path=f.file_path,
                     record_count=f.record_count,
                     size_bytes=f.file_size_in_bytes,
                     partition=partition_of(f),
-                    lower_bounds=decode(f.lower_bounds),
-                    upper_bounds=decode(f.upper_bounds),
+                    lower_bounds=decode(f.lower_bounds, nan_counts),
+                    upper_bounds=decode(f.upper_bounds, nan_counts),
                     delete_files=frozenset(d.file_path for d in task.delete_files),
                     scope=scope,
                 )

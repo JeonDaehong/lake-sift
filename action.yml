@@ -59,7 +59,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "lake-sift version to install (a PyPI version specifier). Defaults to the latest release."
+    description: "lake-sift version to install (a plain version number such as 0.7.0). Defaults to the latest release."
     required: false
     default: ""
   fail-on-diff:
@@ -93,6 +93,18 @@ runs:
         LS_EXTRAS: ${{ inputs.extras }}
         LS_VERSION: ${{ inputs.version }}
       run: |
+        # Refuse anything that is not a plain extras list / version, so neither input can
+        # turn the requirement into a URL, a marker or a second requirement.
+        extras_re='^[A-Za-z0-9_,-]*$'
+        version_re='^([0-9]+(\.[0-9]+)*([.-]?(a|b|rc|post|dev)[0-9]*)*)?$'
+        if ! [[ "$LS_EXTRAS" =~ $extras_re ]]; then
+          echo "::error::extras must be a comma-separated list of extra names."
+          exit 2
+        fi
+        if ! [[ "$LS_VERSION" =~ $version_re ]]; then
+          echo "::error::version must be a plain version number such as 0.7.0."
+          exit 2
+        fi
         spec="lake-sift"
         if [ -n "$LS_EXTRAS" ]; then spec="lake-sift[$LS_EXTRAS]"; fi
         if [ -n "$LS_VERSION" ]; then spec="${spec}==${LS_VERSION}"; fi
@@ -112,20 +124,67 @@ runs:
         LS_SAMPLE: ${{ inputs.sample }}
         LS_IGNORE_CASE: ${{ inputs.ignore-case }}
         LS_ALLOW_DUPLICATES: ${{ inputs.allow-duplicates }}
+        LS_FAIL_ON_DIFF: ${{ inputs.fail-on-diff }}
       run: |
-        args=( "$LS_LEFT" "$LS_RIGHT" --key "$LS_KEY" --markdown )
-        if [ -n "$LS_COLUMNS" ];   then args+=( --columns "$LS_COLUMNS" ); fi
-        if [ -n "$LS_EXCLUDE" ];   then args+=( --exclude "$LS_EXCLUDE" ); fi
-        if [ -n "$LS_TOLERANCE" ]; then args+=( --tolerance "$LS_TOLERANCE" ); fi
-        if [ -n "$LS_SAMPLE" ];    then args+=( --sample "$LS_SAMPLE" ); fi
+        fail() { echo "::error::$1"; exit 2; }
+        blank() { [ -z "$(printf '%s' "$1" | tr -d '[:space:],')" ]; }
+        boolean() {
+          case "$2" in true|false) ;; *) fail "input '$1' must be 'true' or 'false'." ;; esac
+        }
+
+        blank "$LS_LEFT"  && fail "input 'left' is required."
+        blank "$LS_RIGHT" && fail "input 'right' is required."
+        blank "$LS_KEY"   && fail "input 'key' is required."
+        boolean ignore-case "$LS_IGNORE_CASE"
+        boolean allow-duplicates "$LS_ALLOW_DUPLICATES"
+        boolean fail-on-diff "$LS_FAIL_ON_DIFF"
+
+        # Every value is attached to its option with '=', and the two operands follow '--',
+        # so no input can be read as an option (--version, --help) or a subcommand (web).
+        args=( --markdown "--key=$LS_KEY" )
+        if [ -n "$LS_COLUMNS" ];   then args+=( "--columns=$LS_COLUMNS" ); fi
+        if [ -n "$LS_EXCLUDE" ];   then args+=( "--exclude=$LS_EXCLUDE" ); fi
+        if [ -n "$LS_TOLERANCE" ]; then args+=( "--tolerance=$LS_TOLERANCE" ); fi
+        if [ -n "$LS_SAMPLE" ];    then args+=( "--sample=$LS_SAMPLE" ); fi
         if [ "$LS_IGNORE_CASE" = "true" ];      then args+=( --ignore-case ); fi
         if [ "$LS_ALLOW_DUPLICATES" = "true" ]; then args+=( --allow-duplicates ); fi
+        # The report goes to the job log, the job summary and (optionally) a PR comment, so
+        # it never carries cell values: lake-sift masks them by default, and the action
+        # offers no way to turn that off. A lake-sift too old to mask (no --show-values
+        # flag) gets --summary instead: counts and column names, no rows at all.
+        # Ask the CLI itself rather than reading its help screen (whose layout depends on the
+        # terminal and the rich version): a lake-sift that knows --show-values accepts it and
+        # exits 0 through the eager --version; an older one rejects the unknown option (2).
+        if ! lake-sift --show-values --version >/dev/null 2>&1; then
+          echo "::notice::this lake-sift version cannot mask values; the report shows counts only."
+          args+=( --summary )
+        fi
+        args+=( -- "$LS_LEFT" "$LS_RIGHT" )
 
         report="${RUNNER_TEMP:-/tmp}/lake-sift-report.md"
         set +e
         lake-sift "${args[@]}" > "$report"
         code=$?
         set -e
+
+        # An exit code alone is not proof that a comparison ran (a version or help screen
+        # exits 0 too). Pass 0 or 1 through only with the report that a finished diff
+        # prints; anything else is an error.
+        LS_REPORT_HEAD='### lake-sift'
+        LS_REPORT_SAME='**No differences**'
+        first="$(head -n 1 "$report" | tr -d '\r')"
+        if [ "$code" -eq 0 ] || [ "$code" -eq 1 ]; then
+          if [ "$first" != "$LS_REPORT_HEAD" ]; then
+            echo "::error::lake-sift exited $code without a diff report; treating it as an error."
+            code=2
+          elif [ "$code" -eq 0 ] && ! grep -qF "$LS_REPORT_SAME" "$report"; then
+            echo "::error::lake-sift exited 0 but the report does not say the sides are identical."
+            code=2
+          elif [ "$code" -eq 1 ] && grep -qF "$LS_REPORT_SAME" "$report"; then
+            echo "::error::lake-sift exited 1 but the report says the sides are identical."
+            code=2
+          fi
+        fi
 
         cat "$report"
         cat "$report" >> "$GITHUB_STEP_SUMMARY"
@@ -160,7 +219,7 @@ runs:
         LS_FAIL_ON_DIFF: ${{ inputs.fail-on-diff }}
       run: |
         code="$LS_CODE"
-        if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then
+        if [ "$code" != "0" ] && [ "$code" != "1" ]; then
           echo "::error::lake-sift could not complete the comparison (exit $code)."
           exit 2
         fi

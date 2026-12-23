@@ -35,6 +35,12 @@ jobs:
           print("wrote before.parquet / after.parquet")
           PY
 
+      # The action installs "lake-sift" without --upgrade, so the checkout installed here is
+      # the CLI it runs: this tests the action together with the CLI on this branch.
+      - name: Install lake-sift from this checkout
+        shell: bash
+        run: python -m pip install --quiet .
+
       - name: Diff — differences expected (report only)
         id: report
         uses: ./
@@ -43,6 +49,22 @@ jobs:
           right: after.parquet
           key: id
           fail-on-diff: "false"
+
+      - name: Assert the report shows keys and masks values
+        shell: bash
+        env:
+          REPORT: ${{ steps.report.outputs.report }}
+        run: |
+          cat "$REPORT"
+          fail=0
+          grep -qF 'Sample changes' "$REPORT" || { echo "::error::report fell back to counts only"; fail=1; }
+          grep -qF 'id=1' "$REPORT"           || { echo "::error::removed key id=1 missing"; fail=1; }
+          grep -qF 'id=4' "$REPORT"           || { echo "::error::added key id=4 missing"; fail=1; }
+          grep -qF '[id=3] qty: *** → ***' "$REPORT" || { echo "::error::changed cell not masked"; fail=1; }
+          for v in pending 99 40 new; do
+            if grep -qwF -- "$v" "$REPORT"; then echo "::error::value '$v' leaked into the report"; fail=1; fi
+          done
+          exit "$fail"
 
       - name: Diff — identical inputs (no differences expected)
         id: same
@@ -63,6 +85,15 @@ jobs:
           key: id
           fail-on-diff: "true"
 
+      - name: Diff — an option smuggled in as an operand (step expected to fail)
+        id: smuggled
+        continue-on-error: true
+        uses: ./
+        with:
+          left: "--version"
+          right: before.parquet
+          key: id
+
       - name: Assert outputs
         shell: bash
         run: |
@@ -74,5 +105,6 @@ jobs:
           [ "${{ steps.report.outputs.diff }}" = "true" ]  || { echo "::error::report.diff should be true"; fail=1; }
           [ "${{ steps.same.outputs.diff }}" = "false" ]   || { echo "::error::same.diff should be false"; fail=1; }
           [ "${{ steps.gate.outcome }}" = "failure" ]      || { echo "::error::gate step should have failed"; fail=1; }
+          [ "${{ steps.smuggled.outcome }}" = "failure" ]  || { echo "::error::an option as an operand must fail"; fail=1; }
           if [ "$fail" -eq 0 ]; then echo "All assertions passed ✅"; fi
           exit "$fail"

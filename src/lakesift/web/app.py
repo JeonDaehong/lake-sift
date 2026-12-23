@@ -30,7 +30,13 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 from fastapi.templating import Jinja2Templates
 
 from lakesift import __version__
@@ -106,8 +112,14 @@ def _hostname(netloc: str) -> str:
     return netloc.rsplit(":", 1)[0] if netloc.count(":") == 1 else netloc
 
 
-def create_app(store: RunStore, *, allowed_hosts: Optional[set[str]] = None) -> FastAPI:
+def create_app(
+    store: RunStore, *, allowed_hosts: Optional[set[str]] = None, show_values: bool = False
+) -> FastAPI:
     """Build the dashboard app.
+
+    `show_values`: store and display cell values (`lake-sift web --show-values`). Off by
+    default: new runs store keys, column names and counts only, and runs stored with values
+    (by an older version or with the flag) are shown masked, in the page and in /json.
 
     `allowed_hosts`: hostnames the `Host` header may carry (None = no check). `lake-sift web`
     passes the loopback names when bound to loopback, which defeats DNS rebinding (a page on
@@ -156,7 +168,12 @@ def create_app(store: RunStore, *, allowed_hosts: Optional[set[str]] = None) -> 
     templates.env.globals["status_class"] = lambda s: _STATUS.get(s, (s, "st-error"))[1]
     templates.env.globals["kind_label"] = lambda k: _KIND_LABEL.get(k, k)
     templates.env.globals["target_of"] = views.target_of
+    templates.env.globals["scope_of"] = views.scope_of
     templates.env.globals["unpinned"] = views.unpinned
+    templates.env.globals["show_values"] = show_values
+
+    def _visible(run: dict) -> dict:
+        return run if show_values else views.redact_run(run)
 
     def _submit(req: RunRequest) -> int:
         run_id = store.create(
@@ -167,7 +184,7 @@ def create_app(store: RunStore, *, allowed_hosts: Optional[set[str]] = None) -> 
             source_kind=runner.pair_kind(req.left, req.right),
             params=req.to_params(),
         )
-        app.state.pool.submit(runner.execute, store, run_id, req)
+        app.state.pool.submit(runner.execute, store, run_id, req, show_values=show_values)
         return run_id
 
     @app.get("/", include_in_schema=False)
@@ -297,6 +314,7 @@ def create_app(store: RunStore, *, allowed_hosts: Optional[set[str]] = None) -> 
             return templates.TemplateResponse(
                 request, "not_found.html", {"run_id": run_id}, status_code=404
             )
+        run = _visible(run)
         d = run.get("detail") or {}
         history = views.history_of(store.list(limit=2000), run)
         return templates.TemplateResponse(
@@ -317,7 +335,9 @@ def create_app(store: RunStore, *, allowed_hosts: Optional[set[str]] = None) -> 
         run = store.get(run_id)
         if run is None:
             return JSONResponse({"error": "not found"}, status_code=404)
-        return JSONResponse(run)
+        from lakesift.result import json_dumps
+
+        return Response(json_dumps(_visible(run)), media_type="application/json")
 
     @app.get("/environment", response_class=HTMLResponse, include_in_schema=False)
     def environment(request: Request):

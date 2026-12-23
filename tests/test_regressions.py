@@ -219,10 +219,11 @@ def test_json_output_is_strict_with_non_finite_floats(tmp_path):
     right = _src(tmp_path, "r", pa.table({"id": [1, 3], "v": [2.0, float("inf")]}))
     with diff(left, right, key=["id"]) as res:
         buf = _io.StringIO()
-        res.write_json(buf)
+        res.write_json(buf, show_values=True)
         doc = _strict_loads(buf.getvalue())
         assert doc["added"] == [{"id": 3, "v": "Infinity"}]
         assert doc["changed_cells"][0]["old"] == "NaN"
+        _strict_loads(res.to_json(show_values=True))
         _strict_loads(res.to_json())
 
 
@@ -272,7 +273,7 @@ def test_markdown_samples_are_inert(tmp_path):
     left = _src(tmp_path, "l", pa.table({"id": [1], "v": ["a"]}))
     right = _src(tmp_path, "r", pa.table({"id": [1], "v": [evil]}))
     with diff(left, right, key=["id"]) as res:
-        md = render_markdown(res)
+        md = render_markdown(res, show_values=True)
     body = md.split("<details><summary>Sample changes</summary>", 1)[1]
     fence = body.strip().splitlines()[0].removesuffix("text")
     assert set(fence) == {"`"} and len(fence) > 3  # longer than any backtick run in the data
@@ -311,7 +312,7 @@ def test_human_output_prints_timestamps_and_decimals_plainly(tmp_path):
     assert out == ("id=1, ts=2024-01-02 03:04:05.000006, d=2024-01-02, "
                    "tz=2024-01-02 00:00:00+00:00, n=1.50, s='x'")
     c = CellChange(key={"id": 1}, column="ts", old=dt.datetime(2024, 1, 1), new=None)
-    assert fmt_cell_change(c) == "[id=1] ts: 2024-01-01 00:00:00 → None"
+    assert fmt_cell_change(c, show_values=True) == "[id=1] ts: 2024-01-01 00:00:00 → None"
 
 
 def test_diff_caps_engine_memory_and_spills(tmp_path):

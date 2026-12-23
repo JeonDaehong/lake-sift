@@ -46,9 +46,56 @@ def unpinned(spec: str) -> str:
     return spec
 
 
+def _csv(v: Any) -> str:
+    if isinstance(v, (list, tuple)):
+        return ",".join(str(x) for x in v)
+    return str(v or "")
+
+
+def scope_of(run: dict[str, Any]) -> str:
+    """What a run checked, beyond its two operands: the kind and every option that changes
+    which differences it can see. Empty for a plain full value diff with no key recorded.
+
+    Two runs with different scopes answer different questions — a schema-only "identical"
+    says nothing about the data, and a diff of one column says nothing about the others —
+    so they must never share a grid row or a history strip.
+    """
+    params = run.get("params") or {}
+    kind = run.get("kind") or params.get("mode") or "diff"
+    parts: list[str] = []
+    if kind == "schema":
+        parts.append("schema only, presence" if params.get("structural_only") else "schema only")
+    elif kind == "preview":
+        parts.append("preview")
+    elif kind != "diff":
+        parts.append(str(kind))
+    key = params.get("key") or run.get("key")
+    if key and kind != "schema":
+        parts.append(f"key {_csv(key) if isinstance(key, (list, tuple)) else key.replace(' ', '')}")
+    if kind == "diff":
+        if params.get("columns"):
+            parts.append(f"columns {_csv(params['columns'])}")
+        if params.get("exclude"):
+            parts.append(f"exclude {_csv(params['exclude'])}")
+        if params.get("tolerance") is not None:
+            parts.append(f"tolerance {params['tolerance']}")
+        if params.get("ignore_case"):
+            parts.append("ignore case")
+        if params.get("allow_duplicates"):
+            parts.append("duplicates allowed")
+    if params.get("upstreams"):
+        parts.append(f"upstream {_csv(sorted(params['upstreams']))}")
+        if (params.get("sql_dialect") or "duckdb") != "duckdb":
+            parts.append(f"dialect {params['sql_dialect']}")
+    return " · ".join(parts)
+
+
 def target_of(run: dict[str, Any]) -> str:
-    """A stable name for what a run compared: both operands without their pinned version."""
-    return f"{unpinned(run['left'])} → {unpinned(run['right'])}"
+    """A stable name for what a run compared: both operands without their pinned version,
+    plus its scope (`scope_of`), so only runs that answer the same question line up."""
+    pair = f"{unpinned(run['left'])} → {unpinned(run['right'])}"
+    scope = scope_of(run)
+    return f"{pair} [{scope}]" if scope else pair
 
 
 def _bucket(ts: float, by: str) -> str:
@@ -133,3 +180,48 @@ def column_bars(changed_by_column: Iterable[dict[str, Any]]) -> list[dict[str, A
     for c in items:
         c["pct"] = round(100.0 * c["count"] / top, 1)
     return items
+
+
+def _run_key(run: dict[str, Any]) -> list[str]:
+    params = run.get("params") or {}
+    key = params.get("key")
+    if isinstance(key, list) and key:
+        return [str(k) for k in key]
+    return [k.strip() for k in (run.get("key") or "").split(",") if k.strip()]
+
+
+def redact_run(run: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a stored run with its cell values hidden, for display and /json.
+
+    Runs recorded before values were masked at store time still hold raw values; they stay
+    in the database untouched and are hidden here instead. Added/removed rows keep their key
+    columns, changed cells keep key and column with old/new masked (NULL kept), preview
+    partitions keep their column names.
+    """
+    from lakesift.redact import key_only, mask_value, redact_error
+
+    detail = run.get("detail")
+    if not isinstance(detail, dict) or "values" not in detail:
+        # Stored before values were masked: an error message may quote a cell value.
+        if run.get("error"):
+            run = {**run, "error": redact_error(str(run["error"]))}
+    if not isinstance(detail, dict):
+        return run
+    key = _run_key(run)
+    d = dict(detail)
+    for name in ("added", "removed"):
+        if isinstance(d.get(name), list):
+            d[name] = [key_only(r, key) if isinstance(r, dict) else r for r in d[name]]
+    if isinstance(d.get("changed_cells"), list):
+        d["changed_cells"] = [
+            {**c, "old": mask_value(c.get("old")), "new": mask_value(c.get("new"))}
+            if isinstance(c, dict) else c
+            for c in d["changed_cells"]
+        ]
+    if isinstance(d.get("partitions_touched"), list):
+        d["partitions_touched"] = [
+            {k: mask_value(v) for k, v in p.items()} if isinstance(p, dict) else p
+            for p in d["partitions_touched"]
+        ]
+    d["values"] = "masked"
+    return {**run, "detail": d}

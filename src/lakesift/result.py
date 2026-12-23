@@ -81,6 +81,12 @@ def _cell_obj(c: "CellChange") -> dict[str, Any]:
     return {"key": c.key, "column": c.column, "old": c.old, "new": c.new}
 
 
+def _masked_cell_obj(c: "CellChange") -> dict[str, Any]:
+    from lakesift.redact import mask_value
+
+    return {"key": c.key, "column": c.column, "old": mask_value(c.old), "new": mask_value(c.new)}
+
+
 def _col_count_obj(t: tuple[str, int]) -> dict[str, Any]:
     return {"column": t[0], "count": t[1]}
 
@@ -178,27 +184,49 @@ class DiffResult:
         )
 
     # --- serialization ---
-    def to_dict(self) -> dict[str, Any]:
-        """Materialize everything into a dict. Prefer `write_json` for large results."""
+    def _row_obj(self, show_values: bool) -> Callable[[Any], Any]:
+        if show_values:
+            return lambda r: r
+        from lakesift.redact import key_only
+
+        return lambda r: key_only(r, self.key)
+
+    def to_dict(self, *, show_values: bool = False) -> dict[str, Any]:
+        """Materialize everything into a dict. Prefer `write_json` for large results.
+
+        Cell values are masked unless `show_values=True`: added/removed rows keep only their
+        key columns, and changed cells show `***` (NULL stays None) for old/new. The
+        `"values"` field says which ("masked" / "shown"). The `added`/`removed`/
+        `changed_cells` properties always give the raw values.
+        """
+        from lakesift.redact import values_label
+
+        row = self._row_obj(show_values)
+        cell = _cell_obj if show_values else _masked_cell_obj
         return {
             "key": self.key,
+            "values": values_label(show_values),
             "summary": self.summary(),
             "schema_changes": [_schema_change_obj(c) for c in self.schema_changes],
             "changed_by_column": [_col_count_obj(t) for t in self.changed_by_column],
-            "added": list(self.added),
-            "removed": list(self.removed),
-            "changed_cells": [_cell_obj(c) for c in self.changed_cells],
+            "added": [row(r) for r in self.added],
+            "removed": [row(r) for r in self.removed],
+            "changed_cells": [cell(c) for c in self.changed_cells],
         }
 
-    def to_json(self, *, indent: int | None = 2) -> str:
-        return json_dumps(self.to_dict(), indent=indent)
+    def to_json(self, *, indent: int | None = 2, show_values: bool = False) -> str:
+        return json_dumps(self.to_dict(show_values=show_values), indent=indent)
 
-    def write_json(self, stream) -> None:
+    def write_json(self, stream, *, show_values: bool = False) -> None:
         """Stream the JSON output one row/cell at a time (no full materialization).
 
         Compact (no-whitespace) format — meant for pipes/redirection rather than
-        for humans to read.
+        for humans to read. Values are masked unless `show_values=True` (see `to_dict`).
         """
+        from lakesift.redact import values_label
+
+        row = self._row_obj(show_values)
+        cell = _cell_obj if show_values else _masked_cell_obj
 
         def dump(obj: Any) -> str:
             return json_dumps(obj, separators=(",", ":"))
@@ -213,17 +241,18 @@ class DiffResult:
 
         stream.write("{")
         stream.write('"key":' + dump(self.key))
+        stream.write(',"values":' + dump(values_label(show_values)))
         stream.write(',"summary":' + dump(self.summary()))
         stream.write(',"schema_changes":')
         array(self.schema_changes, _schema_change_obj)
         stream.write(',"changed_by_column":')
         array(self.changed_by_column, _col_count_obj)
         stream.write(',"added":')
-        array(self.added, lambda r: r)
+        array(self.added, row)
         stream.write(',"removed":')
-        array(self.removed, lambda r: r)
+        array(self.removed, row)
         stream.write(',"changed_cells":')
-        array(self.changed_cells, _cell_obj)
+        array(self.changed_cells, cell)
         stream.write("}")
 
     # --- resource lifetime ---

@@ -35,12 +35,32 @@ result; none removes a flag.
 7. **An invalid `--tolerance` (NaN, infinite, negative) is an error (exit 2)** (6392974).
    Before: an opaque SQL error, or every value silently reported as different.
 
+8. **Cell values are masked by default in every diff report** (human, `--markdown`, `--json`,
+   `--preview`, the web UI and its `/runs/<id>/json`, the GitHub Action's log, job summary and PR
+   comment). Error messages are masked on a best-effort basis: single-quoted text in errors from
+   DuckDB, Arrow or a table library is replaced by `'***'` (on stderr, in the Action log and in
+   the web UI's stored and shown errors); a value printed without quotes is not caught. Before: every report printed the old and new value of each changed cell and every
+   column of each added/removed row, so CI logs, PR comments and the web history database carried
+   the data itself. Now only keys, column names and counts are shown: added/removed rows keep their
+   key columns, changed cells read `[key] column: *** → ***` (a NULL stays `None`), `--json` has
+   `"values": "masked"` with `"***"` in place of values and key-only added/removed rows, and
+   `--preview` names partition columns without their values. Values are masked, not hashed.
+   `--show-values` prints them (CLI); `lake-sift web --show-values` stores and shows them; the
+   Action has no way to turn them on, and with a lake-sift too old to mask it reports counts only.
+   The web UI stores masked values for new runs and hides values in runs already in the history
+   file without deleting them. The library's `to_dict()` / `to_json()` / `write_json()` and the
+   renderers take `show_values=` and default to masked; `result.added` / `removed` /
+   `changed_cells` still yield raw values.
+   *Migrate:* scripts that read values from `--json` or the Markdown report add `--show-values`
+   (locally); keep it out of CI. Keys are still printed: if a key is personal data, use a
+   surrogate key.
+
 Also changed in this release (behavior, not format):
 
-8. **Plain value display** (fafc322): human and Markdown output print timestamps, dates, decimals
+9. **Plain value display** (fafc322): human and Markdown output print timestamps, dates, decimals
    and UUIDs as plain text (`2024-01-01 00:00:00`, `1.50`) instead of Python reprs
    (`datetime.datetime(2024, 1, 1, 0, 0)`, `Decimal('1.50')`). Strings stay quoted.
-9. **Engine memory is capped at 2GB by default and spills to disk** (548f5e8). Large diffs that
+10. **Engine memory is capped at 2GB by default and spills to disk** (548f5e8). Large diffs that
    used to hold everything in RAM (3.8 GB for 10M rows measured) now stay under the cap and may be
    ~20% slower. *Migrate:* `--memory-limit 8GB` (or `none` for DuckDB's 80%-of-RAM default) to
    trade memory for speed.
@@ -49,6 +69,31 @@ Also changed in this release (behavior, not format):
 
 - Iceberg `--preview` reported "proven identical" after a column was dropped and re-added with the
   same name and type (280e4d4).
+- Iceberg `--preview` proved a pure append (0 changed rows) for a float key holding NaN: Iceberg
+  leaves NaN out of float bounds, but a diff pairs NaN keys. Float bounds are now used only when
+  the file records zero NaNs (PyIceberg's own writer records none, so float keys are never pruned
+  for its tables).
+- Iceberg `--preview` counted rows removed by merge-on-read deletes (position, equality, deletion
+  vectors) into "provably added/removed", which are lower bounds. Files with deletes now count 0
+  toward them.
+- Iceberg `--preview` compared key bounds across a key column whose type differs between the sides.
+- GitHub Action: an input that looks like an option or a subcommand (`left: --version`,
+  `--help`, `web --help`) made lake-sift print a screen and exit 0, and the gate passed without a
+  comparison. Values are now attached with `=` and the operands follow `--`; exit 0 or 1 counts
+  only with a finished diff report; blank `left`/`right`/`key` and booleans other than
+  `true`/`false` (`fail-on-diff: True` used to turn the gate off) fail the step; `extras` and
+  `version` must be plain names and version numbers.
+- Web UI: runs of a different scope shared a grid row and history strip with the full diff of
+  the same two tables, so a schema-only "identical" run (or a run limited by `columns`,
+  `exclude`, `tolerance`, `ignore_case`, `allow_duplicates`, another key, or a preview) painted
+  the row green while the data differed. A comparison now includes its mode and options, shown
+  as the row's scope. The preview run page printed the whole `partitions_touched` list instead
+  of its count.
+- A key column typed differently in kind on the two sides (text vs integer) was joined through
+  DuckDB's implicit cast: `'01'` paired with `1`, and a value that did not convert failed with an
+  error quoting it. It is now refused (exit 2) with only the column and types named.
+- An interrupted run (Ctrl-C) exited 1 ("differences") or 130, depending on the click/typer
+  version; it now exits 2.
 - Iceberg `--schema-only` between snapshots compared the table's current schema instead of each
   snapshot's (2e31340).
 - `--tolerance` treated NaN as equal to numbers and NaN/inf as different from themselves (7956c2f).

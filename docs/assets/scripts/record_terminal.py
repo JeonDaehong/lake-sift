@@ -310,7 +310,10 @@ def main() -> None:
         ).stdout.strip()
         cmds = [
             ["lake-sift", "orders_legacy.parquet", "delta:orders_migrated", "-k", "order_id", "--summary"],
-            ["lake-sift", "orders_legacy.parquet", "delta:orders_migrated", "-k", "order_id", "-x", "updated_at"],
+            # Synthetic data, so the recording turns on --show-values to show the cell
+            # values; by default lake-sift prints keys, column names and counts only.
+            ["lake-sift", "orders_legacy.parquet", "delta:orders_migrated", "-k", "order_id", "-x", "updated_at",
+             "--show-values"],
             ["lake-sift", "orders_legacy.parquet", "delta:orders_migrated", "-k", "order_id", "-x", "updated_at", "--json"],
         ]
         sessions = []
