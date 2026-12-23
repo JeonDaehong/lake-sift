@@ -23,10 +23,10 @@ from lakesift.render.human import render_human
 from lakesift.result import CellChange, DiffResult
 
 
-def _render(result: DiffResult) -> str:
+def _render(result: DiffResult, **kw) -> str:
     # capture plain text only, no color/markup
     console = Console(record=True, no_color=True, width=200, markup=True)
-    render_human(result, console=console)
+    render_human(result, console=console, **kw)
     return console.export_text()
 
 
@@ -37,7 +37,7 @@ def test_changed_cell_shows_key():
         changed_cells=[CellChange(key={"id": 3}, column="name", old="c", new="C")],
         changed_rows=1,
     )
-    out = _render(result)
+    out = _render(result, show_values=True)
     assert "[id=3]" in out
     assert "name" in out and "'c'" in out and "'C'" in out
 

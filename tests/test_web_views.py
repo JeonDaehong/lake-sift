@@ -137,7 +137,8 @@ def test_grid_page_and_detail_show_history_bars_and_examples(client, tmp_path):
     detail = client.get(f"/runs/{first['id']}").text
     assert "Changed columns" in detail and 'class="bar"' in detail
     assert "Example rows" in detail and "id=2" in detail
-    assert 'class="o">y<' in detail and 'class="n">Y<' in detail  # old and new value
+    assert 'class="o">***<' in detail and 'class="n">***<' in detail  # values hidden
+    assert 'class="o">y<' not in detail
     assert "This comparison over time" in detail and f"/runs/{second['id']}" in detail
 
     runs_html = client.get("/runs").text

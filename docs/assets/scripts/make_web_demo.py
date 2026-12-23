@@ -213,7 +213,9 @@ def main() -> None:
                             schema_mode="overwrite")
 
     exe = shutil.which("lake-sift") or "lake-sift"
-    server = subprocess.Popen([exe, "web", "--port", str(PORT), "--db", str(work / "history.db")], cwd=work,
+    # Made-up data, so the demo server stores and shows cell values (--show-values); a
+    # default server shows keys, column names and counts only.
+    server = subprocess.Popen([exe, "web", "--show-values", "--port", str(PORT), "--db", str(work / "history.db")], cwd=work,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         wait_server()

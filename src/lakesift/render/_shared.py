@@ -22,6 +22,7 @@ import decimal as _decimal
 import uuid as _uuid
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Sequence, Tuple
 
+from lakesift.redact import key_only, mask_value
 from lakesift.result import SchemaChange
 
 if TYPE_CHECKING:
@@ -46,14 +47,22 @@ def fmt_bytes(n: int) -> str:
     return f"{size:.1f} TB"  # pragma: no cover - unreachable, the loop exits at TB
 
 
-def fmt_partitions(partitions: Sequence[dict]) -> str:
-    """Partition values as `col=value` groups (`dt=2026-07-15, dt=2026-07-14`)."""
+def fmt_partitions(partitions: Sequence[dict], show_values: bool = False) -> str:
+    """Partition values as `col=value` groups (`dt=2026-07-15, dt=2026-07-14`).
+
+    Partition values are column values, so with values hidden only the partition columns
+    are named (`by dt`)."""
+    if not show_values:
+        cols: list[str] = []
+        for p in partitions:
+            cols += [c for c in p if c not in cols]
+        return f"by {', '.join(cols)}" if cols else ""
     shown = [fmt_pairs(p) for p in partitions[:_MAX_PARTITIONS_SHOWN]]
     rest = len(partitions) - len(shown)
     return ", ".join(shown) + (f", … +{rest} more" if rest > 0 else "")
 
 
-def preview_facts(p: "PreviewResult") -> list[Tuple[str, str, str]]:
+def preview_facts(p: "PreviewResult", show_values: bool = False) -> list[Tuple[str, str, str]]:
     """The preview's cost table as (label, value, note) rows, shared by both renderers.
 
     Only the layout differs between human and Markdown output, so the wording — and the
@@ -74,7 +83,11 @@ def preview_facts(p: "PreviewResult") -> list[Tuple[str, str, str]]:
     ]
     if p.partitions_touched:
         facts.append(
-            ("partitions", f"{len(p.partitions_touched)} touched", fmt_partitions(p.partitions_touched))
+            (
+                "partitions",
+                f"{len(p.partitions_touched)} touched",
+                fmt_partitions(p.partitions_touched, show_values),
+            )
         )
     return facts
 
@@ -112,13 +125,21 @@ def fmt_pairs(d: dict) -> str:
     return ", ".join(f"{k}={fmt_value(v)}" for k, v in d.items())
 
 
-def fmt_cell_change(c: "CellChange") -> str:
+def fmt_row(row: dict, key: Sequence[str], show_values: bool = False) -> str:
+    """An added/removed row as `col=value` pairs — only its key columns unless
+    `show_values`."""
+    return fmt_pairs(row if show_values else key_only(row, key))
+
+
+def fmt_cell_change(c: "CellChange", show_values: bool = False) -> str:
     """A changed cell as `[key] column: old → new` — the value delta both renderers show.
 
     Only the leading symbol/style differs between human and Markdown output, so the body
     wording lives here once (mirroring how `schema_detail` centralizes schema changes).
+    With values hidden, old/new print as `***` (a NULL stays `None`).
     """
-    return f"[{fmt_pairs(c.key)}] {c.column}: {fmt_value(c.old)} → {fmt_value(c.new)}"
+    old, new = (c.old, c.new) if show_values else (mask_value(c.old), mask_value(c.new))
+    return f"[{fmt_pairs(c.key)}] {c.column}: {fmt_value(old)} → {fmt_value(new)}"
 
 
 def schema_detail(c: SchemaChange) -> str:

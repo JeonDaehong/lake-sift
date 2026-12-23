@@ -32,6 +32,7 @@ from typing import Any, Iterable, Optional
 from lakesift.cli import _parse_upstreams, _source
 from lakesift.core import diff, schema_diff
 from lakesift.preview import preview as preview_diff
+from lakesift.redact import key_only, mask_value, values_label
 
 # How many rows/cells to keep per run in the history store. The counts shown are always
 # exact (from the streaming aggregates); only the row *listing* is truncated to this.
@@ -90,17 +91,25 @@ def _schema_change_dicts(result: Any) -> list[dict[str, Any]]:
     ]
 
 
-def _diff_payload(result: Any) -> tuple[str, dict, dict]:
+def _diff_payload(result: Any, show_values: bool = False) -> tuple[str, dict, dict]:
     summary = result.summary()
+
+    def row(r: dict) -> dict:
+        return r if show_values else key_only(r, result.key)
+
+    def val(v: Any) -> Any:
+        return v if show_values else mask_value(v)
+
     detail = {
+        "values": values_label(show_values),
         "schema_changes": _schema_change_dicts(result),
         "changed_by_column": [
             {"column": c, "count": n} for c, n in result.changed_by_column
         ],
-        "added": _cap(result.added, _ROW_CAP),
-        "removed": _cap(result.removed, _ROW_CAP),
+        "added": [row(r) for r in _cap(result.added, _ROW_CAP)],
+        "removed": [row(r) for r in _cap(result.removed, _ROW_CAP)],
         "changed_cells": [
-            {"key": c.key, "column": c.column, "old": c.old, "new": c.new}
+            {"key": c.key, "column": c.column, "old": val(c.old), "new": val(c.new)}
             for c in _cap(result.changed_cells, _CELL_CAP)
         ],
         "caps": {"rows": _ROW_CAP, "cells": _CELL_CAP},
@@ -117,8 +126,8 @@ def _schema_payload(result: Any) -> tuple[str, dict, dict]:
     return status, summary, detail
 
 
-def _preview_payload(result: Any) -> tuple[str, dict, dict]:
-    d = result.to_dict()
+def _preview_payload(result: Any, show_values: bool = False) -> tuple[str, dict, dict]:
+    d = result.to_dict(show_values=show_values)
     summary = {
         "files_differing": d["files"]["differing"],
         "rows_to_scan": d["scan"]["rows_to_scan"],
@@ -134,8 +143,11 @@ def _resolve(spec: str, req: RunRequest):
     return _source(spec, upstreams=upstreams, dialect=req.sql_dialect)
 
 
-def execute(store, run_id: int, req: RunRequest) -> None:
+def execute(store, run_id: int, req: RunRequest, *, show_values: bool = False) -> None:
     """Run the comparison and write the result (or the error) back to the store.
+
+    Cell values are stored only with `show_values` (`lake-sift web --show-values`); by
+    default the stored sample keeps keys, column names and counts, with values masked.
 
     Any exception is caught and recorded as an 'error' run — a bad operand or an
     unreadable table must not take down the worker thread or the server.
@@ -146,7 +158,7 @@ def execute(store, run_id: int, req: RunRequest) -> None:
             result = preview_diff(
                 _resolve(req.left, req), _resolve(req.right, req), key=req.key or None
             )
-            status, summary, detail = _preview_payload(result)
+            status, summary, detail = _preview_payload(result, show_values)
         elif req.mode == "schema":
             result = schema_diff(
                 _resolve(req.left, req),
@@ -165,7 +177,7 @@ def execute(store, run_id: int, req: RunRequest) -> None:
                 tolerance=req.tolerance,
                 ignore_case=req.ignore_case,
             ) as result:
-                status, summary, detail = _diff_payload(result)
+                status, summary, detail = _diff_payload(result, show_values)
         ms = int((time.monotonic() - start) * 1000)
         store.finish(run_id, status=status, summary=summary, detail=detail, duration_ms=ms)
     except Exception as e:  # noqa: BLE001 - any failure becomes an 'error' run

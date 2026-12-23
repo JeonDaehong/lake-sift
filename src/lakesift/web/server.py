@@ -48,6 +48,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--db", default=None,
         help="SQLite run-history file (default: ~/.lake-sift/history.db)",
     )
+    p.add_argument(
+        "--show-values", action="store_true",
+        help="Store and show cell values. By default runs keep keys, column names and "
+        "counts only, and values already in the history are shown masked.",
+    )
     return p
 
 
@@ -68,7 +73,11 @@ def run(argv: Optional[Sequence[str]] = None) -> None:
 
     loopback = args.host in LOOPBACK_HOSTS
     # Bound to loopback: only accept loopback Host headers (defeats DNS rebinding).
-    app = create_app(store, allowed_hosts=set(LOOPBACK_HOSTS) if loopback else None)
+    app = create_app(
+        store,
+        allowed_hosts=set(LOOPBACK_HOSTS) if loopback else None,
+        show_values=args.show_values,
+    )
     if not loopback:
         sys.stderr.write(
             "  WARNING: bound to a non-loopback address. The web UI has no authentication;\n"

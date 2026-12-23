@@ -25,7 +25,7 @@ from rich.markup import escape
 from lakesift.render._shared import (
     DEFAULT_MAX_ROWS,
     fmt_cell_change,
-    fmt_pairs as _fmt_pairs,
+    fmt_row,
     preview_bounds,
     preview_facts,
     sampled,
@@ -50,8 +50,12 @@ def _schema_lines(result, console: Console) -> None:
         )
 
 
-def render_preview_human(preview: "PreviewResult", *, console: Console | None = None) -> None:
-    """Print a metadata-only preview: what a diff would cost and what it can't be."""
+def render_preview_human(
+    preview: "PreviewResult", *, console: Console | None = None, show_values: bool = False
+) -> None:
+    """Print a metadata-only preview: what a diff would cost and what it can't be.
+
+    Partition values are shown only with `show_values`."""
     console = console or Console()
 
     # Non-ASCII punctuation is avoided in console output: a Windows cp949 console cannot
@@ -70,7 +74,7 @@ def render_preview_human(preview: "PreviewResult", *, console: Console | None = 
             console.print(f"  [dim]{label:<17}[/dim]{escape(value)}{trailer}")
 
     console.print("[bold]blast radius[/bold] [dim](from metadata only, no data read)[/dim]")
-    rows(preview_facts(preview))
+    rows(preview_facts(preview, show_values))
 
     bounds = preview_bounds(preview)
     if bounds:
@@ -90,7 +94,10 @@ def render_human(
     max_rows: int = DEFAULT_MAX_ROWS,
     top_columns: int = 5,
     summary_only: bool = False,
+    show_values: bool = False,
 ) -> None:
+    """Print a diff for people. Rows and cells show the key and column names; other values
+    are masked as `***` unless `show_values`."""
     console = console or Console()
 
     if result.is_empty():
@@ -126,6 +133,14 @@ def render_human(
             else:
                 console.print(f"[{style}]{prefix}[/{style}] {escape(render(val))}")
 
-    _emit(result.removed, s["removed"], _fmt_pairs, "-", "red")
-    _emit(result.added, s["added"], _fmt_pairs, "+", "green")
-    _emit(result.changed_cells, s["changed_cells"], fmt_cell_change, "~", "yellow")
+    def row(r):
+        return fmt_row(r, result.key, show_values)
+
+    def cell(c):
+        return fmt_cell_change(c, show_values)
+
+    _emit(result.removed, s["removed"], row, "-", "red")
+    _emit(result.added, s["added"], row, "+", "green")
+    _emit(result.changed_cells, s["changed_cells"], cell, "~", "yellow")
+    if not show_values and (s["removed"] or s["added"] or s["changed_cells"]):
+        console.print("  [dim]values hidden; pass --show-values to print them[/dim]")

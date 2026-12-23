@@ -262,3 +262,39 @@ def test_install_inputs_are_validated(tmp_path, extras, version, ok):
     assert (r.returncode == 0) == ok, r.stdout + r.stderr
     if not ok:
         assert not log.exists() or "install --quiet lake-sift" not in log.read_text()
+
+
+# --- cell values never reach the job log, job summary or PR comment --------------------------
+
+SECRET = "s3cr3t-cell-value"
+
+
+def _secret_pair(tmp_path):
+    pq.write_table(pa.table({"id": [1, 2], "v": ["x", SECRET]}), tmp_path / "s1.parquet")
+    pq.write_table(pa.table({"id": [1, 3], "v": [SECRET, "y"]}), tmp_path / "s2.parquet")
+
+
+def test_report_and_summary_carry_no_values(runner, tmp_path):
+    _secret_pair(tmp_path)
+    code, out, text = runner(left="s1.parquet", right="s2.parquet", fail_on_diff="false")
+    assert code == 0 and out["exit_code"] == "1"
+    summary = (tmp_path / "gh_summary").read_text(encoding="utf-8")
+    assert SECRET not in text and SECRET not in summary
+    assert "id=1" in summary and "***" in summary
+
+
+def test_a_lake_sift_that_cannot_mask_reports_counts_only(runner, tmp_path):
+    """An older lake-sift (no --show-values) prints values, so the action asks it for the
+    summary only."""
+    _secret_pair(tmp_path)
+    shim = tmp_path / "bin" / "lake-sift"
+    shim.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "--help" ]; then echo "Usage: lake-sift [OPTIONS] LEFT RIGHT"; exit 0; fi\n'
+        f'exec "{_posix(sys.executable)}" -m lakesift.cli --show-values "$@"\n'
+    )
+    code, out, text = runner(left="s1.parquet", right="s2.parquet", fail_on_diff="false")
+    assert out["exit_code"] == "1"
+    summary = (tmp_path / "gh_summary").read_text(encoding="utf-8")
+    assert SECRET not in summary and "Sample changes" not in summary
+    assert "| ➕ added rows | 1 |" in summary

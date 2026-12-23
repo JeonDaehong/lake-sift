@@ -133,3 +133,44 @@ def column_bars(changed_by_column: Iterable[dict[str, Any]]) -> list[dict[str, A
     for c in items:
         c["pct"] = round(100.0 * c["count"] / top, 1)
     return items
+
+
+def _run_key(run: dict[str, Any]) -> list[str]:
+    params = run.get("params") or {}
+    key = params.get("key")
+    if isinstance(key, list) and key:
+        return [str(k) for k in key]
+    return [k.strip() for k in (run.get("key") or "").split(",") if k.strip()]
+
+
+def redact_run(run: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a stored run with its cell values hidden, for display and /json.
+
+    Runs recorded before values were masked at store time still hold raw values; they stay
+    in the database untouched and are hidden here instead. Added/removed rows keep their key
+    columns, changed cells keep key and column with old/new masked (NULL kept), preview
+    partitions keep their column names.
+    """
+    from lakesift.redact import key_only, mask_value
+
+    detail = run.get("detail")
+    if not isinstance(detail, dict):
+        return run
+    key = _run_key(run)
+    d = dict(detail)
+    for name in ("added", "removed"):
+        if isinstance(d.get(name), list):
+            d[name] = [key_only(r, key) if isinstance(r, dict) else r for r in d[name]]
+    if isinstance(d.get("changed_cells"), list):
+        d["changed_cells"] = [
+            {**c, "old": mask_value(c.get("old")), "new": mask_value(c.get("new"))}
+            if isinstance(c, dict) else c
+            for c in d["changed_cells"]
+        ]
+    if isinstance(d.get("partitions_touched"), list):
+        d["partitions_touched"] = [
+            {k: mask_value(v) for k, v in p.items()} if isinstance(p, dict) else p
+            for p in d["partitions_touched"]
+        ]
+    d["values"] = "masked"
+    return {**run, "detail": d}

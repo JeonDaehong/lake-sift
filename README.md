@@ -40,20 +40,23 @@ code (`0` same, `1` differs, `2` could not compare) makes it a CI gate.
 </sub></p>
 
 <p align="center">
-  <img alt="An animated terminal recording of lake-sift on a 1,000,000-row orders table, a Parquet export of the old system against the migrated Delta table. The first command shows 999,998 rows differing because the loader rewrote updated_at. The second, with -x updated_at, reports 1 added row, 2 removed rows and 4 changed cells: one status from shipped to paid and three amounts off by one cent. The wall-clock time is printed under each command. With reduced motion the full transcript is shown." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/terminal-demo.svg" width="800">
+  <img alt="An animated terminal recording of lake-sift on a 1,000,000-row orders table, a Parquet export of the old system against the migrated Delta table. The first command shows 999,998 rows differing because the loader rewrote updated_at. The second, with -x updated_at and --show-values (the data is generated, so the recording prints values), reports 1 added row, 2 removed rows and 4 changed cells: one status from shipped to paid and three amounts off by one cent. The wall-clock time is printed under each command. With reduced motion the full transcript is shown." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/terminal-demo.svg" width="800">
 </p>
 <p align="center"><sub>
   Played back from a real run, at real speed (only the typing is simulated):
   <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/record_terminal.py"><code>record_terminal.py</code></a>
   builds the two tables, runs the commands in a pseudo-terminal and records when each line arrived
   (<a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/terminal-demo.txt">plain transcript</a>). 1,000,000 rows per side on a Windows PC.
+  The data is generated, so the second command passes <code>--show-values</code>; without it
+  lake-sift prints keys, column names and counts, and masks every other value as <code>***</code>.
 </sub></p>
 
 ### Every run, kept and browsable
 
 `pip install "lake-sift[web]"` and `lake-sift web` give you a local page that keeps every
 comparison: start one from a form, see each table's history as a colour strip, and open a
-run to see which columns changed and example rows with the old and new value.
+run to see which columns changed and example rows by key. Values other than the key are
+hidden unless the server is started with `lake-sift web --show-values` *(main only)*.
 *(main only: the grid, the history strips, this run page and the theme switch are not in
 0.6.0 on PyPI yet; install from git as shown above to use them.)*
 
@@ -77,7 +80,7 @@ run to see which columns changed and example rows with the old and new value.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-dark.png">
-    <img alt="A single run in the lake-sift web UI: orders.parquet against delta:lake/orders@0 differs. Tiles show 0 added, 1,204 removed, 37 rows and 37 cells changed. A bar shows all 37 changed cells are in the amount column, and example cards show each key with the old amount struck through and the new one, such as 339.32 to 339.31." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-light.png" width="100%">
+    <img alt="A single run in the lake-sift web UI: orders.parquet against delta:lake/orders@0 differs. Tiles show 0 added, 1,204 removed, 37 rows and 37 cells changed. A bar shows all 37 changed cells are in the amount column, and example cards show each key with the old amount struck through and the new one, such as 339.32 to 339.31 (the demo server runs with --show-values)." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-light.png" width="100%">
   </picture>
 </p>
 
@@ -87,6 +90,8 @@ run to see which columns changed and example rows with the old and new value.
   Screenshots of the real web UI on demo data: a made-up shop migration with five tables
   and five nightly loads, built and captured by
   <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/make_web_demo.py"><code>make_web_demo.py</code></a>.
+  The data is made up, so the demo server runs with <code>--show-values</code>; a default server
+  shows <code>***</code> in place of the old and new values.
   The theme button switches light and dark; these follow your GitHub theme.
 </sub></p>
 
@@ -116,12 +121,28 @@ lake-sift a.parquet b.parquet --key id
 ```console
 +1 added  -1 removed  ~1 changed rows (1 cells)
   top changed columns: amount (1)
+- id=2
++ id=4
+~ [id=3] amount: *** → ***
+  values hidden; pass --show-values to print them
+```
+
+The exit code is `1` because the files differ. Only keys, column names and counts are
+printed by default *(main only; 0.6.0 prints values)*; add `--show-values` to see them:
+
+```console
+$ lake-sift a.parquet b.parquet --key id --show-values
+...
 - id=2, amount=4.25
 + id=4, amount=12.0
 ~ [id=3] amount: 19.9 → 21.9
 ```
 
-The exit code is `1` because the files differ. Point it at your own data next:
+> **Keys are printed.** The key identifies each row in every output, masked or not. If the
+> key is itself personal data (an e-mail address, an account number), diff on a surrogate
+> key, or keep the report where the data already is: do not post it to a PR or a shared log.
+
+Point it at your own data next:
 
 ```bash
 lake-sift export.parquet "delta:/data/orders@12" -k order_id -x updated_at   # Parquet vs a Delta version
@@ -327,7 +348,7 @@ Later:
 - **Predicted-schema diff** — `SqlSchemaSource` infers a SQL query's output schema (via SQLGlot) to gate a change *before it runs*.
 - **Diff preview** — `--preview` bounds a diff from Iceberg metadata alone (no data read): what it would cost, which partitions can differ, and a *proof* that a change touched no existing row.
 - **Job auditing** — `audit(table, key=[...])` wraps a Python job and diffs the Iceberg table before vs after, isolating exactly what the job did (`@^` does the same for jobs you don't control).
-- **Output modes** — human-readable color, machine-readable JSON, a Markdown report (for PR comments / CI step summaries), or summary-only.
+- **Output modes** — human-readable color, machine-readable JSON, a Markdown report (for PR comments / CI step summaries), or summary-only. Cell values are masked in all of them unless you pass `--show-values` *(main only)*.
 - **CI-friendly exit codes** — `0` equal, `1` differences, `2` error.
 - **Web UI** — `lake-sift web` serves a local run-history page: trigger a diff from a form, browse past runs with status badges, and inspect a run. On `main` only: per-comparison history strips, a colour grid of every comparison over time, a run page with changed columns and old → new example rows, and light and dark themes. Optional (`pip install "lake-sift[web]"`).
 - **Single-node engine** — heavy comparison runs as DuckDB SQL; Python is a thin orchestrator.
@@ -391,7 +412,7 @@ lake-sift "iceberg:prod/sales.orders@1001" "iceberg:prod/sales.orders@1042" -k o
 #   files            2 of 822 differ  410 shared → provably identical
 #   rows to scan     12,480 of 2,400,012,480  0.0% of a full diff
 #   bytes to scan    8.4 MB of 91.2 GB
-#   partitions       1 touched  dt='2026-07-15'
+#   partitions       1 touched  by dt
 # proof (from key ranges)
 #   provably added   12,480 rows
 #   provably removed 0 rows
@@ -533,7 +554,12 @@ lake-sift prod.parquet pr.parquet -k id || echo "data change detected!"
 Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 `--summary`, `--schema-only`, `--structural-only`, `--preview`, `--upstream/-u`,
 `--sql-dialect`, `--allow-duplicates`, `--tolerance/-t`, `--ignore-case/-i`,
-`--sample/-n`, `--top`, `--version`.
+`--sample/-n`, `--top`, `--show-values`, `--version`.
+
+Values are masked by default in every output mode *(main only)*: added and removed rows
+show their key, changed cells show key, column and `*** → ***` (a NULL stays `None`), the
+JSON carries `"values": "masked"`, and `--preview` names partition columns without their
+values. `--show-values` prints them; keep it for your own terminal, not for CI logs.
 
 ### Schema-only checks (pre-execution gate)
 
@@ -674,6 +700,12 @@ Two details follow from "a shared file must yield identical rows on both sides":
 
 - **Merge-on-read deletes are handled.** A delete file is part of a data file's identity,
   so a shared data file carrying a different delete set is correctly treated as differing.
+  A file with deletes counts toward the upper bound only: its `record_count` includes rows
+  the deletes remove, so it adds nothing to `provably added` / `provably removed`.
+- **Float keys need NaN counts.** Iceberg leaves NaN out of float bounds, but a diff pairs
+  NaN keys. A float key's bounds are used only when the file records zero NaNs; PyIceberg's
+  writer records none, so for its tables a float key proves nothing. A key column whose
+  type differs between the sides is not used for proofs either.
   The same goes for the column projection: the same bytes read through a different
   `selected_fields` are not the same rows, and are not reported as shared.
 - **A `row_filter` cannot be previewed** (exit `2`). Manifests count *whole files*, and
@@ -866,7 +898,10 @@ Outputs: `diff` (`true`/`false`), `exit-code`, `report` (path to the Markdown fi
 The action fails, rather than passes, when a required input is blank, a boolean input is
 anything but `true`/`false`, or lake-sift exits without printing a finished diff report.
 Inputs are never read as command-line options, so `left: --version` is a missing file,
-not a version screen.
+not a version screen. The report (job log, job summary, PR comment) never carries cell
+values: keys, column names and counts only, with no input to turn values on. With a
+lake-sift too old to mask values, the action asks for the summary only. Key values are
+still shown, so do not gate on a key that is itself personal data in a public repository.
 Lakehouse credentials are supplied by your workflow's `env`/`secrets` — the action
 only invokes lake-sift. Full examples live in
 [`examples/github-actions/`](https://github.com/JeonDaehong/lake-sift/tree/main/examples/github-actions).
@@ -991,6 +1026,7 @@ the runs.
 pip install "lake-sift[web]"
 lake-sift web                       # serves http://127.0.0.1:7438
 lake-sift web --host 0.0.0.0 --port 7438 --db ~/.lake-sift/history.db
+lake-sift web --show-values         # store and show cell values (keep it on your own machine)
 ```
 
 > **Security:** the web UI has no authentication. On the default loopback bind it refuses
@@ -1012,14 +1048,18 @@ open-source ports (Airflow/Jenkins 8080, Superset 8088, Grafana 3000, …).
   that run. The day-by-day view of a migration that is loaded every night.
 - **Run detail** — summary tiles, schema changes, changed cells and a re-run / edit / delete
   action. *Main only:* the history strip of the same comparison, changed columns with bars,
-  example rows with the old → new value, and all stored changed cells. A running diff
-  refreshes itself until it lands.
+  example rows by key, and all stored changed cells. Values other than the key show as
+  `***` unless the server runs with `--show-values`. A running diff refreshes itself until
+  it lands.
 - **Theme** *(main only)* — light and dark, following the system setting until you press the Theme button.
 - **Connections** — a read-only view of what this server can reach (see below).
 
 Run history is stored in a SQLite file (default `~/.lake-sift/history.db`). Only the diff
 *result* is saved — the row/cell listing is capped (200 rows / 500 cells); your data files
-are never copied into it.
+are never copied into it. *Main only:* by default a run stores keys, column names and
+counts, with every other value masked; `lake-sift web --show-values` stores and shows the
+values. Runs saved by an older version (which stored values) are left in the file and shown
+masked, in the page and at `/runs/<id>/json`; delete them from the UI to remove them.
 
 > The UI is not a scheduler. It has no cron, DAGs, retries, or auth — for orchestration,
 > call the CLI from Airflow/Dagster/CI and (optionally) run the UI alongside as a viewer.

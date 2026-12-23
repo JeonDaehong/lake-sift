@@ -36,7 +36,7 @@ def test_summary_table_and_counts():
         changed_rows=1,
         changed_by_column=[("v", 1)],
     )
-    out = render_markdown(result)
+    out = render_markdown(result, show_values=True)
     # a GitHub-renderable table plus a headline for the shifted column
     assert "| Change | Count |" in out
     assert "changed cells" in out

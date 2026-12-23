@@ -35,12 +35,30 @@ result; none removes a flag.
 7. **An invalid `--tolerance` (NaN, infinite, negative) is an error (exit 2)** (6392974).
    Before: an opaque SQL error, or every value silently reported as different.
 
+8. **Cell values are masked by default in every output** (human, `--markdown`, `--json`,
+   `--preview`, the web UI and its `/runs/<id>/json`, the GitHub Action's log, job summary and PR
+   comment). Before: every report printed the old and new value of each changed cell and every
+   column of each added/removed row, so CI logs, PR comments and the web history database carried
+   the data itself. Now only keys, column names and counts are shown: added/removed rows keep their
+   key columns, changed cells read `[key] column: *** → ***` (a NULL stays `None`), `--json` has
+   `"values": "masked"` with `"***"` in place of values and key-only added/removed rows, and
+   `--preview` names partition columns without their values. Values are masked, not hashed.
+   `--show-values` prints them (CLI); `lake-sift web --show-values` stores and shows them; the
+   Action has no way to turn them on, and with a lake-sift too old to mask it reports counts only.
+   The web UI stores masked values for new runs and hides values in runs already in the history
+   file without deleting them. The library's `to_dict()` / `to_json()` / `write_json()` and the
+   renderers take `show_values=` and default to masked; `result.added` / `removed` /
+   `changed_cells` still yield raw values.
+   *Migrate:* scripts that read values from `--json` or the Markdown report add `--show-values`
+   (locally); keep it out of CI. Keys are still printed: if a key is personal data, use a
+   surrogate key.
+
 Also changed in this release (behavior, not format):
 
-8. **Plain value display** (fafc322): human and Markdown output print timestamps, dates, decimals
+9. **Plain value display** (fafc322): human and Markdown output print timestamps, dates, decimals
    and UUIDs as plain text (`2024-01-01 00:00:00`, `1.50`) instead of Python reprs
    (`datetime.datetime(2024, 1, 1, 0, 0)`, `Decimal('1.50')`). Strings stay quoted.
-9. **Engine memory is capped at 2GB by default and spills to disk** (548f5e8). Large diffs that
+10. **Engine memory is capped at 2GB by default and spills to disk** (548f5e8). Large diffs that
    used to hold everything in RAM (3.8 GB for 10M rows measured) now stay under the cap and may be
    ~20% slower. *Migrate:* `--memory-limit 8GB` (or `none` for DuckDB's 80%-of-RAM default) to
    trade memory for speed.

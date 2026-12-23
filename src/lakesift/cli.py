@@ -226,6 +226,13 @@ def main(
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
     ),
+    show_values: bool = typer.Option(
+        False,
+        "--show-values",
+        help="Print cell values. By default only keys, column names and counts are shown "
+        "and every other value is masked as ***. Keep it off for anything that leaves your "
+        "machine (CI logs, PR comments, shared files).",
+    ),
     top: int = typer.Option(
         5, "--top", min=0, help="Show the top K columns by changed cells (0 = off)"
     ),
@@ -266,11 +273,11 @@ def main(
             raise typer.Exit(code=2)
         try:
             if json_out:
-                sys.stdout.write(p.to_json() + "\n")
+                sys.stdout.write(p.to_json(show_values=show_values) + "\n")
             elif markdown:
-                sys.stdout.write(render_preview_markdown(p))
+                sys.stdout.write(render_preview_markdown(p, show_values=show_values))
             else:
-                render_preview_human(p, console=console)
+                render_preview_human(p, console=console, show_values=show_values)
         except Exception as e:
             err.print(f"[red]error:[/red] failed while writing results (output is incomplete): {e}")
             raise typer.Exit(code=2)
@@ -314,15 +321,26 @@ def main(
         with result:
             if json_out:
                 # Stream rows/cells one at a time (bypassing rich buffering/coloring).
-                result.write_json(sys.stdout)
+                result.write_json(sys.stdout, show_values=show_values)
                 sys.stdout.write("\n")
             elif markdown:
                 sys.stdout.write(
-                    render_markdown(result, summary_only=summary, top_columns=top, **row_cap)
+                    render_markdown(
+                        result,
+                        summary_only=summary,
+                        top_columns=top,
+                        show_values=show_values,
+                        **row_cap,
+                    )
                 )
             else:
                 render_human(
-                    result, console=console, summary_only=summary, top_columns=top, **row_cap
+                    result,
+                    console=console,
+                    summary_only=summary,
+                    top_columns=top,
+                    show_values=show_values,
+                    **row_cap,
                 )
             empty = result.is_empty()
     except Exception as e:

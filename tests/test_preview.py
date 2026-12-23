@@ -235,13 +235,19 @@ def test_to_dict_shape(orders):
     t.append(_orders([5], "2026-07-15", [50.0], ["new"]))
     b = _snap(t)
 
-    d = preview(IcebergSource(t, snapshot_id=a), IcebergSource(t, snapshot_id=b), key=["order_id"]).to_dict()
+    p = preview(IcebergSource(t, snapshot_id=a), IcebergSource(t, snapshot_id=b), key=["order_id"])
+    d = p.to_dict(show_values=True)
     assert d["identical"] is False
     assert d["bounds"]["pure_append"] is True
     assert d["bounds"]["provably_added"] == 1
     assert d["files"]["shared"] == 2
     assert d["scan"]["rows_to_scan"] == 1
     assert d["partitions_touched"] == [{"dt": "2026-07-15"}]
+    # partition values are column values: masked by default, one entry per partition
+    masked = p.to_dict()
+    assert masked["values"] == "masked"
+    assert str(masked["partitions_touched"]) == "[{'dt': ***}]"
+    assert "2026-07-15" not in p.to_json()
 
 
 # --- renderers -------------------------------------------------------------

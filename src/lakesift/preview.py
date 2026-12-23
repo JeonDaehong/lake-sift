@@ -235,9 +235,19 @@ class PreviewResult:
         """
         return self.key_pruned and not self.is_empty() and self.max_changed_rows == 0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, show_values: bool = False) -> dict[str, Any]:
+        """Partition values are column values: masked (`***`, NULL kept) unless
+        `show_values`, with one entry per touched partition either way."""
+        from lakesift.redact import mask_value, values_label
+
+        partitions = (
+            self.partitions_touched
+            if show_values
+            else [{k: mask_value(v) for k, v in p.items()} for p in self.partitions_touched]
+        )
         return {
             "key": self.key,
+            "values": values_label(show_values),
             "schema_changes": [
                 {"column": c.column, "kind": c.kind, "old_type": c.old_type, "new_type": c.new_type}
                 for c in self.schema_changes
@@ -262,17 +272,15 @@ class PreviewResult:
                 "max_changed_rows": self.max_changed_rows,
                 "pure_append": self.is_pure_append(),
             },
-            "partitions_touched": self.partitions_touched,
+            "partitions_touched": partitions,
             "has_deletes": self.has_deletes,
             "identical": self.is_empty(),
         }
 
-    def to_json(self, *, indent: int | None = 2) -> str:
-        import json
-
+    def to_json(self, *, indent: int | None = 2, show_values: bool = False) -> str:
         from lakesift.result import json_dumps
 
-        return json_dumps(self.to_dict(), indent=indent)
+        return json_dumps(self.to_dict(show_values=show_values), indent=indent)
 
 
 def preview(left: "Source", right: "Source", *, key: Sequence[str] | None = None) -> PreviewResult:

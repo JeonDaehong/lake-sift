@@ -148,6 +148,14 @@ runs:
         if [ -n "$LS_SAMPLE" ];    then args+=( "--sample=$LS_SAMPLE" ); fi
         if [ "$LS_IGNORE_CASE" = "true" ];      then args+=( --ignore-case ); fi
         if [ "$LS_ALLOW_DUPLICATES" = "true" ]; then args+=( --allow-duplicates ); fi
+        # The report goes to the job log, the job summary and (optionally) a PR comment, so
+        # it never carries cell values: lake-sift masks them by default, and the action
+        # offers no way to turn that off. A lake-sift too old to mask (no --show-values
+        # flag) gets --summary instead: counts and column names, no rows at all.
+        if ! COLUMNS=200 lake-sift --help 2>/dev/null | grep -qF -- '--show-values'; then
+          echo "::notice::this lake-sift version cannot mask values; the report shows counts only."
+          args+=( --summary )
+        fi
         args+=( -- "$LS_LEFT" "$LS_RIGHT" )
 
         report="${RUNNER_TEMP:-/tmp}/lake-sift-report.md"

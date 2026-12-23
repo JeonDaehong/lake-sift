@@ -131,6 +131,11 @@
 
     {% if d.schema_changes %}{{ schema_table(d.schema_changes) }}{% endif %}
 
+    {% if not show_values and (d.changed_cells or d.added or d.removed) %}
+      <p class="kv values-hidden" style="margin-top:12px">Values other than the key are hidden (***).
+        Start the UI with <span class="mono">lake-sift web --show-values</span> to store and show them.</p>
+    {% endif %}
+
     {% if bars %}
       <h2>Changed columns</h2>
       <table class="grid colbars" style="max-width:720px">
