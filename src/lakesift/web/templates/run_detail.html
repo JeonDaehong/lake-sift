@@ -101,6 +101,7 @@
     <h2>What the metadata proves</h2>
     <table class="grid" style="max-width:520px">
       <tr><td>Provably identical</td><td class="num">{{ 'yes' if d.identical else 'no' }}</td></tr>
+      {% if bounds.key_may_be_null %}<tr><td>Key columns may hold NULL (a diff refuses them, so no key-range proof)</td><td class="num">yes</td></tr>{% endif %}
       <tr><td>Pure append/delete (no row modified)</td><td class="num">{{ 'yes' if bounds.pure_append else 'no' }}</td></tr>
       <tr><td>Provably added rows</td><td class="num">{{ bounds.provably_added | comma }}</td></tr>
       <tr><td>Provably removed rows</td><td class="num">{{ bounds.provably_removed | comma }}</td></tr>

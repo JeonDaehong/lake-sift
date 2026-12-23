@@ -282,6 +282,11 @@ class IcebergSource:
                     lower_bounds=decode(f.lower_bounds, nan_counts),
                     upper_bounds=decode(f.upper_bounds, nan_counts),
                     delete_files=frozenset(d.file_path for d in task.delete_files),
+                    null_counts={
+                        names[fid]: int(n)
+                        for fid, n in (getattr(f, "null_value_counts", None) or {}).items()
+                        if fid in names
+                    },
                     scope=scope,
                 )
             )

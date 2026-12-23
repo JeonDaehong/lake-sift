@@ -534,3 +534,51 @@ def test_retyped_key_column_is_not_used_for_proofs(tmp_path):
     assert [c.column for c in p.schema_changes] == ["k"]
     assert not p.is_pure_append()
     assert p.provably_added == 0 and p.provably_removed == 0
+
+
+# --- NULL keys --------------------------------------------------------------------------------
+
+
+def _null_key_append(tmp_path):
+    t = _one_table(tmp_path, "nk", pa.table({"k": pa.array([None, 1], pa.int64()), "v": ["a", "b"]}))
+    a = _snap(t)
+    t.append(pa.table({"k": pa.array([9], pa.int64()), "v": ["n"]}))
+    return t, a, _snap(t)
+
+
+def test_null_key_blocks_the_key_range_proofs(tmp_path):
+    """Bounds leave NULLs out, and a real diff refuses NULL keys (exit 2), so a table that
+    may hold one gets no key-range proof."""
+    t, a, b = _null_key_append(tmp_path)
+    p = preview(IcebergSource(t, snapshot_id=a), IcebergSource(t, snapshot_id=b), key=["k"])
+    assert p.key_may_be_null
+    assert not p.is_pure_append()
+    assert p.provably_added == 0 and p.provably_removed == 0
+    assert p.to_dict()["bounds"]["key_may_be_null"] is True
+    with pytest.raises(DiffError, match="NULL"):
+        diff(IcebergSource(t, snapshot_id=a), IcebergSource(t, snapshot_id=b), key=["k"])
+
+
+def test_null_key_is_named_in_the_renders(tmp_path):
+    import io
+
+    from rich.console import Console
+
+    from lakesift.render.human import render_preview_human
+    from lakesift.render.markdown import render_preview_markdown
+
+    t, a, b = _null_key_append(tmp_path)
+    p = preview(IcebergSource(t, snapshot_id=a), IcebergSource(t, snapshot_id=b), key=["k"])
+    buf = io.StringIO()
+    render_preview_human(p, console=Console(file=buf, width=200, color_system=None))
+    for text in (buf.getvalue(), render_preview_markdown(p)):
+        assert "may hold NULL" in text.replace("\n", " ")
+        assert "pure append" not in text
+
+
+def test_key_without_nulls_keeps_its_proofs(orders):
+    t, a = orders
+    t.append(_orders([5], "2026-07-15", [50.0], ["new"]))
+    b = _snap(t)
+    p = preview(IcebergSource(t, snapshot_id=a), IcebergSource(t, snapshot_id=b), key=["order_id"])
+    assert not p.key_may_be_null and p.is_pure_append()

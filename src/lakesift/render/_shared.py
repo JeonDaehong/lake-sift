@@ -96,6 +96,11 @@ def fmt_rows(n: int) -> str:
     return f"{n:,} row" if n == 1 else f"{n:,} rows"
 
 
+NULL_KEY_NOTE = (
+    "no key-range proof: the key columns may hold NULL, and a diff refuses NULL keys"
+)
+
+
 def preview_bounds(p: "PreviewResult") -> list[Tuple[str, str, str]]:
     """The key-range proofs as (label, value, note) rows. Empty when no key was given."""
     if not p.key_pruned:
