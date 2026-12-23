@@ -445,6 +445,20 @@ def diff(
         missing = [k for k in key if k not in lschema or k not in rschema]
         if missing:
             raise DiffError(f"key columns are not present on both sides: {missing}")
+        # A key compared across type families (VARCHAR vs INTEGER) goes through DuckDB's
+        # implicit cast: '01' would pair with 1, and a value that does not convert fails
+        # with an error that quotes the value itself. Refuse it, naming only the types.
+        retyped_keys = [
+            f"{k} ({lschema[k]} vs {rschema[k]})"
+            for k in key
+            if _family(lschema[k]) != _family(rschema[k])
+        ]
+        if retyped_keys:
+            raise DiffError(
+                "key columns have incompatible types on the two sides: "
+                + ", ".join(retyped_keys)
+                + ". Cast them to one type before diffing."
+            )
 
         # --- columns validation ---
         # A column requested with --columns that exists on neither side is almost always a

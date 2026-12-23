@@ -35,9 +35,11 @@ result; none removes a flag.
 7. **An invalid `--tolerance` (NaN, infinite, negative) is an error (exit 2)** (6392974).
    Before: an opaque SQL error, or every value silently reported as different.
 
-8. **Cell values are masked by default in every output** (human, `--markdown`, `--json`,
+8. **Cell values are masked by default in every diff report** (human, `--markdown`, `--json`,
    `--preview`, the web UI and its `/runs/<id>/json`, the GitHub Action's log, job summary and PR
-   comment). Before: every report printed the old and new value of each changed cell and every
+   comment). Error messages are masked on a best-effort basis: single-quoted text in errors from
+   DuckDB, Arrow or a table library is replaced by `'***'` (on stderr, in the Action log and in
+   the web UI's stored and shown errors); a value printed without quotes is not caught. Before: every report printed the old and new value of each changed cell and every
    column of each added/removed row, so CI logs, PR comments and the web history database carried
    the data itself. Now only keys, column names and counts are shown: added/removed rows keep their
    key columns, changed cells read `[key] column: *** → ***` (a NULL stays `None`), `--json` has
@@ -87,6 +89,9 @@ Also changed in this release (behavior, not format):
   the row green while the data differed. A comparison now includes its mode and options, shown
   as the row's scope. The preview run page printed the whole `partitions_touched` list instead
   of its count.
+- A key column typed differently in kind on the two sides (text vs integer) was joined through
+  DuckDB's implicit cast: `'01'` paired with `1`, and a value that did not convert failed with an
+  error quoting it. It is now refused (exit 2) with only the column and types named.
 - An interrupted run (Ctrl-C) exited 1 ("differences") or 130, depending on the click/typer
   version; it now exits 2.
 - Iceberg `--schema-only` between snapshots compared the table's current schema instead of each

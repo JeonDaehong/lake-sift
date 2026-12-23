@@ -27,10 +27,12 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from lakesift import __version__
 from lakesift.core import DiffError, diff, schema_diff
 from lakesift.preview import preview as preview_diff
+from lakesift.redact import error_text
 from lakesift.render.human import render_human, render_preview_human
 from lakesift.render.markdown import render_markdown, render_preview_markdown
 from lakesift.sources.base import Source
@@ -302,7 +304,7 @@ def _main(
         try:
             p = preview_diff(_source(left), _source(right), key=keys)
         except Exception as e:
-            err.print(f"[red]error:[/red] {e}")
+            err.print(f"[red]error:[/red] {escape(error_text(e, show_values))}")
             raise typer.Exit(code=2)
         try:
             if json_out:
@@ -312,7 +314,10 @@ def _main(
             else:
                 render_preview_human(p, console=console, show_values=show_values)
         except Exception as e:
-            err.print(f"[red]error:[/red] failed while writing results (output is incomplete): {e}")
+            err.print(
+                "[red]error:[/red] failed while writing results (output is incomplete): "
+                + escape(error_text(e, show_values))
+            )
             raise typer.Exit(code=2)
         # 0 only when the sides are provably identical; otherwise they *may* differ.
         raise typer.Exit(code=0 if p.is_empty() else 1)
@@ -341,7 +346,7 @@ def _main(
     except Exception as e:
         # DiffError is the expected case; any other exception (read failures, etc.) is
         # also treated as comparison-not-possible and mapped to exit code 2.
-        err.print(f"[red]error:[/red] {e}")
+        err.print(f"[red]error:[/red] {escape(error_text(e, show_values))}")
         raise typer.Exit(code=2)
 
     # Only override the renderer's default row cap when --sample was given.
@@ -377,7 +382,10 @@ def _main(
                 )
             empty = result.is_empty()
     except Exception as e:
-        err.print(f"[red]error:[/red] failed while writing results (output is incomplete): {e}")
+        err.print(
+                "[red]error:[/red] failed while writing results (output is incomplete): "
+                + escape(error_text(e, show_values))
+            )
         raise typer.Exit(code=2)
 
     raise typer.Exit(code=0 if empty else 1)

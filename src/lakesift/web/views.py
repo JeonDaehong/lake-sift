@@ -198,9 +198,13 @@ def redact_run(run: dict[str, Any]) -> dict[str, Any]:
     columns, changed cells keep key and column with old/new masked (NULL kept), preview
     partitions keep their column names.
     """
-    from lakesift.redact import key_only, mask_value
+    from lakesift.redact import key_only, mask_value, redact_error
 
     detail = run.get("detail")
+    if not isinstance(detail, dict) or "values" not in detail:
+        # Stored before values were masked: an error message may quote a cell value.
+        if run.get("error"):
+            run = {**run, "error": redact_error(str(run["error"]))}
     if not isinstance(detail, dict):
         return run
     key = _run_key(run)

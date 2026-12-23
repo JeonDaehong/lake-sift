@@ -109,14 +109,15 @@ def runner(tmp_path):
             ln.split("=", 1) for ln in out.read_text(encoding="utf-8").splitlines() if "=" in ln
         )
         report = Path(outputs["report"]).read_text(encoding="utf-8") if "report" in outputs else ""
+        log = step.stdout + step.stderr  # everything the job log would show
         if step.returncode != 0:
-            return step.returncode, outputs, report + step.stderr
+            return step.returncode, outputs, report + log
         env["LS_CODE"] = outputs.get("exit_code", "")
         gate = subprocess.run(
             [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", _step("Enforce diff gate")],
             cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60,
         )
-        return gate.returncode, outputs, report + gate.stdout + gate.stderr
+        return gate.returncode, outputs, report + log + gate.stdout + gate.stderr
 
     return run
 
@@ -324,3 +325,14 @@ def test_mask_detection_survives_a_help_screen_cut_by_a_closed_pipe(runner, tmp_
         summary = (tmp_path / "gh_summary").read_text(encoding="utf-8")
         assert "Sample changes" in summary and "cannot mask" not in text
         assert SECRET not in summary
+
+
+def test_job_log_carries_no_value_from_an_engine_error(runner, tmp_path):
+    """A key typed differently on each side used to fail inside DuckDB with an error that
+    quoted the cell value, and that error went to the job log."""
+    pq.write_table(pa.table({"id": [SECRET, "2"], "v": [1, 2]}), tmp_path / "t1.parquet")
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64()), "v": [1, 2]}), tmp_path / "t2.parquet")
+    code, out, text = runner(left="t1.parquet", right="t2.parquet")
+    assert code != 0 and out["exit_code"] == "2"
+    assert SECRET not in text
+    assert "incompatible types" in text

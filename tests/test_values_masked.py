@@ -121,6 +121,67 @@ def test_library_serialization_masks_by_default(pair):
         assert any(c.old == SECRET_OLD for c in r.changed_cells)
 
 
+# --- error messages -------------------------------------------------------------------------
+
+
+def _engine_error(secret: str) -> Exception:
+    """A real DuckDB error whose message quotes a value, as conversion errors do."""
+    import duckdb
+
+    try:
+        duckdb.sql(f"SELECT CAST('{secret}' AS INTEGER)").fetchall()
+    except duckdb.Error as e:
+        assert secret in str(e)
+        return e
+    raise AssertionError("expected a conversion error")
+
+
+def test_key_of_different_type_families_is_refused_without_values(tmp_path):
+    """Before: DuckDB cast the text key to the integer one; '01' paired with 1, and a value
+    that did not convert failed with an error quoting it."""
+    a, b, c = (str(tmp_path / f"{n}.parquet") for n in "abc")
+    pq.write_table(pa.table({"id": [SECRET_ROW, "2"], "v": [1, 2]}), a)
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64()), "v": [1, 2]}), b)
+    pq.write_table(pa.table({"id": ["01", "2"], "v": [1, 2]}), c)
+    r = runner.invoke(app, [a, b, "-k", "id"])
+    assert r.exit_code == 2
+    _no_secrets(r.output)
+    assert "incompatible types" in r.output and "VARCHAR" in r.output
+    # no silent coercion either: '01' must not be paired with 1
+    assert runner.invoke(app, [c, b, "-k", "id"]).exit_code == 2
+    # one type family (INTEGER vs BIGINT) still compares: no row differs, the retype is
+    # reported as a schema change (exit 1), not refused
+    d = str(tmp_path / "d.parquet")
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int32()), "v": [1, 2]}), d)
+    r = runner.invoke(app, [d, b, "-k", "id"])
+    assert r.exit_code == 1 and "incompatible" not in r.output and "+0 added" in r.output
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"], ["--preview"], ["--schema-only"]])
+def test_engine_error_values_are_masked_on_stderr(pair, monkeypatch, extra):
+    import lakesift.cli as cli
+
+    def failing(*a, **k):
+        raise _engine_error(SECRET_OLD)
+
+    for name in ("diff", "preview_diff", "schema_diff"):
+        monkeypatch.setattr(cli, name, failing)
+    r = runner.invoke(app, [*pair, "-k", "id", *extra])
+    assert r.exit_code == 2
+    _no_secrets(r.output)
+    assert "'***'" in r.output and "INT" in r.output
+    shown = runner.invoke(app, [*pair, "-k", "id", "--show-values", *extra])
+    assert shown.exit_code == 2 and SECRET_OLD in shown.output
+
+
+def test_lakesift_errors_are_not_masked(tmp_path):
+    """Our own messages name paths and columns, which stay readable."""
+    r = runner.invoke(app, [str(tmp_path / "missing.parquet"), str(tmp_path / "x.parquet"),
+                            "-k", "id", "--upstream", "bad"])
+    assert r.exit_code == 2
+    assert "'bad'" in r.output
+
+
 # --- web UI ---------------------------------------------------------------------------------
 
 pytest.importorskip("fastapi")
@@ -189,3 +250,34 @@ def test_server_flag_exists():
 
     assert _build_parser().parse_args(["--show-values"]).show_values is True
     assert _build_parser().parse_args([]).show_values is False
+
+
+def test_web_masks_engine_errors_in_store_and_json(tmp_path, pair, monkeypatch):
+    import lakesift.web.runner as wr
+
+    def failing(*a, **k):
+        raise _engine_error(SECRET_OLD)
+
+    monkeypatch.setattr(wr, "diff", failing)
+    c = _client(tmp_path)
+    run_id = _submit(c, mode="diff", left=pair[0], right=pair[1], key="id")
+    assert c.store.get(run_id)["status"] == "error"
+    _no_secrets(_db_text(c))
+    _no_secrets(c.get(f"/runs/{run_id}").text)
+    _no_secrets(c.get(f"/runs/{run_id}/json").text)
+    assert "'***'" in c.get(f"/runs/{run_id}/json").json()["error"]
+
+
+def test_web_hides_values_in_errors_already_in_history(tmp_path):
+    """An error stored by an older version, value and all, is masked on screen only."""
+    c = _client(tmp_path)
+    store = c.store
+    run_id = store.create(kind="diff", left="a.parquet", right="b.parquet", key="id",
+                          source_kind="parquet", params={"mode": "diff", "key": ["id"]})
+    store.finish(run_id, status="error", duration_ms=1,
+                 error=f"Conversion Error: Could not convert string '{SECRET_OLD}' to INT64")
+    _no_secrets(c.get(f"/runs/{run_id}").text)
+    _no_secrets(c.get(f"/runs/{run_id}/json").text)
+    assert SECRET_OLD in _db_text(c)
+    shown = _client(tmp_path, show_values=True)
+    assert SECRET_OLD in shown.get(f"/runs/{run_id}").text

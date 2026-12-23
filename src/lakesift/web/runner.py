@@ -32,7 +32,7 @@ from typing import Any, Iterable, Optional
 from lakesift.cli import _parse_upstreams, _source
 from lakesift.core import diff, schema_diff
 from lakesift.preview import preview as preview_diff
-from lakesift.redact import key_only, mask_value, values_label
+from lakesift.redact import error_text, key_only, mask_value, values_label
 
 # How many rows/cells to keep per run in the history store. The counts shown are always
 # exact (from the streaming aggregates); only the row *listing* is truncated to this.
@@ -182,4 +182,12 @@ def execute(store, run_id: int, req: RunRequest, *, show_values: bool = False) -
         store.finish(run_id, status=status, summary=summary, detail=detail, duration_ms=ms)
     except Exception as e:  # noqa: BLE001 - any failure becomes an 'error' run
         ms = int((time.monotonic() - start) * 1000)
-        store.finish(run_id, status="error", error=str(e), duration_ms=ms)
+        # Engine errors can quote a cell value; store them masked unless values are on. The
+        # "values" marker tells the UI this error text is already safe to show.
+        store.finish(
+            run_id,
+            status="error",
+            error=error_text(e, show_values),
+            detail={"values": values_label(show_values)},
+            duration_ms=ms,
+        )

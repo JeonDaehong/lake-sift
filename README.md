@@ -138,7 +138,7 @@ $ lake-sift a.parquet b.parquet --key id --show-values
 ~ [id=3] amount: 19.9 → 21.9
 ```
 
-> **Keys are printed.** The key identifies each row in every output, masked or not. If the
+> **Keys are printed.** The key identifies each row in every report, masked or not. If the
 > key is itself personal data (an e-mail address, an account number), diff on a surrogate
 > key, or keep the report where the data already is: do not post it to a PR or a shared log.
 
@@ -348,7 +348,7 @@ Later:
 - **Predicted-schema diff** — `SqlSchemaSource` infers a SQL query's output schema (via SQLGlot) to gate a change *before it runs*.
 - **Diff preview** — `--preview` bounds a diff from Iceberg metadata alone (no data read): what it would cost, which partitions can differ, and a *proof* that a change touched no existing row.
 - **Job auditing** — `audit(table, key=[...])` wraps a Python job and diffs the Iceberg table before vs after, isolating exactly what the job did (`@^` does the same for jobs you don't control).
-- **Output modes** — human-readable color, machine-readable JSON, a Markdown report (for PR comments / CI step summaries), or summary-only. Cell values are masked in all of them unless you pass `--show-values` *(main only)*.
+- **Output modes** — human-readable color, machine-readable JSON, a Markdown report (for PR comments / CI step summaries), or summary-only. Cell values in the report are masked in all of them unless you pass `--show-values` *(main only)*.
 - **CI-friendly exit codes** — `0` equal, `1` differences, `2` error.
 - **Web UI** — `lake-sift web` serves a local run-history page: trigger a diff from a form, browse past runs with status badges, and inspect a run. On `main` only: per-comparison history strips, a colour grid of every comparison over time, a run page with changed columns and old → new example rows, and light and dark themes. Optional (`pip install "lake-sift[web]"`).
 - **Single-node engine** — heavy comparison runs as DuckDB SQL; Python is a thin orchestrator.
@@ -556,10 +556,18 @@ Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 `--sql-dialect`, `--allow-duplicates`, `--tolerance/-t`, `--ignore-case/-i`,
 `--sample/-n`, `--top`, `--show-values`, `--version`.
 
-Values are masked by default in every output mode *(main only)*: added and removed rows
-show their key, changed cells show key, column and `*** → ***` (a NULL stays `None`), the
-JSON carries `"values": "masked"`, and `--preview` names partition columns without their
-values. `--show-values` prints them; keep it for your own terminal, not for CI logs.
+Values are masked by default in the report of every output mode *(main only)*: added and
+removed rows show their key, changed cells show key, column and `*** → ***` (a NULL stays
+`None`), the JSON carries `"values": "masked"`, and `--preview` names partition columns
+without their values. `--show-values` prints them; keep it for your own terminal, not for
+CI logs.
+
+Error messages are a separate case. lakesift's own errors name files, columns and counts,
+never cell values. Errors raised by DuckDB, Arrow or a table library can quote the value
+that failed (`Could not convert string '…' to INT64`), so lake-sift masks single-quoted
+text in them; a message that prints a value without quotes is not caught. A key column
+whose types differ in kind between the sides (text against integer), the common source of
+such errors, is refused up front with only the types named.
 
 ### Schema-only checks (pre-execution gate)
 
@@ -898,8 +906,9 @@ Outputs: `diff` (`true`/`false`), `exit-code`, `report` (path to the Markdown fi
 The action fails, rather than passes, when a required input is blank, a boolean input is
 anything but `true`/`false`, or lake-sift exits without printing a finished diff report.
 Inputs are never read as command-line options, so `left: --version` is a missing file,
-not a version screen. The report (job log, job summary, PR comment) never carries cell
-values: keys, column names and counts only, with no input to turn values on. With a
+not a version screen. The diff report (in the job log, job summary and PR comment) never
+carries cell values: keys, column names and counts only, with no input to turn values on.
+Error messages in the job log are masked on a best-effort basis (see above). With a
 lake-sift too old to mask values, the action asks for the summary only. Key values are
 still shown, so do not gate on a key that is itself personal data in a public repository.
 Lakehouse credentials are supplied by your workflow's `env`/`secrets` — the action
