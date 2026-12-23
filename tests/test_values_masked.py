@@ -23,6 +23,7 @@ the output, while the key, the column name and the counts do. `--show-values` (o
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 
@@ -33,10 +34,21 @@ from typer.testing import CliRunner
 
 from lakesift.cli import app
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _invoke(args):
+    """Run the CLI and return the result with colour codes stripped (FORCE_COLOR may be set
+    on CI, and rich then colours option names and numbers)."""
+    r = _cli.invoke(app, args)
+    r.plain = _ANSI.sub("", r.output)  # type: ignore[attr-defined]
+    return r
+
+
 SECRET_OLD = "s3cr3t-old-value"
 SECRET_NEW = "s3cr3t-new-value"
 SECRET_ROW = "s3cr3t-row-value"
-runner = CliRunner()
+_cli = CliRunner()
 
 
 @pytest.fixture()
@@ -65,18 +77,18 @@ def _no_secrets(text: str) -> None:
 @pytest.mark.parametrize("flags", [[], ["--markdown"], ["--json"], ["--sample", "100"],
                                    ["--markdown", "--sample", "0"]])
 def test_cli_hides_values_by_default(pair, flags):
-    r = runner.invoke(app, [*pair, "-k", "id", *flags])
-    assert r.exit_code == 1, r.output
-    _no_secrets(r.output)
+    r = _invoke([*pair, "-k", "id", *flags])
+    assert r.exit_code == 1, r.plain
+    _no_secrets(r.plain)
     if "0" not in flags:  # --sample 0 lists no rows at all
-        assert "id=2" in r.output or '"id":2' in r.output  # the key is shown
+        assert "id=2" in r.plain or '"id":2' in r.plain  # the key is shown
     if "--json" not in flags and "0" not in flags:
-        assert "***" in r.output
+        assert "***" in r.plain
 
 
 def test_cli_human_shows_key_column_and_null(pair):
-    r = runner.invoke(app, [*pair, "-k", "id"])
-    out = r.output
+    r = _invoke([*pair, "-k", "id"])
+    out = r.plain
     assert "[id=2] v: *** → ***" in out
     assert "[id=2] n: None → ***" in out  # a NULL stays visible as NULL
     assert "- id=3" in out and "+ id=4" in out
@@ -85,8 +97,8 @@ def test_cli_human_shows_key_column_and_null(pair):
 
 
 def test_cli_json_masks_and_says_so(pair):
-    r = runner.invoke(app, [*pair, "-k", "id", "--json"])
-    doc = json.loads(r.output)
+    r = _invoke([*pair, "-k", "id", "--json"])
+    doc = json.loads(r.plain)
     assert doc["values"] == "masked"
     assert doc["added"] == [{"id": 4}] and doc["removed"] == [{"id": 3}]
     cells = {c["column"]: c for c in doc["changed_cells"]}
@@ -97,18 +109,18 @@ def test_cli_json_masks_and_says_so(pair):
 
 @pytest.mark.parametrize("flags", [[], ["--markdown"], ["--json"]])
 def test_show_values_prints_them(pair, flags):
-    r = runner.invoke(app, [*pair, "-k", "id", "--show-values", *flags])
+    r = _invoke([*pair, "-k", "id", "--show-values", *flags])
     assert r.exit_code == 1
     for s in (SECRET_OLD, SECRET_NEW, SECRET_ROW):
-        assert s in r.output
+        assert s in r.plain
     if "--json" in flags:
-        assert json.loads(r.output)["values"] == "shown"
+        assert json.loads(r.plain)["values"] == "shown"
 
 
 def test_summary_has_no_values(pair):
-    r = runner.invoke(app, [*pair, "-k", "id", "--summary", "--markdown"])
-    _no_secrets(r.output)
-    assert "`v` (1)" in r.output
+    r = _invoke([*pair, "-k", "id", "--summary", "--markdown"])
+    _no_secrets(r.plain)
+    assert "`v` (1)" in r.plain
 
 
 def test_library_serialization_masks_by_default(pair):
@@ -143,18 +155,18 @@ def test_key_of_different_type_families_is_refused_without_values(tmp_path):
     pq.write_table(pa.table({"id": [SECRET_ROW, "2"], "v": [1, 2]}), a)
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64()), "v": [1, 2]}), b)
     pq.write_table(pa.table({"id": ["01", "2"], "v": [1, 2]}), c)
-    r = runner.invoke(app, [a, b, "-k", "id"])
+    r = _invoke([a, b, "-k", "id"])
     assert r.exit_code == 2
-    _no_secrets(r.output)
-    assert "incompatible types" in r.output and "VARCHAR" in r.output
+    _no_secrets(r.plain)
+    assert "incompatible types" in r.plain and "VARCHAR" in r.plain
     # no silent coercion either: '01' must not be paired with 1
-    assert runner.invoke(app, [c, b, "-k", "id"]).exit_code == 2
+    assert _invoke([c, b, "-k", "id"]).exit_code == 2
     # one type family (INTEGER vs BIGINT) still compares: no row differs, the retype is
     # reported as a schema change (exit 1), not refused
     d = str(tmp_path / "d.parquet")
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int32()), "v": [1, 2]}), d)
-    r = runner.invoke(app, [d, b, "-k", "id"])
-    assert r.exit_code == 1 and "incompatible" not in r.output and "+0 added" in r.output
+    r = _invoke([d, b, "-k", "id"])
+    assert r.exit_code == 1 and "incompatible" not in r.plain and "+0 added" in r.plain
 
 
 @pytest.mark.parametrize("extra", [[], ["--json"], ["--preview"], ["--schema-only"]])
@@ -166,20 +178,20 @@ def test_engine_error_values_are_masked_on_stderr(pair, monkeypatch, extra):
 
     for name in ("diff", "preview_diff", "schema_diff"):
         monkeypatch.setattr(cli, name, failing)
-    r = runner.invoke(app, [*pair, "-k", "id", *extra])
+    r = _invoke([*pair, "-k", "id", *extra])
     assert r.exit_code == 2
-    _no_secrets(r.output)
-    assert "'***'" in r.output and "INT" in r.output
-    shown = runner.invoke(app, [*pair, "-k", "id", "--show-values", *extra])
-    assert shown.exit_code == 2 and SECRET_OLD in shown.output
+    _no_secrets(r.plain)
+    assert "'***'" in r.plain and "INT" in r.plain
+    shown = _invoke([*pair, "-k", "id", "--show-values", *extra])
+    assert shown.exit_code == 2 and SECRET_OLD in shown.plain
 
 
 def test_lakesift_errors_are_not_masked(tmp_path):
     """Our own messages name paths and columns, which stay readable."""
-    r = runner.invoke(app, [str(tmp_path / "missing.parquet"), str(tmp_path / "x.parquet"),
+    r = _invoke([str(tmp_path / "missing.parquet"), str(tmp_path / "x.parquet"),
                             "-k", "id", "--upstream", "bad"])
     assert r.exit_code == 2
-    assert "'bad'" in r.output
+    assert "'bad'" in r.plain
 
 
 # --- web UI ---------------------------------------------------------------------------------
