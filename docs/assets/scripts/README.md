@@ -6,9 +6,9 @@ hand, and the terminal picture and benchmark numbers come from real runs.
 | Output | Script | Source of truth |
 |---|---|---|
 | `banner-{light,dark}.svg`, `banner-compact-*.svg` | `make_banner.py` | the residue lines are what `lake-sift a.parquet b.parquet -k id` prints for the rows drawn |
-| `terminal-demo.svg`, `terminal-demo.txt` | `record_terminal.py` | runs the installed `lake-sift` in a pseudo-terminal on a generated 1,000,000-row migration and records when each line arrived |
+| `terminal-demo.svg`, `terminal-demo.txt` | `record_terminal.py` | runs the installed `lake-sift` in a pseudo-terminal on a generated 1,000,000-row migration and records when each line arrived; the second command passes `--show-values` because the data is generated |
 | `cards-{light,dark}.svg`, `scaling-{light,dark}.svg` | `make_cards.py` | `data/local-measurements.json`, written by `measure_local.py` on one PC |
-| `web-{runs,grid,run}-{light,dark}.png` | `make_web_demo.py` | screenshots of the real `lake-sift web`, fed a made-up shop migration (5 tables × 5 nightly loads) |
+| `web-{runs,grid,run}-{light,dark}.png` | `make_web_demo.py` | screenshots of the real `lake-sift web --show-values`, fed a made-up shop migration (5 tables × 5 nightly loads) |
 | `how-it-works-{light,dark}.svg` | `make_diagram.py` | `src/lakesift/sources/`, `src/lakesift/core.py` |
 | `bench-{light,dark}.svg` | `make_charts.py` | `bench/reladiff_baseline/results/results.jsonl` |
 
