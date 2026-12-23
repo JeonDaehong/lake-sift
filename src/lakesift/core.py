@@ -30,7 +30,9 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import tempfile
+from decimal import ROUND_FLOOR, Decimal
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import duckdb
@@ -186,6 +188,104 @@ def _family(t: str) -> str:
     return u  # anything else is only comparable to its own type
 
 
+# Scalar types whose values convert into one another with TRY_CAST. Two values of different
+# types from this list are equal only when each converts to the other's type and back
+# unchanged (see `_same`).
+_INT64 = frozenset(
+    ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT")
+)
+_INT128 = frozenset(("HUGEINT", "UHUGEINT"))
+_FLOAT = frozenset(("FLOAT", "DOUBLE"))
+_DECIMAL = re.compile(r"DECIMAL\((\d+),(\d+)\)")
+_TEMPORAL_SCALAR = frozenset(
+    (
+        "DATE",
+        "TIME",
+        "TIME_NS",
+        "TIME WITH TIME ZONE",
+        "TIMESTAMP",
+        "TIMESTAMP_S",
+        "TIMESTAMP_MS",
+        "TIMESTAMP_NS",
+        "TIMESTAMP WITH TIME ZONE",
+    )
+)
+
+
+def _num_kind(t: str) -> str | None:
+    """'int64', 'int128', 'decimal' or 'float' for a scalar numeric type, else None."""
+    u = t.upper()
+    if u in _INT64:
+        return "int64"
+    if u in _INT128:
+        return "int128"
+    if u in _FLOAT:
+        return "float"
+    if _DECIMAL.fullmatch(u):
+        return "decimal"
+    return None
+
+
+def _castable(t: str) -> bool:
+    return _num_kind(t) is not None or t.upper() in _TEMPORAL_SCALAR
+
+
+def _as_text(expr: str) -> str:
+    return f"CAST({expr} AS VARCHAR)"
+
+
+def _same(a: str, b: str, ta: str, tb: str) -> str:
+    """SQL that is TRUE when value `a` (type `ta`) equals `b` (type `tb`); NULL equals NULL.
+
+    Same type: `IS NOT DISTINCT FROM` (so NaN equals NaN and -0.0 equals 0.0). Different
+    numeric or temporal types: DuckDB would compare BIGINT with DOUBLE as doubles, where
+    2**53 + 1 equals 2**53. Instead each value must convert to the other's type and back
+    unchanged; a conversion that fails or rounds makes them different. Anything else of
+    different types is compared as text.
+    """
+    if ta == tb:
+        return f"{a} IS NOT DISTINCT FROM {b}"
+    if _family(ta) == _family(tb) and _castable(ta) and _castable(tb):
+        return (
+            f"(TRY_CAST({a} AS {tb}) IS NOT DISTINCT FROM {b} "
+            f"AND TRY_CAST({b} AS {ta}) IS NOT DISTINCT FROM {a})"
+        )
+    return f"{_as_text(a)} IS NOT DISTINCT FROM {_as_text(b)}"
+
+
+def _within(a: str, b: str, ta: str, tb: str, tol: float) -> str:
+    """SQL that is TRUE when non-NULL numbers `a` and `b` differ by at most `tol`.
+
+    Integers and decimals are subtracted exactly. When a float takes part, the difference
+    is a double, and an integer or decimal that has no exact double is never within
+    tolerance (only exactly equal), so a lost digit cannot hide inside the tolerance.
+    """
+    ka, kb = _num_kind(ta), _num_kind(tb)
+    if ka == kb == "int64":
+        bound = min(math.floor(tol), 2**100)
+        return f"abs(CAST({a} AS HUGEINT) - CAST({b} AS HUGEINT)) <= CAST({bound} AS HUGEINT)"
+    if {ka, kb} <= {"int64", "decimal"}:
+        scale = max(int(_DECIMAL.fullmatch(t.upper()).group(2)) for t in (ta, tb) if _DECIMAL.fullmatch(t.upper()))
+        dec = f"DECIMAL(38,{scale})"
+        bound = Decimal(repr(float(tol))).quantize(Decimal(1).scaleb(-scale), rounding=ROUND_FLOOR)
+        bound = min(bound, Decimal(10) ** (38 - scale) - Decimal(1).scaleb(-scale))
+        return (
+            f"abs(TRY_CAST({a} AS {dec}) - TRY_CAST({b} AS {dec})) "
+            f"<= CAST('{bound:f}' AS {dec})"
+        )
+
+    def exact_double(expr: str, kind: str | None, t: str) -> str:
+        d = f"CAST({expr} AS DOUBLE)"
+        if kind == "float":
+            return f"isfinite({d})"
+        return f"TRY_CAST({d} AS {t}) IS NOT DISTINCT FROM {expr}"
+
+    return (
+        f"{exact_double(a, ka, ta)} AND {exact_double(b, kb, tb)} "
+        f"AND abs(CAST({a} AS DOUBLE) - CAST({b} AS DOUBLE)) <= CAST({float(tol)!r} AS DOUBLE)"
+    )
+
+
 def _diff_pred(
     col: str,
     ltype: str,
@@ -196,35 +296,39 @@ def _diff_pred(
 ) -> str:
     """SQL boolean expression that is TRUE when a cell is considered 'different'.
 
-    The default is `IS DISTINCT FROM` (NULL==NULL equal). Options:
-    - tolerance: numeric columns are equal when `abs(l-r) <= tol`.
-    - ignore_case: text columns are compared case-insensitively.
-    Only one applies, based on the column type (left side).
+    The default is "not `_same`" (NULL==NULL, NaN==NaN, -0.0==0.0; values of different
+    types are compared exactly, see `_same`). Options:
+    - tolerance: scalar numeric columns are also equal when within `tol` (see `_within`).
+    - ignore_case: scalar text columns are compared case-insensitively.
+    Neither applies inside LIST/STRUCT/MAP columns: those are always compared exactly.
 
     When the two sides have different types from different families (e.g. VARCHAR vs
     INTEGER), the values are compared as text. Leaving it to DuckDB's implicit cast would
-    coerce '01' to 1 and silently call the cell unchanged. Types of one family (INTEGER vs
-    BIGINT, DECIMAL vs DOUBLE, DATE vs TIMESTAMP) keep the engine's typed comparison.
+    coerce '01' to 1 and silently call the cell unchanged.
     """
+    rtype = ltype if rtype is None else rtype
     lc, rc = f"l.{_q(col)}", f"r.{_q(col)}"
-    if rtype is not None and rtype != ltype and _family(ltype) != _family(rtype):
-        lv, rv = f"CAST({lc} AS VARCHAR)", f"CAST({rc} AS VARCHAR)"
+    if _family(ltype) != _family(rtype):
+        lv, rv = _as_text(lc), _as_text(rc)
         if ignore_case:
             lv, rv = f"lower({lv})", f"lower({rv})"
         return f"{lv} IS DISTINCT FROM {rv}"
-    if tolerance is not None and _is_numeric(ltype) and (rtype is None or _is_numeric(rtype)):
-        tol = repr(float(tolerance))  # a float, so inlining is injection-safe
+    same = _same(lc, rc, ltype, rtype)
+    if tolerance is not None and _num_kind(ltype) and _num_kind(rtype):
         # different = NOT (identical — NULL==NULL, NaN==NaN, inf==inf — or both finite and
         # within tol). The finiteness guard matters: arithmetic on NaN/inf yields NaN, and
         # a NaN must never be "within tolerance" of a number.
-        fin = lambda c: f"isfinite(CAST({c} AS DOUBLE))"  # noqa: E731
+        within = _within(lc, rc, ltype, rtype, float(tolerance))
         return (
-            f"NOT ( {lc} IS NOT DISTINCT FROM {rc} OR "
-            f"({fin(lc)} AND {fin(rc)} AND abs({lc} - {rc}) <= {tol}) )"
+            f"NOT ( {same} OR ({lc} IS NOT NULL AND {rc} IS NOT NULL AND {within}) )"
         )
-    if ignore_case and _is_text(ltype):
+    if ignore_case and _is_scalar_text(ltype) and _is_scalar_text(rtype):
         return f"lower({lc}) IS DISTINCT FROM lower({rc})"
-    return f"{lc} IS DISTINCT FROM {rc}"
+    return f"NOT ({same})"
+
+
+def _is_scalar_text(t: str) -> bool:
+    return _family(t) == "text"
 
 
 def _fetch_batched(cur) -> Iterator[tuple]:
@@ -289,39 +393,60 @@ def _chain(*factories):
 _N = "__lakesift_n"
 
 
-def _split_duplicate_keys(con, key: Sequence[str], proj: Sequence[str]) -> None:
+def _split_duplicate_keys(
+    con, key: Sequence[str], proj: Sequence[str], ltypes: dict[str, str], rtypes: dict[str, str]
+) -> None:
     """With duplicates allowed, route keys that repeat on either side to a multiset path.
 
     Registers `l`/`r` (rows whose key is unique on *both* sides — compared cell by cell as
     usual) and `lm`/`rm` (`proj` + multiplicity for rows of the repeated keys). A repeated
     key has no well-defined cell pairing, so those rows are compared as multisets: a row
     surplus on one side is a removal/addition, however the rows are ordered.
+
+    Each side's repeated keys are kept in their own type (a UNION of both sides would
+    coerce them to one type and could merge keys that differ).
     """
     kcols = ", ".join(_q(k) for k in key)
-    on = " AND ".join(f"a.{_q(k)} IS NOT DISTINCT FROM d.{_q(k)}" for k in key)
-    pcols = ", ".join(_q(c) for c in proj)
-    con.execute(
-        f"CREATE OR REPLACE VIEW dupk AS "
-        f"SELECT {kcols} FROM l_all GROUP BY {kcols} HAVING count(*) > 1 "
-        f"UNION SELECT {kcols} FROM r_all GROUP BY {kcols} HAVING count(*) > 1"
-    )
     for side in ("l", "r"):
         con.execute(
-            f"CREATE OR REPLACE VIEW {side} AS "
-            f"SELECT a.* FROM {side}_all a ANTI JOIN dupk d ON {on}"
+            f"CREATE OR REPLACE VIEW {side}dk AS "
+            f"SELECT {kcols} FROM {side}_all GROUP BY {kcols} HAVING count(*) > 1"
+        )
+    types = {"l": ltypes, "r": rtypes}
+    for side, other in (("l", "r"), ("r", "l")):
+        own = " AND ".join(f"a.{_q(k)} IS NOT DISTINCT FROM d.{_q(k)}" for k in key)
+        cross = " AND ".join(
+            _same(f"a.{_q(k)}", f"e.{_q(k)}", types[side][k], types[other][k]) for k in key
+        )
+        repeated = (
+            f"(EXISTS (SELECT 1 FROM {side}dk d WHERE {own}) "
+            f"OR EXISTS (SELECT 1 FROM {other}dk e WHERE {cross}))"
         )
         con.execute(
+            f"CREATE OR REPLACE VIEW {side} AS SELECT a.* FROM {side}_all a WHERE NOT {repeated}"
+        )
+        pcols = ", ".join("a." + _q(c) for c in proj)
+        con.execute(
             f"CREATE OR REPLACE VIEW {side}m AS "
-            f"SELECT {', '.join('a.' + _q(c) for c in proj)}, count(*) AS {_N} "
-            f"FROM {side}_all a SEMI JOIN dupk d ON {on} GROUP BY {pcols}"
+            f"SELECT {pcols}, count(*) AS {_N} FROM {side}_all a WHERE {repeated} GROUP BY {pcols}"
         )
 
 
-def _surplus_sql(outer: str, inner: str, proj: Sequence[str], select: str) -> str:
+def _surplus_sql(
+    outer: str,
+    inner: str,
+    proj: Sequence[str],
+    select: str,
+    otypes: dict[str, str],
+    itypes: dict[str, str],
+) -> str:
     """Rows of multiset `outer` in excess of `inner`, repeated by the excess count.
 
-    `select` is `count`-mode (`"count"` -> total surplus) or row mode (anything else)."""
-    on = " AND ".join(f"o.{_q(c)} IS NOT DISTINCT FROM i.{_q(c)}" for c in proj)
+    `select` is `count`-mode (`"count"` -> total surplus) or row mode (anything else).
+    Rows match by `_same` on every column, so values of different types match exactly."""
+    on = " AND ".join(
+        _same(f"o.{_q(c)}", f"i.{_q(c)}", otypes[c], itypes[c]) for c in proj
+    )
     ocols = ", ".join(f"o.{_q(c)}" for c in proj)
     excess = (
         f"SELECT {ocols}, o.{_N} - coalesce(i.{_N}, 0) AS __d "
@@ -509,7 +634,7 @@ def diff(
         # --- duplicate key ---
         if allow_duplicates:
             # Repeated keys go to a multiset comparison; unique keys stay cell-level.
-            _split_duplicate_keys(con, key, key + compare_cols)
+            _split_duplicate_keys(con, key, key + compare_cols, lschema, rschema)
         else:
             for view, label in (("l_all", "left"), ("r_all", "right")):
                 if _has_duplicate_keys(con, view, key):
@@ -519,7 +644,9 @@ def diff(
             con.execute("CREATE OR REPLACE VIEW l AS SELECT * FROM l_all")
             con.execute("CREATE OR REPLACE VIEW r AS SELECT * FROM r_all")
 
-        key_join = " AND ".join(f"l.{_q(k)} IS NOT DISTINCT FROM r.{_q(k)}" for k in key)
+        key_join = " AND ".join(
+            _same(f"l.{_q(k)}", f"r.{_q(k)}", lschema[k], rschema[k]) for k in key
+        )
 
         # Build the per-column diff predicate once, shared by counting/streaming (reflects tolerance/ignore_case).
         preds = {
@@ -541,13 +668,13 @@ def diff(
         added_rows = _stream_dicts(con, _anti_join("r.*", "r", "l", key_join))
         if allow_duplicates:
             proj = key + compare_cols
-            n_removed += con.execute(_surplus_sql("lm", "rm", proj, "count")).fetchone()[0]
-            n_added += con.execute(_surplus_sql("rm", "lm", proj, "count")).fetchone()[0]
+            n_removed += con.execute(_surplus_sql("lm", "rm", proj, "count", lschema, rschema)).fetchone()[0]
+            n_added += con.execute(_surplus_sql("rm", "lm", proj, "count", rschema, lschema)).fetchone()[0]
             removed_rows = _chain(
-                removed_rows, _stream_dicts(con, _surplus_sql("lm", "rm", proj, "rows"))
+                removed_rows, _stream_dicts(con, _surplus_sql("lm", "rm", proj, "rows", lschema, rschema))
             )
             added_rows = _chain(
-                added_rows, _stream_dicts(con, _surplus_sql("rm", "lm", proj, "rows"))
+                added_rows, _stream_dicts(con, _surplus_sql("rm", "lm", proj, "rows", rschema, lschema))
             )
 
         return DiffResult(
