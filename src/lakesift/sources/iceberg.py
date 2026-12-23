@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 from lakesift.core import DiffError
 from lakesift.sources._deps import require
+from lakesift.sources._exact import exact_table
 from lakesift.sources.base import DataFileStats
 
 if TYPE_CHECKING:
@@ -194,7 +195,7 @@ class IcebergSource:
         require("pyiceberg", "iceberg")
         # Use the projection passed by the core if any; otherwise the fields set at construction.
         fields = tuple(columns) if columns is not None else self.selected_fields
-        return con.from_arrow(self._scan(fields).to_arrow())
+        return con.from_arrow(exact_table(self._scan(fields).to_arrow()))
 
     def data_files(self) -> list[DataFileStats]:
         """Describe the scanned snapshot's data files from the manifests — no data read.

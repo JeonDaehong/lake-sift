@@ -91,7 +91,9 @@ def _schema_of_arrow(con, arrow_schema) -> dict[str, str]:
     An empty Arrow table carries the schema through DuckDB, so the type strings match how
     real relations report theirs (both go through the same engine).
     """
-    return _schema_of(con.from_arrow(arrow_schema.empty_table()))
+    from lakesift.sources._exact import exact_schema
+
+    return _schema_of(con.from_arrow(exact_schema(arrow_schema).empty_table()))
 
 
 def _probe_schema(con, source: "Source") -> dict[str, str]:

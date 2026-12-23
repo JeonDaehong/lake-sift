@@ -24,6 +24,7 @@ are ever read or stored by lake-sift itself — they stay in the environment Duc
 
 from __future__ import annotations
 
+import glob
 import os
 from typing import TYPE_CHECKING, Sequence
 
@@ -106,7 +107,51 @@ class ParquetSource:
         configure_remote_io(con, self.path)
         # Inject the path via parameter binding (avoids SQL injection/quoting issues).
         select = "*" if columns is None else ", ".join(_q(c) for c in columns)
-        return con.from_query(f"SELECT {select} FROM read_parquet(?)", params=[self.path])
+        rel = con.from_query(f"SELECT {select} FROM read_parquet(?)", params=[self.path])
+        if not any("WITH TIME ZONE" in str(t) for t in rel.types):
+            return rel
+        exact = self._exact_relation(con, rel)
+        if exact is None:
+            return rel
+        return exact if columns is None else exact.project(select)
+
+    def _exact_relation(
+        self, con: "duckdb.DuckDBPyConnection", rel: "duckdb.DuckDBPyRelation"
+    ) -> "duckdb.DuckDBPyRelation | None":
+        """Read nanosecond timestamps with a time zone without losing digits.
+
+        DuckDB reads them as TIMESTAMP WITH TIME ZONE (microseconds). Local files are read
+        through a pyarrow dataset instead, with those columns cast to UTC TIMESTAMP_NS.
+        Returns None when no column needs it.
+        """
+        import pyarrow.dataset as ds
+
+        from lakesift.core import DiffError
+        from lakesift.sources._exact import exact_schema
+
+        ns_utc = con.execute(
+            "SELECT count(*) FROM parquet_schema(?) "
+            "WHERE logical_type LIKE '%isAdjustedToUTC=1%' AND logical_type LIKE '%NANOS=Nano%'",
+            [self.path],
+        ).fetchone()[0]
+        if not ns_utc:
+            return None
+        if _is_remote(self.path):
+            raise DiffError(
+                f"{self.path} has nanosecond timestamps with a time zone; they can only be "
+                "compared exactly from local files. Download the files first."
+            )
+        files = sorted(glob.glob(self.path, recursive=True)) if glob.has_magic(self.path) else [self.path]
+        dataset = ds.dataset(files, format="parquet")
+        if list(dataset.schema.names) != list(con.from_query(
+            "SELECT * FROM read_parquet(?)", params=[self.path]
+        ).columns):
+            raise DiffError(
+                f"{self.path} has nanosecond timestamps with a time zone and partition "
+                "columns in its path; this combination cannot be compared exactly yet."
+            )
+        target = exact_schema(dataset.schema)
+        return con.from_arrow(ds.dataset(files, format="parquet", schema=target))
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"ParquetSource({self.path!r})"
