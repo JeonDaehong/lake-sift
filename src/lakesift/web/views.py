@@ -46,9 +46,56 @@ def unpinned(spec: str) -> str:
     return spec
 
 
+def _csv(v: Any) -> str:
+    if isinstance(v, (list, tuple)):
+        return ",".join(str(x) for x in v)
+    return str(v or "")
+
+
+def scope_of(run: dict[str, Any]) -> str:
+    """What a run checked, beyond its two operands: the kind and every option that changes
+    which differences it can see. Empty for a plain full value diff with no key recorded.
+
+    Two runs with different scopes answer different questions — a schema-only "identical"
+    says nothing about the data, and a diff of one column says nothing about the others —
+    so they must never share a grid row or a history strip.
+    """
+    params = run.get("params") or {}
+    kind = run.get("kind") or params.get("mode") or "diff"
+    parts: list[str] = []
+    if kind == "schema":
+        parts.append("schema only, presence" if params.get("structural_only") else "schema only")
+    elif kind == "preview":
+        parts.append("preview")
+    elif kind != "diff":
+        parts.append(str(kind))
+    key = params.get("key") or run.get("key")
+    if key and kind != "schema":
+        parts.append(f"key {_csv(key) if isinstance(key, (list, tuple)) else key.replace(' ', '')}")
+    if kind == "diff":
+        if params.get("columns"):
+            parts.append(f"columns {_csv(params['columns'])}")
+        if params.get("exclude"):
+            parts.append(f"exclude {_csv(params['exclude'])}")
+        if params.get("tolerance") is not None:
+            parts.append(f"tolerance {params['tolerance']}")
+        if params.get("ignore_case"):
+            parts.append("ignore case")
+        if params.get("allow_duplicates"):
+            parts.append("duplicates allowed")
+    if params.get("upstreams"):
+        parts.append(f"upstream {_csv(sorted(params['upstreams']))}")
+        if (params.get("sql_dialect") or "duckdb") != "duckdb":
+            parts.append(f"dialect {params['sql_dialect']}")
+    return " · ".join(parts)
+
+
 def target_of(run: dict[str, Any]) -> str:
-    """A stable name for what a run compared: both operands without their pinned version."""
-    return f"{unpinned(run['left'])} → {unpinned(run['right'])}"
+    """A stable name for what a run compared: both operands without their pinned version,
+    plus its scope (`scope_of`), so only runs that answer the same question line up."""
+    pair = f"{unpinned(run['left'])} → {unpinned(run['right'])}"
+    scope = scope_of(run)
+    return f"{pair} [{scope}]" if scope else pair
 
 
 def _bucket(ts: float, by: str) -> str:

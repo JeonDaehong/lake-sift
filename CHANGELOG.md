@@ -81,6 +81,12 @@ Also changed in this release (behavior, not format):
   only with a finished diff report; blank `left`/`right`/`key` and booleans other than
   `true`/`false` (`fail-on-diff: True` used to turn the gate off) fail the step; `extras` and
   `version` must be plain names and version numbers.
+- Web UI: runs of a different scope shared a grid row and history strip with the full diff of
+  the same two tables, so a schema-only "identical" run (or a run limited by `columns`,
+  `exclude`, `tolerance`, `ignore_case`, `allow_duplicates`, another key, or a preview) painted
+  the row green while the data differed. A comparison now includes its mode and options, shown
+  as the row's scope. The preview run page printed the whole `partitions_touched` list instead
+  of its count.
 - Iceberg `--schema-only` between snapshots compared the table's current schema instead of each
   snapshot's (2e31340).
 - `--tolerance` treated NaN as equal to numbers and NaN/inf as different from themselves (7956c2f).

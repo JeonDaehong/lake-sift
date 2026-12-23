@@ -24,7 +24,7 @@
       {% endfor %}
     </div>
   </div>
-  <p class="sub">One row per comparison (both sides without their pinned version), one column per {{ grid.by }}.
+  <p class="sub">One row per comparison (both sides without their pinned version, same mode and options), one column per {{ grid.by }}.
     A cell is the latest run in that {{ grid.by }}; click it to open the run.</p>
 
   <div class="legend">
@@ -59,7 +59,7 @@
             <span class="op" title="{{ last.left }}">{{ unpinned(last.left) }}</span>
             <span class="op" title="{{ last.right }}"><span class="arrow">&rarr;</span>{{ unpinned(last.right) }}</span>
           </div>
-          <div class="kv" style="margin-top:3px">{{ row.total }} run{{ 's' if row.total != 1 else '' }} · key {{ last.key or '—' }}</div>
+          <div class="kv" style="margin-top:3px">{{ row.total }} run{{ 's' if row.total != 1 else '' }} · {{ scope_of(last) or 'diff' }}</div>
         </td>
         <td><span class="badge {{ status_class(last.status) }}">{{ status_label(last.status) }}</span>
             <div class="chg" style="margin-top:5px">{{ changes_short(last) }}</div></td>

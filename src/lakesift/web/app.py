@@ -168,6 +168,7 @@ def create_app(
     templates.env.globals["status_class"] = lambda s: _STATUS.get(s, (s, "st-error"))[1]
     templates.env.globals["kind_label"] = lambda k: _KIND_LABEL.get(k, k)
     templates.env.globals["target_of"] = views.target_of
+    templates.env.globals["scope_of"] = views.scope_of
     templates.env.globals["unpinned"] = views.unpinned
     templates.env.globals["show_values"] = show_values
 

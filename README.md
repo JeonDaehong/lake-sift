@@ -1043,8 +1043,9 @@ open-source ports (Airflow/Jenkins 8080, Superset 8088, Grafana 3000, …).
   recent runs *(main only)*, and how long it took.
 - **New diff** — a form for the two sources, key, and options; the same source syntax as the
   CLI (`iceberg:…`, `delta:…`, a Parquet path).
-- **Grid** *(main only)* — one row per comparison (both sides without their pinned version) and one
-  column per day, hour or minute, each cell coloured by the latest run in it and linked to
+- **Grid** *(main only)* — one row per comparison (both sides without their pinned version, and
+  the same mode, key and options: a schema-only or one-column run never colours the full diff's
+  row) and one column per day, hour or minute, each cell coloured by the latest run in it and linked to
   that run. The day-by-day view of a migration that is loaded every night.
 - **Run detail** — summary tiles, schema changes, changed cells and a re-run / edit / delete
   action. *Main only:* the history strip of the same comparison, changed columns with bars,

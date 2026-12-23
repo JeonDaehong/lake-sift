@@ -45,6 +45,7 @@
       <div><div class="k">Right</div><div class="mono v">{{ run.right }}</div></div>
       <div><div class="k">Key</div><div class="mono v">{{ run.key or '—' }}</div></div>
       <div><div class="k">Mode · source</div><div class="v">{{ kind_label(run.kind) }} · <span class="pill">{{ run.source_kind }}</span></div></div>
+      <div><div class="k">Scope</div><div class="mono v">{{ scope_of(run) or 'full diff' }}</div></div>
       <div><div class="k">Took</div><div class="mono v">{{ run.duration_ms | dur }}</div></div>
       <div><div class="k">When</div><div class="v" title="{{ run.created_at | when }}">{{ run.created_at | when }}</div></div>
     </div>
@@ -104,7 +105,7 @@
       <tr><td>Provably added rows</td><td class="num">{{ bounds.provably_added | comma }}</td></tr>
       <tr><td>Provably removed rows</td><td class="num">{{ bounds.provably_removed | comma }}</td></tr>
       <tr><td>Max rows that could have changed</td><td class="num">{{ bounds.max_changed_rows | comma }}</td></tr>
-      <tr><td>Partitions touched</td><td class="num">{{ d.partitions_touched | comma }}</td></tr>
+      <tr><td>Partitions touched</td><td class="num">{{ (d.partitions_touched or []) | length | comma }}</td></tr>
     </table>
     {% if d.schema_changes %}{{ schema_table(d.schema_changes) }}{% endif %}
 

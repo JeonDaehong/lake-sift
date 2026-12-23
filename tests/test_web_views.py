@@ -161,3 +161,78 @@ def test_grid_get_is_still_guarded_by_the_host_check(tmp_path):
     c = TestClient(create_app(RunStore(tmp_path / "h.db"), allowed_hosts={"127.0.0.1", "localhost"}))
     assert c.get("/grid", headers={"host": "evil.example"}).status_code == 400
     assert c.get("/grid", headers={"host": "127.0.0.1:7438"}).status_code == 200
+
+
+# --- a comparison is its scope, not just its two operands ---------------------------------
+# Regression: target_of() ignored the run kind and options, so a schema-only "identical" run
+# (or a run restricted to one column) became the latest cell of the full data diff's row and
+# painted it green while the data differed.
+
+
+def _scoped(i, status, ts, kind="diff", **params):
+    r = _run(i, "a.parquet", "delta:t@1", status, ts, kind=kind)
+    r["key"] = ", ".join(params.get("key", [])) or None
+    r["params"] = {"mode": kind, "left": r["left"], "right": r["right"], **params}
+    return r
+
+
+@pytest.mark.parametrize("other", [
+    {"kind": "schema"},
+    {"kind": "schema", "structural_only": True},
+    {"kind": "preview", "key": ["id"]},
+    {"kind": "diff", "key": ["id"], "columns": ["v"]},
+    {"kind": "diff", "key": ["id"], "exclude": ["w"]},
+    {"kind": "diff", "key": ["id"], "tolerance": 0.5},
+    {"kind": "diff", "key": ["id"], "ignore_case": True},
+    {"kind": "diff", "key": ["id"], "allow_duplicates": True},
+    {"kind": "diff", "key": ["other_id"]},
+])
+def test_runs_of_a_different_scope_are_a_different_target(other):
+    full = _scoped(1, "differences", _ts("2026-12-01 02:00"), key=["id"])
+    narrow = _scoped(2, "identical", _ts("2026-12-01 03:00"), **other)
+    assert views.target_of(full) != views.target_of(narrow)
+
+    g = views.grid_model([full, narrow])
+    latest = {r["latest"]["id"]: r for r in g["rows"]}
+    assert set(latest) == {1, 2}  # two rows; the full diff's latest is still the red run
+    assert views.history_of([full, narrow], full) == [full]
+
+
+def test_same_scope_still_lines_up_across_versions():
+    a = _scoped(1, "differences", _ts("2026-12-01 02:00"), key=["id"], columns=["v"])
+    b = _scoped(2, "identical", _ts("2026-12-02 02:00"), key=["id"], columns=["v"])
+    b["right"] = "delta:t@2"
+    b["params"]["right"] = "delta:t@2"
+    assert views.target_of(a) == views.target_of(b)
+
+
+def test_grid_page_keeps_schema_runs_off_the_data_row(client, tmp_path):
+    a = tmp_path / "a.parquet"
+    b = tmp_path / "b.parquet"
+    pq.write_table(pa.table({"id": [1, 2], "v": ["x", "y"]}), a)
+    pq.write_table(pa.table({"id": [1, 2], "v": ["x", "Y"]}), b)
+    data = _submit(client, mode="diff", left=str(a), right=str(b), key="id")
+    schema = _submit(client, mode="schema", left=str(a), right=str(b))
+    assert data["status"] == "differences" and schema["status"] == "identical"
+
+    g = views.grid_model(client.store.list())
+    assert len(g["rows"]) == 2
+    data_row = next(r for r in g["rows"] if r["latest"]["id"] == data["id"])
+    assert [c["run"]["status"] for c in data_row["cells"] if c] == ["differences"]
+    html = client.get("/grid").text
+    assert "schema only" in html
+
+
+def test_preview_detail_shows_partition_count_not_the_list(client):
+    store = client.store
+    run_id = store.create(kind="preview", left="iceberg:c/ns.t@1", right="iceberg:c/ns.t@2",
+                          key="id", source_kind="iceberg", params={"mode": "preview"})
+    detail = {"files": {"differing": 1}, "scan": {"rows_to_scan": 1, "rows_total": 2, "fraction": 0.5},
+              "bounds": {"pure_append": False, "provably_added": 0, "provably_removed": 0,
+                         "max_changed_rows": 1}, "identical": False,
+              "partitions_touched": [{"dt": "2026-07-15"}, {"dt": "2026-07-16"}, {"dt": "2026-07-17"}]}
+    store.finish(run_id, status="differences", summary={}, detail=detail, duration_ms=1)
+    html = client.get(f"/runs/{run_id}").text
+    row = html.split("Partitions touched", 1)[1].split("</tr>", 1)[0]
+    assert ">3<" in row
+    assert "dt" not in row and "2026-07-15" not in html
