@@ -85,6 +85,10 @@ Also changed in this release (behavior, not format):
 
 - A `TIMESTAMP` outside years 1677-2262 compared with a `TIMESTAMP_NS` column ended the diff with
   a conversion error.
+- With DuckDB 2.x, a diff of a Parquet file with a timestamp-with-zone column failed with
+  `ResourceInUseException`.
+- With DuckDB before 1.5.x, a Parquet `TIME` with nanosecond unit was read as microseconds, so
+  values one nanosecond apart compared equal. Such a file is now refused (exit 2).
 - `--tolerance` or `--ignore-case` with a LIST, STRUCT or MAP column failed with a binder error.
   They now apply to scalar columns only; nested columns are compared exactly.
 - Iceberg `--preview` proved a pure append for a table with a NULL key, which a real diff refuses
