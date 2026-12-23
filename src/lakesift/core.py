@@ -33,6 +33,7 @@ import os
 import re
 import tempfile
 from decimal import ROUND_FLOOR, Decimal
+from decimal import Context as DecimalContext
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import duckdb
@@ -247,14 +248,32 @@ def _same(a: str, b: str, ta: str, tb: str) -> str:
         return f"{a} IS NOT DISTINCT FROM {b}"
     if _family(ta) == _family(tb) and _castable(ta) and _castable(tb):
         return (
-            f"(TRY_CAST({a} AS {tb}) IS NOT DISTINCT FROM {b} "
-            f"AND TRY_CAST({b} AS {ta}) IS NOT DISTINCT FROM {a})"
+            f"({_try_cast(a, ta, tb)} IS NOT DISTINCT FROM {b} "
+            f"AND {_try_cast(b, tb, ta)} IS NOT DISTINCT FROM {a})"
         )
     return f"{_as_text(a)} IS NOT DISTINCT FROM {_as_text(b)}"
 
 
+# TIMESTAMP_NS holds int64 nanoseconds since the epoch: this many microseconds either way.
+_NS_RANGE_US = 9_223_372_036_854_775
+
+
+def _try_cast(expr: str, src: str, dst: str) -> str:
+    """TRY_CAST that yields NULL for every value it cannot convert.
+
+    DuckDB raises, instead of returning NULL, when a TIMESTAMP outside the TIMESTAMP_NS
+    range (years 1677-2262) is cast to TIMESTAMP_NS, so such values are kept out first."""
+    if dst.upper() == "TIMESTAMP_NS" and src.upper().startswith("TIMESTAMP"):
+        return (
+            f"CASE WHEN epoch_us({expr}) BETWEEN -{_NS_RANGE_US} AND {_NS_RANGE_US} "
+            f"THEN TRY_CAST({expr} AS {dst}) END"
+        )
+    return f"TRY_CAST({expr} AS {dst})"
+
+
 def _within(a: str, b: str, ta: str, tb: str, tol: float) -> str:
-    """SQL that is TRUE when non-NULL numbers `a` and `b` differ by at most `tol`.
+    """SQL that is TRUE when non-NULL numbers `a` and `b` differ by at most `tol`, FALSE
+    otherwise (never NULL, never an error).
 
     Integers and decimals are subtracted exactly. When a float takes part, the difference
     is a double, and an integer or decimal that has no exact double is never within
@@ -267,11 +286,28 @@ def _within(a: str, b: str, ta: str, tb: str, tol: float) -> str:
     if {ka, kb} <= {"int64", "decimal"}:
         scale = max(int(_DECIMAL.fullmatch(t.upper()).group(2)) for t in (ta, tb) if _DECIMAL.fullmatch(t.upper()))
         dec = f"DECIMAL(38,{scale})"
-        bound = Decimal(repr(float(tol))).quantize(Decimal(1).scaleb(-scale), rounding=ROUND_FLOOR)
-        bound = min(bound, Decimal(10) ** (38 - scale) - Decimal(1).scaleb(-scale))
+        # Both sides go to DECIMAL(38, larger scale). A value that does not fit there
+        # cannot be subtracted exactly, so it is never within tolerance. Same signs are
+        # subtracted (that cannot overflow); opposite signs are tested as
+        # |x| <= bound - |y|, which cannot overflow either. CASE evaluates only the
+        # branch it takes.
+        ctx = DecimalContext(prec=200, rounding=ROUND_FLOOR)
+        ulp = Decimal(1).scaleb(-scale)
+        top = ctx.subtract(ctx.power(Decimal(10), 38 - scale), ulp)
+        tol_dec = Decimal(repr(float(tol)))
+        bound = ctx.quantize(top if ctx.compare(tol_dec, top) > 0 else tol_dec, ulp)
+        x, y = f"TRY_CAST({a} AS {dec})", f"TRY_CAST({b} AS {dec})"
+        if ctx.compare(tol_dec, ctx.multiply(top, 2)) >= 0:
+            # Wider than any two values of the type can be apart.
+            return f"COALESCE({x} IS NOT NULL AND {y} IS NOT NULL, FALSE)"
+        # Between `top` and 2 * `top` the bound is capped at `top`: two values of opposite
+        # signs that are really within tolerance may then be called different, never the
+        # other way round.
+        lim = f"CAST('{bound:f}' AS {dec})"
         return (
-            f"abs(TRY_CAST({a} AS {dec}) - TRY_CAST({b} AS {dec})) "
-            f"<= CAST('{bound:f}' AS {dec})"
+            f"COALESCE(CASE WHEN {x} IS NULL OR {y} IS NULL THEN FALSE "
+            f"WHEN ({x} >= 0) = ({y} >= 0) THEN abs({x} - {y}) <= {lim} "
+            f"ELSE abs({x}) <= {lim} - abs({y}) END, FALSE)"
         )
 
     def exact_double(expr: str, kind: str | None, t: str) -> str:
@@ -281,8 +317,8 @@ def _within(a: str, b: str, ta: str, tb: str, tol: float) -> str:
         return f"TRY_CAST({d} AS {t}) IS NOT DISTINCT FROM {expr}"
 
     return (
-        f"{exact_double(a, ka, ta)} AND {exact_double(b, kb, tb)} "
-        f"AND abs(CAST({a} AS DOUBLE) - CAST({b} AS DOUBLE)) <= CAST({float(tol)!r} AS DOUBLE)"
+        f"COALESCE({exact_double(a, ka, ta)} AND {exact_double(b, kb, tb)} "
+        f"AND abs(CAST({a} AS DOUBLE) - CAST({b} AS DOUBLE)) <= CAST({float(tol)!r} AS DOUBLE), FALSE)"
     )
 
 
@@ -319,12 +355,14 @@ def _diff_pred(
         # within tol). The finiteness guard matters: arithmetic on NaN/inf yields NaN, and
         # a NaN must never be "within tolerance" of a number.
         within = _within(lc, rc, ltype, rtype, float(tolerance))
+        # IS NOT TRUE: anything but a definite "equal" is a difference, so a NULL can
+        # never drop a row from the WHERE clause.
         return (
-            f"NOT ( {same} OR ({lc} IS NOT NULL AND {rc} IS NOT NULL AND {within}) )"
+            f"( {same} OR ({lc} IS NOT NULL AND {rc} IS NOT NULL AND {within}) ) IS NOT TRUE"
         )
     if ignore_case and _is_scalar_text(ltype) and _is_scalar_text(rtype):
         return f"lower({lc}) IS DISTINCT FROM lower({rc})"
-    return f"NOT ({same})"
+    return f"({same}) IS NOT TRUE"
 
 
 def _is_scalar_text(t: str) -> bool:
