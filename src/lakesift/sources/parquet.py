@@ -126,14 +126,15 @@ class ParquetSource:
         """
         import pyarrow.dataset as ds
 
-        from lakesift.core import DiffError
+        from lakesift.core import DiffError, _first_row
         from lakesift.sources._exact import exact_schema
 
-        ns_utc = con.execute(
+        ns_utc = _first_row(
+            con,
             "SELECT count(*) FROM parquet_schema(?) "
             "WHERE logical_type LIKE '%isAdjustedToUTC=1%' AND logical_type LIKE '%NANOS=Nano%'",
             [self.path],
-        ).fetchone()[0]
+        )[0]
         if not ns_utc:
             return None
         if _is_remote(self.path):

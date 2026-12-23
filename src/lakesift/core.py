@@ -114,16 +114,25 @@ def _probe_schema(con, source: "Source") -> dict[str, str]:
     return _schema_of(source.to_relation(con))
 
 
+def _first_row(con, sql: str, params: Sequence[Any] | None = None) -> tuple | None:
+    """The first row of a query, reading the result to its end.
+
+    DuckDB 2.x refuses other work on a connection whose last result was not read to the
+    end, and `fetchone()` on a one-row result leaves it unfinished."""
+    rows = con.execute(sql, params).fetchall() if params else con.execute(sql).fetchall()
+    return rows[0] if rows else None
+
+
 def _has_duplicate_keys(con, view: str, key: Sequence[str]) -> bool:
     cols = ", ".join(_q(k) for k in key)
     sql = f"SELECT 1 FROM {view} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1"
-    return con.execute(sql).fetchone() is not None
+    return _first_row(con, sql) is not None
 
 
 def _null_key_count(con, view: str, key: Sequence[str]) -> int:
     """Rows whose key has a NULL in any key column."""
     cond = " OR ".join(f"{_q(k)} IS NULL" for k in key)
-    return int(con.execute(f"SELECT count(*) FROM {view} WHERE {cond}").fetchone()[0])
+    return int(_first_row(con, f"SELECT count(*) FROM {view} WHERE {cond}")[0])
 
 
 def _anti_join(select: str, outer: str, inner: str, on: str) -> str:
@@ -254,19 +263,24 @@ def _same(a: str, b: str, ta: str, tb: str) -> str:
     return f"{_as_text(a)} IS NOT DISTINCT FROM {_as_text(b)}"
 
 
-# TIMESTAMP_NS holds int64 nanoseconds since the epoch: this many microseconds either way.
-_NS_RANGE_US = 9_223_372_036_854_775
+# TIMESTAMP_NS holds int64 nanoseconds since the epoch; these are the first and last
+# microseconds inside that range.
+_NS_FIRST_US = "1677-09-21 00:12:43.145225"
+_NS_LAST_US = "2262-04-11 23:47:16.854775"
 
 
 def _try_cast(expr: str, src: str, dst: str) -> str:
     """TRY_CAST that yields NULL for every value it cannot convert.
 
-    DuckDB raises, instead of returning NULL, when a TIMESTAMP outside the TIMESTAMP_NS
-    range (years 1677-2262) is cast to TIMESTAMP_NS, so such values are kept out first."""
+    DuckDB 1.x raises, instead of returning NULL, when a timestamp outside the
+    TIMESTAMP_NS range (years 1677-2262) is cast to TIMESTAMP_NS, so such values are kept
+    out first. The range check goes through a microsecond TIMESTAMP: in DuckDB 2.x,
+    functions such as epoch_us() on a TIMESTAMP_S or TIMESTAMP_MS convert to
+    TIMESTAMP_NS themselves and fail the same way."""
     if dst.upper() == "TIMESTAMP_NS" and src.upper().startswith("TIMESTAMP"):
         return (
-            f"CASE WHEN epoch_us({expr}) BETWEEN -{_NS_RANGE_US} AND {_NS_RANGE_US} "
-            f"THEN TRY_CAST({expr} AS {dst}) END"
+            f"CASE WHEN CAST({expr} AS TIMESTAMP) BETWEEN TIMESTAMP '{_NS_FIRST_US}' "
+            f"AND TIMESTAMP '{_NS_LAST_US}' THEN TRY_CAST({expr} AS {dst}) END"
         )
     return f"TRY_CAST({expr} AS {dst})"
 
@@ -558,10 +572,9 @@ def _change_stats(
     per_col = ", ".join(
         f"COALESCE(sum(({preds[c]})::INT), 0) AS col{i}" for i, c in enumerate(compare_cols)
     )
-    row = con.execute(
-        f"SELECT count(*) FILTER (WHERE {any_diff}) AS cr, {per_col} "
-        f"FROM l JOIN r ON {key_join}"
-    ).fetchone()
+    row = _first_row(
+        con, f"SELECT count(*) FILTER (WHERE {any_diff}) AS cr, {per_col} FROM l JOIN r ON {key_join}"
+    )
     per_counts = [int(x) for x in row[1:]]
     changed_by_column = sorted(
         ((c, n) for c, n in zip(compare_cols, per_counts) if n > 0),
@@ -738,8 +751,8 @@ def diff(
         }
 
         # --- counts (aggregates first) — actual rows/cells are streamed on access ---
-        n_removed = con.execute(_anti_join("count(*)", "l", "r", key_join)).fetchone()[0]
-        n_added = con.execute(_anti_join("count(*)", "r", "l", key_join)).fetchone()[0]
+        n_removed = _first_row(con, _anti_join("count(*)", "l", "r", key_join))[0]
+        n_added = _first_row(con, _anti_join("count(*)", "r", "l", key_join))[0]
 
         changed_rows, n_changed_cells, changed_by_column = _change_stats(
             con, key_join, compare_cols, preds
@@ -758,8 +771,8 @@ def diff(
         )
         if allow_duplicates:
             proj = key + compare_cols
-            n_removed += con.execute(_surplus_sql("lm", "rm", proj, "count", lschema, rschema)).fetchone()[0]
-            n_added += con.execute(_surplus_sql("rm", "lm", proj, "count", rschema, lschema)).fetchone()[0]
+            n_removed += _first_row(con, _surplus_sql("lm", "rm", proj, "count", lschema, rschema))[0]
+            n_added += _first_row(con, _surplus_sql("rm", "lm", proj, "count", rschema, lschema))[0]
             removed_rows = _chain(
                 removed_rows,
                 _stream_dicts(
