@@ -80,7 +80,7 @@ hidden unless the server is started with `lake-sift web --show-values` *(main on
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-dark.png">
-    <img alt="A single run in the lake-sift web UI: orders.parquet against delta:lake/orders@0 differs. Tiles show 0 added, 1,204 removed, 37 rows and 37 cells changed. A bar shows all 37 changed cells are in the amount column, and example cards show each key with the old amount struck through and the new one, such as 339.32 to 339.31 (the demo server runs with --show-values)." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-light.png" width="100%">
+    <img alt="A single run in the lake-sift web UI: legacy/orders.parquet against delta:lake/orders@0 differs, scope key order_id, exclude loaded_at. Tiles show 0 added, 1,204 removed, 37 rows and 37 cells changed. A bar shows all 37 changed cells are in the amount column, and example cards show each key with the old amount struck through and the new one, such as 113.06 to 113.05 (the demo server runs with --show-values)." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/web-run-light.png" width="100%">
   </picture>
 </p>
 
@@ -700,14 +700,14 @@ Two details follow from "a shared file must yield identical rows on both sides":
 
 - **Merge-on-read deletes are handled.** A delete file is part of a data file's identity,
   so a shared data file carrying a different delete set is correctly treated as differing.
+  The same goes for the column projection: the same bytes read through a different
+  `selected_fields` are not the same rows, and are not reported as shared.
   A file with deletes counts toward the upper bound only: its `record_count` includes rows
   the deletes remove, so it adds nothing to `provably added` / `provably removed`.
 - **Float keys need NaN counts.** Iceberg leaves NaN out of float bounds, but a diff pairs
   NaN keys. A float key's bounds are used only when the file records zero NaNs; PyIceberg's
   writer records none, so for its tables a float key proves nothing. A key column whose
   type differs between the sides is not used for proofs either.
-  The same goes for the column projection: the same bytes read through a different
-  `selected_fields` are not the same rows, and are not reported as shared.
 - **A `row_filter` cannot be previewed** (exit `2`). Manifests count *whole files*, and
   planning only prunes files that cannot match — nothing says how many rows inside a
   surviving file pass the filter. Every count would be an overcount, so preview refuses
