@@ -253,6 +253,39 @@ def main(
     (@^, @1042^, @main^) to reference that snapshot's parent — diff the current
     snapshot against its parent to isolate exactly what the last commit changed.
     """
+    try:
+        _main(**locals())
+    except KeyboardInterrupt:
+        # An interrupted run compared nothing to the end. Left to click/typer, Ctrl-C exits
+        # 1 ("differences") or 130 depending on their versions; it is an error (2).
+        Console(stderr=True).print("[red]error:[/red] interrupted; the comparison did not finish.")
+        raise typer.Exit(code=2)
+
+
+def _main(
+    *,
+    left: str,
+    right: str,
+    key: Optional[str],
+    exclude: Optional[str],
+    columns: Optional[str],
+    json_out: bool,
+    markdown: bool,
+    summary: bool,
+    schema_only: bool,
+    preview: bool,
+    structural_only: bool,
+    upstream: Optional[list[str]],
+    sql_dialect: str,
+    allow_duplicates: bool,
+    tolerance: Optional[float],
+    ignore_case: bool,
+    memory_limit: str,
+    sample: Optional[int],
+    show_values: bool,
+    top: int,
+    version: Optional[bool],
+) -> None:
     console = Console()
     err = Console(stderr=True)
 
