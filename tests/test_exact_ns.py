@@ -103,3 +103,30 @@ def test_arrow_source_is_read_exactly():
     assert out.schema.field("v").type == pa.timestamp("ns")
     assert out.schema.field("l").type == pa.list_(pa.timestamp("ns"))
     assert out.column("v").cast(pa.int64())[0].as_py() == BASE
+
+
+def test_nanosecond_time_is_exact_or_refused(tmp_path):
+    """DuckDB before 1.5.x reads a nanosecond TIME as microseconds; then refuse (exit 2)
+    rather than call two values one nanosecond apart equal."""
+    l, r = _pair(
+        tmp_path,
+        pa.table({"id": [1], "t": pa.array([1], pa.time64("ns"))}),
+        pa.table({"id": [1], "t": pa.array([2], pa.time64("ns"))}),
+    )
+    try:
+        res = diff(l, r, key=["id"])
+    except DiffError as exc:
+        assert "nanosecond" in str(exc)
+        return
+    with res:
+        assert res.summary()["changed"] == 1
+
+
+def test_microsecond_time_is_not_refused(tmp_path):
+    l, r = _pair(
+        tmp_path,
+        pa.table({"id": [1], "t": pa.array([1], pa.time64("us"))}),
+        pa.table({"id": [1], "t": pa.array([2], pa.time64("us"))}),
+    )
+    with diff(l, r, key=["id"]) as res:
+        assert res.summary()["changed"] == 1

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 from typing import TYPE_CHECKING, Sequence
 
 from lakesift._sql import quote_identifier as _q
@@ -92,6 +93,16 @@ def _esc(value: str) -> str:
     return value.replace("'", "''")
 
 
+# A TIME type (also TIME WITH TIME ZONE, or inside a nested type), but not TIME_NS.
+_TIME_WORD = re.compile(r"\bTIME\b(?!_)")
+
+
+def _duckdb_version() -> str:
+    import duckdb
+
+    return duckdb.__version__
+
+
 class ParquetSource:
     """Reads a single Parquet file (or glob) into a DuckDB relation."""
 
@@ -108,12 +119,38 @@ class ParquetSource:
         # Inject the path via parameter binding (avoids SQL injection/quoting issues).
         select = "*" if columns is None else ", ".join(_q(c) for c in columns)
         rel = con.from_query(f"SELECT {select} FROM read_parquet(?)", params=[self.path])
+        self._refuse_truncated_time(con, rel)
         if not any("WITH TIME ZONE" in str(t) for t in rel.types):
             return rel
         exact = self._exact_relation(con, rel)
         if exact is None:
             return rel
         return exact if columns is None else exact.project(select)
+
+    def _refuse_truncated_time(
+        self, con: "duckdb.DuckDBPyConnection", rel: "duckdb.DuckDBPyRelation"
+    ) -> None:
+        """Refuse nanosecond TIME columns that this DuckDB reads as microseconds.
+
+        DuckDB before 1.5.x reads a Parquet TIME with nanosecond unit as TIME, dropping
+        the last three digits, so two values one nanosecond apart would compare equal."""
+        types = [str(t) for t in rel.types]
+        if any("TIME_NS" in t for t in types) or not any(_TIME_WORD.search(t) for t in types):
+            return
+        from lakesift.core import DiffError, _first_row
+
+        n = _first_row(
+            con,
+            "SELECT count(*) FROM parquet_schema(?) "
+            "WHERE logical_type LIKE 'TimeType(%' AND logical_type LIKE '%NANOS=Nano%'",
+            [self.path],
+        )[0]
+        if n:
+            raise DiffError(
+                f"{self.path} has TIME columns with nanosecond precision, and this DuckDB "
+                f"({_duckdb_version()}) reads them as microseconds, so they cannot be compared "
+                "exactly. Upgrade DuckDB."
+            )
 
     def _exact_relation(
         self, con: "duckdb.DuckDBPyConnection", rel: "duckdb.DuckDBPyRelation"
