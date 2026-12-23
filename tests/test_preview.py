@@ -261,7 +261,8 @@ def _rendered(p) -> str:
     from lakesift.render.human import render_preview_human
 
     buf = StringIO()
-    render_preview_human(p, console=Console(file=buf, width=120, no_color=True))
+    # color_system=None drops every style, also when FORCE_COLOR is set.
+    render_preview_human(p, console=Console(file=buf, width=120, color_system=None))
     return buf.getvalue()
 
 
