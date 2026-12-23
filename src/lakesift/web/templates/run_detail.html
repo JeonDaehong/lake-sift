@@ -159,7 +159,7 @@
           <div class="ex-key">{{ e.key }}</div>
           {% for c in e.cells %}
             <div class="ex-row"><span class="col">{{ c.column }}</span>
-              <span><span class="o">{{ c.old }}</span> <span class="arrow">&rarr;</span> <span class="n">{{ c.new }}</span></span></div>
+              <span><span class="o">{{ c.old }}</span> <span class="arrow">&rarr;</span> <span class="n">{{ c.new }}</span>{% if c.note %} <span class="kv">({{ c.note }})</span>{% endif %}</span></div>
           {% endfor %}
         </div>
       {% endfor %}
@@ -177,7 +177,7 @@
               <td class="mono kv">{{ c.key }}</td>
               <td class="mono">{{ c.column }}</td>
               <td class="mono old">{{ c.old }}</td>
-              <td class="mono new">{{ c.new }}</td>
+              <td class="mono new">{{ c.new }}{% if c.note %} <span class="kv">({{ c.note }})</span>{% endif %}</td>
             </tr>
           {% endfor %}
           </tbody>

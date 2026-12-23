@@ -35,6 +35,8 @@ recommended::
 
 from __future__ import annotations
 
+import datetime as _dt
+
 import json as _json
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Sequence, Union
@@ -67,6 +69,44 @@ def _finite(obj: Any) -> Any:
     return obj
 
 
+CALENDAR_NOTE = "possible Julian/Gregorian calendar shift"
+
+# The first day of the Gregorian calendar. Earlier dates are where a writer using the Julian
+# calendar and a reader using the proleptic Gregorian one disagree by a few days.
+_GREGORIAN_START = _dt.date(1582, 10, 15)
+
+
+def _julian_to_gregorian(d: "_dt.date") -> "_dt.date | None":
+    """The proleptic Gregorian date of the day labelled `d` in the Julian calendar."""
+    a = (14 - d.month) // 12
+    y = d.year + 4800 - a
+    m = d.month + 12 * a - 3
+    jdn = d.day + (153 * m + 2) // 5 + 365 * y + y // 4 - 32083
+    try:
+        return _dt.date.fromordinal(jdn - 1721425)
+    except (ValueError, OverflowError):
+        return None
+
+
+def calendar_note(old: Any, new: Any) -> str | None:
+    """CALENDAR_NOTE when two dates (or timestamps with the same time of day) before
+    1582-10-15 are apart by exactly the Julian/Gregorian gap of that date, else None.
+
+    It is only a possibility: a real change can land on the same gap by chance.
+    """
+    if type(old) is not type(new) or not isinstance(old, _dt.date):
+        return None
+    if isinstance(old, _dt.datetime):
+        if old.timetz() != new.timetz():
+            return None
+        old, new = old.date(), new.date()
+    if min(old, new) >= _GREGORIAN_START:
+        return None
+    if _julian_to_gregorian(old) == new or _julian_to_gregorian(new) == old:
+        return CALENDAR_NOTE
+    return None
+
+
 class ExactText(str):
     """A value carried as DuckDB's text because Python's type would drop digits.
 
@@ -88,13 +128,15 @@ def _schema_change_obj(c: "SchemaChange") -> dict[str, Any]:
 
 
 def _cell_obj(c: "CellChange") -> dict[str, Any]:
-    return {"key": c.key, "column": c.column, "old": c.old, "new": c.new}
+    obj = {"key": c.key, "column": c.column, "old": c.old, "new": c.new}
+    return {**obj, "note": c.note} if c.note else obj
 
 
 def _masked_cell_obj(c: "CellChange") -> dict[str, Any]:
     from lakesift.redact import mask_value
 
-    return {"key": c.key, "column": c.column, "old": mask_value(c.old), "new": mask_value(c.new)}
+    obj = {"key": c.key, "column": c.column, "old": mask_value(c.old), "new": mask_value(c.new)}
+    return {**obj, "note": c.note} if c.note else obj
 
 
 def _col_count_obj(t: tuple[str, int]) -> dict[str, Any]:
@@ -119,6 +161,8 @@ class CellChange:
     column: str
     old: Any
     new: Any
+    # Set when the change may not be a change of data (see CALENDAR_NOTE).
+    note: str | None = None
 
 
 class DiffResult:

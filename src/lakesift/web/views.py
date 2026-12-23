@@ -169,7 +169,10 @@ def examples_by_key(cells: Iterable[dict[str, Any]], limit: int = 8) -> list[dic
             if len(groups) >= limit:
                 continue
             groups[label] = []
-        groups[label].append({"column": c.get("column"), "old": c.get("old"), "new": c.get("new")})
+        cell = {"column": c.get("column"), "old": c.get("old"), "new": c.get("new")}
+        if c.get("note"):
+            cell["note"] = c["note"]
+        groups[label].append(cell)
     return [{"key": k, "cells": v} for k, v in groups.items()]
 
 

@@ -141,7 +141,8 @@ def fmt_cell_change(c: "CellChange", show_values: bool = False) -> str:
     With values hidden, old/new print as `***` (a NULL stays `None`).
     """
     old, new = (c.old, c.new) if show_values else (mask_value(c.old), mask_value(c.new))
-    return f"[{fmt_pairs(c.key)}] {c.column}: {fmt_value(old)} → {fmt_value(new)}"
+    note = f"  ({c.note})" if getattr(c, "note", None) else ""
+    return f"[{fmt_pairs(c.key)}] {c.column}: {fmt_value(old)} → {fmt_value(new)}{note}"
 
 
 def schema_detail(c: SchemaChange) -> str:

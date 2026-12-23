@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Sequence
 import duckdb
 
 from lakesift._sql import quote_identifier as _q
-from lakesift.result import CellChange, DiffResult, ExactText, SchemaChange
+from lakesift.result import CellChange, DiffResult, ExactText, SchemaChange, calendar_note
 
 if TYPE_CHECKING:
     from lakesift.sources.base import Source
@@ -416,7 +416,8 @@ def _stream_cells(
                 }
                 old = _exact(row[-2]) if old_text else row[-2]
                 new = _exact(row[-1]) if new_text else row[-1]
-                yield CellChange(key=keyvals, column=c, old=old, new=new)
+                note = calendar_note(old, new)
+                yield CellChange(key=keyvals, column=c, old=old, new=new, note=note)
 
     return factory
 
