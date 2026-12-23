@@ -23,7 +23,7 @@ import uuid as _uuid
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Sequence, Tuple
 
 from lakesift.redact import key_only, mask_value
-from lakesift.result import SchemaChange
+from lakesift.result import ExactText, SchemaChange
 
 if TYPE_CHECKING:
     from lakesift.preview import PreviewResult
@@ -111,6 +111,8 @@ def preview_bounds(p: "PreviewResult") -> list[Tuple[str, str, str]]:
 def fmt_value(v: Any) -> str:
     """One value for people: strings stay quoted (so `'1'` and `1` differ), but dates, times,
     decimals and UUIDs print as their plain text, not as `datetime.datetime(2024, 1, 1, 0, 0)`."""
+    if isinstance(v, ExactText):
+        return str(v)
     if isinstance(v, _dt.datetime):
         return v.isoformat(sep=" ")
     if isinstance(v, (_dt.date, _dt.time)):

@@ -67,6 +67,16 @@ def _finite(obj: Any) -> Any:
     return obj
 
 
+class ExactText(str):
+    """A value carried as DuckDB's text because Python's type would drop digits.
+
+    TIMESTAMP_NS and TIME_NS values (Python's datetime and time stop at microseconds).
+    Outputs print it as plain text, without quotes; JSON writes it as a string.
+    """
+
+    __slots__ = ()
+
+
 def json_dumps(obj: Any, **kwargs: Any) -> str:
     """Strict JSON: non-finite floats as strings, other non-JSON values via str()."""
     return _json.dumps(_finite(obj), default=str, ensure_ascii=False, allow_nan=False, **kwargs)

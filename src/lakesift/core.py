@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Sequence
 import duckdb
 
 from lakesift._sql import quote_identifier as _q
-from lakesift.result import CellChange, DiffResult, SchemaChange
+from lakesift.result import CellChange, DiffResult, ExactText, SchemaChange
 
 if TYPE_CHECKING:
     from lakesift.sources.base import Source
@@ -340,41 +340,83 @@ def _fetch_batched(cur) -> Iterator[tuple]:
         yield from rows
 
 
-def _stream_dicts(con, sql: str):
-    """Generator factory yielding each result row as a dict (fresh cursor per access)."""
+def _needs_text(t: str) -> bool:
+    """Types Python cannot hold without losing digits: datetime and time stop at
+    microseconds, so TIMESTAMP_NS and TIME_NS (also inside nested types) are read as text."""
+    u = t.upper()
+    return "TIMESTAMP_NS" in u or "TIME_NS" in u
+
+
+def _out(expr: str, t: str, name: str | None = None) -> str:
+    """Select-list item for an output value (`_needs_text` types as their exact text)."""
+    alias = f" AS {_q(name)}" if name is not None else ""
+    return f"CAST({expr} AS VARCHAR){alias}" if _needs_text(t) else f"{expr}{alias}"
+
+
+def _out_cols(alias: str, cols: Sequence[str], types: dict[str, str]) -> str:
+    return ", ".join(_out(f"{alias}.{_q(c)}" if alias else _q(c), types[c], c) for c in cols)
+
+
+def _text_cols(cols: Sequence[str], types: dict[str, str]) -> frozenset[str]:
+    return frozenset(c for c in cols if _needs_text(types[c]))
+
+
+def _stream_dicts(con, sql: str, text_cols: frozenset[str] = frozenset()):
+    """Generator factory yielding each result row as a dict (fresh cursor per access).
+
+    Values of `text_cols` arrive as text and are marked `ExactText`."""
 
     def factory() -> Iterator[dict[str, Any]]:
         cur = con.cursor()
         cur.execute(sql)
         cols = [d[0] for d in cur.description]
         for row in _fetch_batched(cur):
-            yield dict(zip(cols, row))
+            yield {c: _exact(v) if c in text_cols else v for c, v in zip(cols, row)}
 
     return factory
 
 
-def _stream_cells(con, key: list[str], compare_cols: list[str], key_join: str, preds: dict[str, str]):
+def _exact(v: Any) -> Any:
+    return None if v is None else ExactText(v)
+
+
+def _stream_cells(
+    con,
+    key: list[str],
+    compare_cols: list[str],
+    key_join: str,
+    preds: dict[str, str],
+    ltypes: dict[str, str],
+    rtypes: dict[str, str],
+):
     """Generator factory streaming changed cells, one cursor per column in turn.
 
     Each column may have different old/new types; merging into one query would coerce
     them to a common type and distort values. So we stream per-column queries in sequence
     to preserve the original types.
     """
-    key_sel = ", ".join(f"l.{_q(k)} AS {_q(k)}" for k in key)
+    key_sel = _out_cols("l", key, ltypes)
+    key_text = _text_cols(key, ltypes)
 
     def factory() -> Iterator[CellChange]:
         for c in compare_cols:
             qc = _q(c)
             sql = (
-                f"SELECT {key_sel}, l.{qc} AS old_val, r.{qc} AS new_val "
+                f"SELECT {key_sel}, {_out('l.' + qc, ltypes[c], 'old_val')}, "
+                f"{_out('r.' + qc, rtypes[c], 'new_val')} "
                 f"FROM l JOIN r ON {key_join} "
                 f"WHERE {preds[c]}"
             )
             cur = con.cursor()
             cur.execute(sql)
+            old_text, new_text = _needs_text(ltypes[c]), _needs_text(rtypes[c])
             for row in _fetch_batched(cur):
-                keyvals = {k: row[i] for i, k in enumerate(key)}
-                yield CellChange(key=keyvals, column=c, old=row[-2], new=row[-1])
+                keyvals = {
+                    k: _exact(row[i]) if k in key_text else row[i] for i, k in enumerate(key)
+                }
+                old = _exact(row[-2]) if old_text else row[-2]
+                new = _exact(row[-1]) if new_text else row[-1]
+                yield CellChange(key=keyvals, column=c, old=old, new=new)
 
     return factory
 
@@ -454,7 +496,7 @@ def _surplus_sql(
     )
     if select == "count":
         return f"SELECT coalesce(sum(__d), 0) FROM ({excess}) WHERE __d > 0"
-    cols = ", ".join(_q(c) for c in proj)
+    cols = _out_cols("", proj, otypes)
     return (
         f"SELECT {cols} FROM (SELECT *, unnest(range(__d)) AS __i "
         f"FROM ({excess}) WHERE __d > 0)"
@@ -664,17 +706,36 @@ def diff(
             con, key_join, compare_cols, preds
         )
 
-        removed_rows = _stream_dicts(con, _anti_join("l.*", "l", "r", key_join))
-        added_rows = _stream_dicts(con, _anti_join("r.*", "r", "l", key_join))
+        lcols, rcols = list(lrel.columns), list(rrel.columns)
+        removed_rows = _stream_dicts(
+            con,
+            _anti_join(_out_cols("l", lcols, lschema), "l", "r", key_join),
+            _text_cols(lcols, lschema),
+        )
+        added_rows = _stream_dicts(
+            con,
+            _anti_join(_out_cols("r", rcols, rschema), "r", "l", key_join),
+            _text_cols(rcols, rschema),
+        )
         if allow_duplicates:
             proj = key + compare_cols
             n_removed += con.execute(_surplus_sql("lm", "rm", proj, "count", lschema, rschema)).fetchone()[0]
             n_added += con.execute(_surplus_sql("rm", "lm", proj, "count", rschema, lschema)).fetchone()[0]
             removed_rows = _chain(
-                removed_rows, _stream_dicts(con, _surplus_sql("lm", "rm", proj, "rows", lschema, rschema))
+                removed_rows,
+                _stream_dicts(
+                    con,
+                    _surplus_sql("lm", "rm", proj, "rows", lschema, rschema),
+                    _text_cols(proj, lschema),
+                ),
             )
             added_rows = _chain(
-                added_rows, _stream_dicts(con, _surplus_sql("rm", "lm", proj, "rows", rschema, lschema))
+                added_rows,
+                _stream_dicts(
+                    con,
+                    _surplus_sql("rm", "lm", proj, "rows", rschema, lschema),
+                    _text_cols(proj, rschema),
+                ),
             )
 
         return DiffResult(
@@ -682,7 +743,9 @@ def diff(
             schema_changes=schema_changes,
             added=added_rows,
             removed=removed_rows,
-            changed_cells=_stream_cells(con, key, compare_cols, key_join, preds),
+            changed_cells=_stream_cells(
+                con, key, compare_cols, key_join, preds, lschema, rschema
+            ),
             changed_rows=changed_rows,
             changed_by_column=changed_by_column,
             counts={
