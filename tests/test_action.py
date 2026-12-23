@@ -291,7 +291,9 @@ def test_a_lake_sift_that_cannot_mask_reports_counts_only(runner, tmp_path):
     shim = tmp_path / "bin" / "lake-sift"
     shim.write_text(
         "#!/usr/bin/env bash\n"
-        'if [ "$1" = "--help" ]; then echo "Usage: lake-sift [OPTIONS] LEFT RIGHT"; exit 0; fi\n'
+        'for a in "$@"; do\n'
+        '  if [ "$a" = "--show-values" ]; then echo "No such option: --show-values" >&2; exit 2; fi\n'
+        "done\n"
         f'exec "{_posix(sys.executable)}" -m lakesift.cli --show-values "$@"\n'
     )
     code, out, text = runner(left="s1.parquet", right="s2.parquet", fail_on_diff="false")
@@ -301,30 +303,32 @@ def test_a_lake_sift_that_cannot_mask_reports_counts_only(runner, tmp_path):
     assert "| ➕ added rows | 1 |" in summary
 
 
-def test_mask_detection_survives_a_help_screen_cut_by_a_closed_pipe(runner, tmp_path):
-    """The help check must not depend on lake-sift outliving a `grep -q` under pipefail.
+def test_mask_detection_does_not_read_the_help_screen(runner, tmp_path):
+    """Whether lake-sift can mask is asked of the CLI, not read off its help screen.
 
-    The shim prints --show-values early, then a lot more and exits 141 if stdout is closed
-    (as a real process killed by SIGPIPE would). A pipeline `lake-sift --help | grep -q`
-    sees that failure and wrongly decides the version cannot mask values.
+    Regression: on GitHub runners (GITHUB_ACTIONS / FORCE_COLOR set) typer forces terminal
+    output and rich colours `--show-values` in three pieces, so the literal the action
+    matched was not in the help screen and a lake-sift that masks values was asked for
+    --summary. The shim prints that coloured help, and supports the flag; the report must
+    keep its sample rows.
     """
     _secret_pair(tmp_path)
     shim = tmp_path / "bin" / "lake-sift"
+    coloured = "\\x1b[1;36m-\\x1b[0m\\x1b[1;36m-show\\x1b[0m\\x1b[1;36m-values\\x1b[0m"
     shim.write_text(
         "#!/usr/bin/env bash\n"
         'if [ "$1" = "--help" ]; then\n'
-        '  echo "  --show-values  Print cell values." || exit 141\n'
-        '  for i in $(seq 1 20000); do echo "padding line $i of a long help screen" || exit 141; done\n'
-        "  exit 0\n"
+        f"  printf ' {coloured}   Print cell values.\\n'; exit 0\n"
         "fi\n"
         f'exec "{_posix(sys.executable)}" -m lakesift.cli "$@"\n'
     )
-    for _ in range(3):
-        code, out, text = runner(left="s1.parquet", right="s2.parquet", fail_on_diff="false")
-        assert out["exit_code"] == "1"
-        summary = (tmp_path / "gh_summary").read_text(encoding="utf-8")
-        assert "Sample changes" in summary and "cannot mask" not in text
-        assert SECRET not in summary
+    help_out = subprocess.run([BASH, "-c", f'"{_posix(shim)}" --help'], capture_output=True).stdout
+    assert b"\x1b[1;36m-show" in help_out and b"--show-values" not in help_out
+    code, out, text = runner(left="s1.parquet", right="s2.parquet", fail_on_diff="false")
+    assert out["exit_code"] == "1"
+    summary = (tmp_path / "gh_summary").read_text(encoding="utf-8")
+    assert "Sample changes" in summary and "cannot mask" not in text
+    assert SECRET not in summary
 
 
 def test_job_log_carries_no_value_from_an_engine_error(runner, tmp_path):
