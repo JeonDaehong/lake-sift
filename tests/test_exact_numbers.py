@@ -163,3 +163,24 @@ def test_date_key_pairs_only_with_midnight(tmp_path):
         s = res.summary()
         assert (s["added"], s["removed"], s["changed"]) == (1, 1, 0)
         assert res.schema_changes
+
+
+@pytest.mark.parametrize(
+    "lv, lt, rv, rt, pairs",
+    [
+        ([1], pa.int64(), [Decimal("1.0")], pa.decimal128(5, 1), True),
+        ([1], pa.int64(), [Decimal("1.4")], pa.decimal128(5, 1), False),
+        ([1], pa.int64(), [1.0000000000000002], pa.float64(), False),
+        ([2**63 + 1], pa.uint64(), [2**63 + 1], pa.decimal128(20, 0), True),
+        ([2**63 + 1], pa.uint64(), [float(2**63)], pa.float64(), False),
+        ([1_700_000_000_000_000], pa.timestamp("us"), [1_700_000_000_000_000_000], pa.timestamp("ns"), True),
+        ([1_700_000_000_000_000], pa.timestamp("us"), [1_700_000_000_000_000_001], pa.timestamp("ns"), False),
+        ([1_700_000_000_000], pa.timestamp("ms"), [1_700_000_000_000_000], pa.timestamp("us"), True),
+    ],
+)
+def test_keys_of_different_types_pair_only_when_equal(tmp_path, lv, lt, rv, rt, pairs):
+    left = pa.table({"k": pa.array(lv, lt), "v": [1]})
+    right = pa.table({"k": pa.array(rv, rt), "v": [1]})
+    with _diff(tmp_path, left, right, key=("k",)) as res:
+        s = res.summary()
+        assert (s["added"] == s["removed"] == 0) is pairs
