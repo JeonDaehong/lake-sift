@@ -57,6 +57,12 @@ Also changed in this release (behavior, not format):
   vectors) into "provably added/removed", which are lower bounds. Files with deletes now count 0
   toward them.
 - Iceberg `--preview` compared key bounds across a key column whose type differs between the sides.
+- GitHub Action: an input that looks like an option or a subcommand (`left: --version`,
+  `--help`, `web --help`) made lake-sift print a screen and exit 0, and the gate passed without a
+  comparison. Values are now attached with `=` and the operands follow `--`; exit 0 or 1 counts
+  only with a finished diff report; blank `left`/`right`/`key` and booleans other than
+  `true`/`false` (`fail-on-diff: True` used to turn the gate off) fail the step; `extras` and
+  `version` must be plain names and version numbers.
 - Iceberg `--schema-only` between snapshots compared the table's current schema instead of each
   snapshot's (2e31340).
 - `--tolerance` treated NaN as equal to numbers and NaN/inf as different from themselves (7956c2f).

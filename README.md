@@ -863,6 +863,10 @@ Key inputs: `left`, `right`, `key` (required); `columns`, `exclude`, `tolerance`
 `ignore-case`, `allow-duplicates`, `sample` (passed through to the CLI); `extras`
 (`iceberg` / `delta` / `iceberg,delta`), `version`, `fail-on-diff`, `comment`.
 Outputs: `diff` (`true`/`false`), `exit-code`, `report` (path to the Markdown file).
+The action fails, rather than passes, when a required input is blank, a boolean input is
+anything but `true`/`false`, or lake-sift exits without printing a finished diff report.
+Inputs are never read as command-line options, so `left: --version` is a missing file,
+not a version screen.
 Lakehouse credentials are supplied by your workflow's `env`/`secrets` — the action
 only invokes lake-sift. Full examples live in
 [`examples/github-actions/`](https://github.com/JeonDaehong/lake-sift/tree/main/examples/github-actions).

@@ -63,6 +63,15 @@ jobs:
           key: id
           fail-on-diff: "true"
 
+      - name: Diff — an option smuggled in as an operand (step expected to fail)
+        id: smuggled
+        continue-on-error: true
+        uses: ./
+        with:
+          left: "--version"
+          right: before.parquet
+          key: id
+
       - name: Assert outputs
         shell: bash
         run: |
@@ -74,5 +83,6 @@ jobs:
           [ "${{ steps.report.outputs.diff }}" = "true" ]  || { echo "::error::report.diff should be true"; fail=1; }
           [ "${{ steps.same.outputs.diff }}" = "false" ]   || { echo "::error::same.diff should be false"; fail=1; }
           [ "${{ steps.gate.outcome }}" = "failure" ]      || { echo "::error::gate step should have failed"; fail=1; }
+          [ "${{ steps.smuggled.outcome }}" = "failure" ]  || { echo "::error::an option as an operand must fail"; fail=1; }
           if [ "$fail" -eq 0 ]; then echo "All assertions passed ✅"; fi
           exit "$fail"
