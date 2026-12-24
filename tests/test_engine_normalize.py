@@ -14,6 +14,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from lakesift import rules
 from lakesift.engine import normalize as n
 from lakesift.engine.dialects import DuckDBDialect, PostgresDialect
 
@@ -54,6 +55,43 @@ def test_fields_cannot_collide():
     assert t([None], ["text"]) != t(["<null>"], ["text"]) != t([""], ["text"])
     assert t(["1", "11"], ["text", "text"]) != t(["11", "1"], ["text", "text"])
     assert t(["N"], ["text"]) != t([None], ["text"])
+
+
+_FIELD = st.one_of(st.none(), st.text(alphabet="N',x\\ 0", max_size=4))
+
+
+@settings(max_examples=500, deadline=None)
+@given(st.lists(_FIELD, max_size=4), st.lists(_FIELD, max_size=4))
+def test_row_text_is_injective(a, b):
+    """Two rows share a text only when their canonical fields are equal: separators and quotes
+    inside values, the NULL mark 'N' and the string 'N', empty strings and NULL all differ."""
+    assert (n.fields_text(a) == n.fields_text(b)) == (a == b)
+
+
+@settings(max_examples=500, deadline=None)
+@given(st.floats(allow_nan=False))
+def test_float_text_keeps_every_digit(v):
+    """17 significant digits identify a double: the text parses back to the same double."""
+    t = n.canon_float(v)
+    assert float(t.replace("Inf", "inf")) == v
+
+
+@settings(max_examples=300, deadline=None)
+@given(st.decimals(allow_nan=False, allow_infinity=False, places=12)
+       | st.integers(min_value=-(2 ** 127), max_value=2 ** 127))
+def test_exact_text_keeps_the_value(v):
+    t = n.canon_exact(v)
+    assert decimal.Decimal(t) == decimal.Decimal(v)
+    for mode, ft in ((n.M_FLOAT_RT, "DOUBLE"), (n.M_FLOAT32_RT, "FLOAT")):
+        typ = "HUGEINT" if isinstance(v, int) else "DECIMAL(38,12)"
+        if isinstance(v, decimal.Decimal) and abs(v) >= 10 ** 26:
+            continue
+        x = n.canonical_text(v, mode, typ)
+        # either the float itself, or "x" and the exact value: never another number's float
+        if x.startswith("x"):
+            assert decimal.Decimal(x[1:]) == decimal.Decimal(v)
+        else:
+            assert x == n.canon_float(rules.to_float(v, ft))
 
 
 def test_plan_follows_the_rules():
