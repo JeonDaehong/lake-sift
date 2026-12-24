@@ -400,3 +400,30 @@ def test_postgres_to_postgres_native_fingerprint(pg_uri):
         l.close(); r.close()
     assert res.fingerprint == "portable"
     assert [(d.kind, d.key) for d in res.diffs] == [("removed", ("10",)), ("changed", ("9",))]
+
+
+def test_postgres_native_fingerprint_ignores_server_output_settings(pg_uri):
+    """The native fingerprint hashes the text Postgres prints. With bytea_output = 'escape' a
+    bytea 'N' prints as N, the NULL mark, and a comma prints as the field separator; the
+    session pins the output settings, so neither row pair below hashes alike."""
+    import psycopg
+
+    with psycopg.connect(pg_uri, autocommit=True) as pc:
+        pc.execute("DROP TABLE IF EXISTS bl; DROP TABLE IF EXISTS br")
+        pc.execute("CREATE TABLE bl (id bigint, a bytea, b bytea)")
+        pc.execute("CREATE TABLE br (id bigint, a bytea, b bytea)")
+        pc.execute("INSERT INTO bl VALUES (1, NULL, 'x'), (2, 'a,b', 'c')")
+        pc.execute("INSERT INTO br VALUES (1, 'N', 'x'), (2, 'a', 'b,c')")
+        db = pc.execute("SELECT current_database()").fetchone()[0]
+        pc.execute(f'ALTER DATABASE "{db}" SET bytea_output = \'escape\'')
+    try:
+        l, r = PostgresSide(pg_uri, "bl"), PostgresSide(pg_uri, "br")
+        try:
+            res = compare(l, r, ["id"], options=EngineOptions(buckets=1, recheck=False))
+        finally:
+            l.close(); r.close()
+    finally:
+        with psycopg.connect(pg_uri, autocommit=True) as pc:
+            pc.execute(f'ALTER DATABASE "{db}" RESET bytea_output')
+    assert res.fingerprint == "native"
+    assert res.verdict == DIFFERENT and sorted(d.key for d in res.diffs) == [("1",), ("2",)]

@@ -195,7 +195,12 @@ class PostgresSide(Side):
         self._in_pass = False
         with self._conn.cursor() as cur:
             set_utc(cur)
+            # The native fingerprint hashes printed values, so printing is pinned: shortest
+            # exact floats, hex bytea (in 'escape' a bytea N prints as N, the NULL mark, and a
+            # comma as the separator), ISO dates.
             cur.execute("SET extra_float_digits = 1")
+            cur.execute("SET bytea_output = 'hex'")
+            cur.execute("SET DateStyle = 'ISO, YMD'")
             if parallel_workers is not None:
                 # Per-session planner setting; lets the bucket scan run as a parallel query.
                 cur.execute("SELECT set_config('max_parallel_workers_per_gather', %s, false)",
