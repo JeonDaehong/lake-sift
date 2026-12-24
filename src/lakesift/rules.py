@@ -32,6 +32,14 @@ How a column pair is compared:
 
 :func:`equal` is a plain Python statement of the same rules, used by the tests to check both
 engines.
+
+What the engines share: which rule applies to a pair (this module), and in DuckDB the exact
+conversions between exact numbers and floats (:mod:`lakesift._sql`). What they cannot share is
+how a rule is carried out: the SQL engine compares typed values inside DuckDB, while the bucket
+engine compares canonical texts that each database prints alike, so it refuses pairs it cannot
+print by the rule (text comparisons, a Postgres decimal against a float). The tests
+``test_engine_rules.py`` and ``test_three_way_oracle.py`` check both engines against
+:func:`equal`.
 """
 
 from __future__ import annotations
