@@ -117,6 +117,18 @@ def test_hugeint_and_uhugeint_are_compared_exactly():
     assert con.execute(f"SELECT {sql}").fetchone()[0] is False
 
 
+@pytest.mark.parametrize("value, equal", [(-(2**127), True), (2**100, True), (2**100 + 1, False)])
+def test_hugeint_against_double(value, equal):
+    """DuckDB 1.x casts the double -2^127 to NULL as a HUGEINT; the value is still equal."""
+    import duckdb
+
+    from lakesift.core import _same
+
+    con = duckdb.connect()
+    sql = _same(f"CAST('{value}' AS HUGEINT)", f"CAST('{value}' AS DOUBLE)", "HUGEINT", "DOUBLE")
+    assert con.execute(f"SELECT {sql}").fetchone()[0] is equal
+
+
 @pytest.mark.parametrize("tol", [0.0, 0.5])
 def test_tolerance_does_not_hide_a_lost_digit(tmp_path, tol):
     assert _changed(tmp_path, [P53 + 1], pa.int64(), [float(P53)], pa.float64(), tolerance=tol) == 1

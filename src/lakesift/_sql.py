@@ -39,8 +39,8 @@ def exact_to_float(expr: str, float_type: str) -> str:
 def float_to_exact(expr: str, exact_type: str, is_decimal: bool) -> str:
     """The float ``expr`` rounded to ``exact_type`` (NULL when it does not fit, NaN, infinity).
 
-    Integers: DuckDB's cast of an integral float is exact (a non-integral float is never the
-    nearest float of an integer, so its rounding does not matter)."""
-    if is_decimal:
-        return f"TRY_CAST(printf('%.200f', CAST({expr} AS DOUBLE)) AS {exact_type})"
-    return f"TRY_CAST({expr} AS {exact_type})"
+    Integers also go through text: DuckDB 1.x casts the double -2^127 to NULL as a HUGEINT. A
+    non-integral float is never the nearest float of an integer, so how '%.0f' rounds it does
+    not matter."""
+    digits = 200 if is_decimal else 0
+    return f"TRY_CAST(printf('%.{digits}f', CAST({expr} AS DOUBLE)) AS {exact_type})"
