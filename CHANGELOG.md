@@ -83,6 +83,10 @@ Also changed in this release (behavior, not format):
 
 ### Fixed (no change in output format)
 
+- A `DECIMAL` compared with a `FLOAT` or `DOUBLE` went through DuckDB's casts between them,
+  which are not exact: `DECIMAL(20,18)` `0.100000000000000000` equalled the double `0.1` (whose
+  value is `0.1000000000000000055…`), also under `--tolerance`, and with DuckDB 1.x
+  `DECIMAL(10,9)` `0.100000000` equalled the `FLOAT` `0.1`. Both conversions now use exact digits.
 - A `TIMESTAMP` outside years 1677-2262 compared with a `TIMESTAMP_NS` column ended the diff with
   a conversion error.
 - With DuckDB 2.x, a diff of a Parquet file with a timestamp-with-zone column failed with

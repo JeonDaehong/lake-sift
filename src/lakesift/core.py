@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Sequence
 import duckdb
 
 from lakesift import rules
+from lakesift._sql import exact_to_float, float_to_exact
 from lakesift._sql import quote_identifier as _q
 from lakesift.result import CellChange, DiffResult, ExactText, SchemaChange, calendar_note
 
@@ -206,6 +207,11 @@ def _try_cast(expr: str, src: str, dst: str) -> str:
     out first. The range check goes through a microsecond TIMESTAMP: in DuckDB 2.x,
     functions such as epoch_us() on a TIMESTAMP_S or TIMESTAMP_MS convert to
     TIMESTAMP_NS themselves and fail the same way."""
+    ks, kd = _num_kind(src), _num_kind(dst)
+    if ks in ("int64", "int128", "decimal") and kd == "float":
+        return exact_to_float(expr, dst)
+    if ks == "float" and kd in ("int64", "int128", "decimal"):
+        return float_to_exact(expr, dst, kd == "decimal")
     if dst.upper() == "TIMESTAMP_NS" and src.upper().startswith("TIMESTAMP"):
         return (
             f"CASE WHEN CAST({expr} AS TIMESTAMP) BETWEEN TIMESTAMP '{_NS_FIRST_US}' "
@@ -219,8 +225,9 @@ def _within(a: str, b: str, ta: str, tb: str, tol: float) -> str:
     otherwise (never NULL, never an error).
 
     Integers and decimals are subtracted exactly. When a float takes part, the difference
-    is a double, and an integer or decimal that has no exact double is never within
-    tolerance (only exactly equal), so a lost digit cannot hide inside the tolerance.
+    is a double, and an integer or decimal that does not convert to a double and back
+    unchanged is never within tolerance (only exactly equal), so a lost digit cannot hide
+    inside the tolerance.
     """
     ka, kb = _num_kind(ta), _num_kind(tb)
     if ka == kb == "int64":
@@ -253,15 +260,19 @@ def _within(a: str, b: str, ta: str, tb: str, tol: float) -> str:
             f"ELSE abs({x}) <= {lim} - abs({y}) END, FALSE)"
         )
 
+    def as_double(expr: str, kind: str | None, t: str) -> str:
+        return f"CAST({expr} AS DOUBLE)" if kind == "float" else _try_cast(expr, t, "DOUBLE")
+
     def exact_double(expr: str, kind: str | None, t: str) -> str:
-        d = f"CAST({expr} AS DOUBLE)"
+        d = as_double(expr, kind, t)
         if kind == "float":
             return f"isfinite({d})"
-        return f"TRY_CAST({d} AS {t}) IS NOT DISTINCT FROM {expr}"
+        return f"{_try_cast(d, 'DOUBLE', t)} IS NOT DISTINCT FROM {expr}"
 
     return (
         f"COALESCE({exact_double(a, ka, ta)} AND {exact_double(b, kb, tb)} "
-        f"AND abs(CAST({a} AS DOUBLE) - CAST({b} AS DOUBLE)) <= CAST({float(tol)!r} AS DOUBLE), FALSE)"
+        f"AND abs({as_double(a, ka, ta)} - {as_double(b, kb, tb)}) "
+        f"<= CAST({float(tol)!r} AS DOUBLE), FALSE)"
     )
 
 
