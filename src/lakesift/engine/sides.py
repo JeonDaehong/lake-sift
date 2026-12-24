@@ -195,7 +195,12 @@ class PostgresSide(Side):
         self._in_pass = False
         with self._conn.cursor() as cur:
             set_utc(cur)
+            # The native fingerprint hashes printed values, so printing is pinned: shortest
+            # exact floats, hex bytea (in 'escape' a bytea N prints as N, the NULL mark, and a
+            # comma as the separator), ISO dates.
             cur.execute("SET extra_float_digits = 1")
+            cur.execute("SET bytea_output = 'hex'")
+            cur.execute("SET DateStyle = 'ISO, YMD'")
             if parallel_workers is not None:
                 # Per-session planner setting; lets the bucket scan run as a parallel query.
                 cur.execute("SELECT set_config('max_parallel_workers_per_gather', %s, false)",
@@ -251,6 +256,14 @@ class PostgresSide(Side):
                 cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             else:
                 cur.execute("BEGIN READ ONLY")
+            # The bucket scan groups ~B buckets; Postgres often plans a sort of every row (it
+            # spilled ~80 MB per worker for 500k wide rows) where a hash aggregate is 2x faster.
+            # The pass only runs our own aggregate / filter queries, none of which need a sort.
+            cur.execute("SET LOCAL enable_sort = off")
+            # Postgres prices md5()/hashtextextended() like an addition, so it thinks the row
+            # expressions are free and skips the parallel partial aggregate. Measured on 1M rows:
+            # bucket scan 0.72 -> 0.39 s (native), 1.79 -> 0.96 s (portable).
+            cur.execute("SET LOCAL cpu_operator_cost = 1")
         self._in_pass = True
 
     def end_pass(self) -> None:

@@ -11,6 +11,9 @@ from __future__ import annotations
 import re
 from typing import Sequence
 
+from lakesift import rules
+from lakesift._sql import exact_to_float, float_to_exact
+
 from . import normalize as n
 
 
@@ -18,6 +21,7 @@ class Dialect:
     name = "abstract"
     text_type = "TEXT"
     double_type = "DOUBLE PRECISION"
+    float32_type = "REAL"
 
     # -- identifiers -------------------------------------------------------------------------
     def quote(self, ident: str) -> str:
@@ -25,8 +29,12 @@ class Dialect:
             raise ValueError("identifier contains a NUL byte")
         return '"' + ident.replace('"', '""') + '"'
 
-    def family(self, type_name: str) -> str:  # pragma: no cover - abstract
+    def rule_type(self, type_name: str) -> str:  # pragma: no cover - abstract
+        """The DuckDB type that :mod:`lakesift.rules` sees for one of this engine's types."""
         raise NotImplementedError
+
+    def family(self, type_name: str) -> str:
+        return n.family_of(self.rule_type(type_name))
 
     # -- building blocks ---------------------------------------------------------------------
     def to_text(self, expr: str) -> str:
@@ -80,9 +88,71 @@ class Dialect:
         """``x`` (finite double) printed as ``%.16e``: 17 significant digits, correctly rounded."""
         raise NotImplementedError
 
+    power_fn = "power"
+
+    def float_fp(self, col: str) -> str:
+        """Exact fingerprint text of a double for the bucket scan: ``[-]MpE`` with
+        ``|x| = M * 2^(E-52)``, M an integer, E = floor(log2|x| - 0.5); '0', 'NaN', 'Inf', '-Inf'.
+
+        Only arithmetic every engine has (ln, power, multiply by a power of two, which is exact),
+        and about 25% cheaper than ``%.16e`` on Postgres. Different doubles always give different
+        texts. Two engines whose ``ln`` differs by an ulp can give two texts for the same double
+        when log2|x| lies within ~1e-15 of k + 0.5; that only costs a drill-down, because the rows
+        that are fetched are compared on the ``%.16e`` text.
+        """
+        x = f"CAST({col} AS {self.double_type})"
+        two = f"CAST(2 AS {self.double_type})"
+        a = f"abs({x})"
+        e = f"floor(ln({a}) / ln({two}) - 0.5)"
+        et = self.to_text(f"CAST({e} AS BIGINT)")
+        body = self.to_text(f"CAST({a} * {self.power_fn}({two}, 52 - {e}) AS BIGINT)")
+        # below 2^-971 the single power of two would overflow; split it (both factors exact)
+        tiny = self.to_text(f"CAST(({a} * {self.power_fn}({two}, 600)) * {self.power_fn}({two}, -548 - {e}) AS BIGINT)")
+        mag = f"(CASE WHEN {a} < 1e-290 THEN {tiny} ELSE {body} END || 'p' || {et})"
+        return (f"(CASE WHEN {col} IS NULL THEN NULL WHEN {self.is_nan(x)} THEN 'NaN'"
+                f" WHEN {x} = {self.pos_inf()} THEN 'Inf' WHEN {x} = {self.neg_inf()} THEN '-Inf'"
+                f" WHEN {x} = 0 THEN '0' WHEN {x} < 0 THEN '-' || {mag} ELSE {mag} END)")
+
+    def fp_canon(self, col: str, family: str, mode: str, type_name: str = "") -> str:
+        """Canonical text used only inside the bucket-scan fingerprint (cheaper exact forms)."""
+        if mode == n.M_FLOAT:
+            return self.float_fp(col)
+        if mode in n.EXACT_AS_FLOAT_MODES:
+            return self._exact_as_float(col, family, mode, type_name, fp=True)
+        return self.canon(col, family, mode, type_name)
+
+    # Whether exact_float_ok is exact for decimals; if not, a decimal against a float is refused.
+    exact_decimal_float = False
+
+    def nearest_float(self, col: str, float_type: str) -> str:
+        """The ``float_type`` value nearest to the exact number ``col``."""
+        raise NotImplementedError  # pragma: no cover - abstract
+
+    def exact_float_ok(self, col: str, type_name: str, float_type: str) -> str:
+        """SQL boolean: the exact number ``col`` (of rule type ``type_name``) converts to
+        ``float_type`` and back unchanged (:func:`lakesift.rules.equal`)."""
+        raise NotImplementedError  # pragma: no cover - abstract
+
+    def _exact_as_float(self, col: str, family: str, mode: str, type_name: str, fp: bool) -> str:
+        if not type_name:
+            raise ValueError("comparing an exact number with a float needs its type")
+        ft = self.float32_type if mode == n.M_FLOAT32_RT else self.double_type
+        flt = f"CAST({self.nearest_float(col, ft)} AS {self.double_type})"
+        as_float = self.float_fp(flt) if fp else self.canon(flt, n.FLOAT, n.M_FLOAT)
+        marker = f"('x' || {self.canon(col, family, n.M_EXACT)})"
+        return (f"(CASE WHEN {col} IS NULL THEN NULL WHEN {self.exact_float_ok(col, type_name, ft)}"
+                f" THEN {as_float} ELSE {marker} END)")
+
+    @staticmethod
+    def _times_power_of_ten(text: str, zeros: int) -> str:
+        """``text`` (an integer's text) times 10**zeros, appended as digits (no overflow)."""
+        return f"(CASE WHEN {text} = '0' THEN '0' ELSE {text} || '{'0' * zeros}' END)"
+
     # -- canonical text ----------------------------------------------------------------------
-    def canon(self, col: str, family: str, mode: str) -> str:
-        """SQL expression: canonical text of column expression ``col`` (NULL stays NULL)."""
+    def canon(self, col: str, family: str, mode: str, type_name: str = "") -> str:
+        """SQL expression: canonical text of column expression ``col`` (NULL stays NULL).
+
+        ``type_name`` is the rule type of ``col``; only the exact-as-float modes need it."""
         if mode == n.M_EXACT:
             t = self.to_text(col)
             if family == n.INT:
@@ -113,52 +183,41 @@ class Dialect:
             return f"lower({self.to_text(col)})"
         if mode == n.M_BLOB:
             return self.blob_hex(col)
+        if mode in n.EXACT_AS_FLOAT_MODES:
+            return self._exact_as_float(col, family, mode, type_name, fp=False)
+        if mode in (n.M_DATE_US, n.M_DATE_NS):
+            secs = self.to_text(f"CAST(({col} - DATE '1970-01-01') AS BIGINT) * 86400")
+            return self._times_power_of_ten(secs, 6 if mode == n.M_DATE_US else 9)
+        if mode == n.M_US_AS_NS:
+            return self._times_power_of_ten(self.to_text(self.epoch_us(col, family)), 3)
         raise ValueError(f"unknown mode {mode!r}")
 
-    def field(self, canon_expr: str) -> str:
-        """Length-prefixed field; NULL becomes the bare token ``N``."""
-        return (
-            f"(CASE WHEN {canon_expr} IS NULL THEN '{n.NULL_TOKEN}' ELSE "
-            f"{self.to_text(self.octet_length(canon_expr))} || ':' || {canon_expr} END)"
-        )
+    def field(self, canon_expr: str, mode: str = n.M_TEXT) -> str:
+        """One field of :func:`normalize.field_text`. ``canon_expr`` appears exactly once, so an
+        engine without common-subexpression elimination evaluates it once."""
+        q = "''''"  # SQL literal holding one single quote
+        inner = canon_expr if mode in n.QUOTE_FREE_MODES else f"replace({canon_expr}, {q}, '{q}')"
+        return f"coalesce({q} || {inner} || {q}, '{n.NULL_TOKEN}')"
 
     def concat(self, parts: Sequence[str]) -> str:
-        return " || ".join(parts) if parts else "''"
+        return f" || '{n.FIELD_SEP}' || ".join(parts) if parts else "''"
 
 
 class DuckDBDialect(Dialect):
     name = "duckdb"
     text_type = "VARCHAR"
     double_type = "DOUBLE"
+    float32_type = "FLOAT"
 
-    _INT = {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT",
-            "UINTEGER", "UBIGINT", "UHUGEINT"}
+    _ALIASES = {"REAL": "FLOAT", "TIMESTAMP_US": "TIMESTAMP",
+                "TIMESTAMPTZ": "TIMESTAMP WITH TIME ZONE"}
 
-    def family(self, type_name: str) -> str:
-        t = type_name.upper().strip()
-        if t in self._INT:
-            return n.INT
-        if t.startswith("DECIMAL"):
-            return n.DECIMAL
-        if t in ("FLOAT", "DOUBLE", "REAL"):
-            return n.FLOAT
-        if t == "BOOLEAN":
-            return n.BOOL
-        if t == "VARCHAR" or t.startswith("ENUM("):
-            return n.TEXT
-        if t == "DATE":
-            return n.DATE
-        if t in ("TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_US"):
-            return n.TS
-        if t == "TIMESTAMP_NS":
-            return n.TS_NS
-        if t == "TIMESTAMP WITH TIME ZONE":
-            return n.TSTZ
-        if t == "UUID":
-            return n.UUID
-        if t == "BLOB":
-            return n.BLOB
-        return n.UNSUPPORTED
+    def rule_type(self, type_name: str) -> str:
+        t = type_name.strip()
+        u = t.upper()
+        if u.startswith("ENUM("):
+            return t
+        return self._ALIASES.get(u, u)
 
     def octet_length(self, expr: str) -> str:
         return f"strlen({expr})"
@@ -200,6 +259,10 @@ class DuckDBDialect(Dialect):
             # which moves pre-1970 values with a sub-microsecond part up by 1 µs.
             ns = f"epoch_ns({expr})"
             return f"(({ns} - ((({ns} % 1000) + 1000) % 1000)) // 1000)"
+        if family == n.TS:
+            # DuckDB 2.x computes epoch_us() of a TIMESTAMP_S/_MS through TIMESTAMP_NS, which
+            # fails outside the years 1677-2262; a microsecond TIMESTAMP holds every such value.
+            return f"epoch_us(CAST({expr} AS TIMESTAMP))"
         return f"epoch_us({expr})"
 
     def epoch_ns(self, expr: str) -> str:
@@ -211,6 +274,18 @@ class DuckDBDialect(Dialect):
     def float_e17(self, x: str) -> str:
         return f"printf('%.16e', {x})"
 
+    exact_decimal_float = True
+
+    def nearest_float(self, col: str, float_type: str) -> str:
+        return exact_to_float(col, float_type)  # the SQL engine's conversion
+
+    def exact_float_ok(self, col: str, type_name: str, float_type: str) -> str:
+        back = float_to_exact(self.nearest_float(col, float_type), type_name,
+                              rules.decimal_scale(type_name) is not None)
+        return f"{back} = {col}"
+
+    power_fn = "pow"
+
 
 class PostgresDialect(Dialect):
     """Postgres 14+ (``EXTRACT(EPOCH ...)`` returns exact numeric), UTF8 server encoding."""
@@ -219,32 +294,54 @@ class PostgresDialect(Dialect):
     text_type = "TEXT"
     double_type = "DOUBLE PRECISION"
 
-    _INT = {"smallint", "integer", "bigint"}
+    _INT = {"smallint": "SMALLINT", "integer": "INTEGER", "bigint": "BIGINT"}
     _TEXT = re.compile(r"^(text|character varying(\(\d+\))?|character(\(\d+\))?|name|citext)$")
+    _NUMERIC = re.compile(r"^numeric(?:\((\d+)(?:,(\d+))?\))?$")
 
-    def family(self, type_name: str) -> str:
+    def rule_type(self, type_name: str) -> str:
         t = type_name.lower().strip()
         if t in self._INT:
-            return n.INT
-        if t.startswith("numeric"):
-            return n.DECIMAL
-        if t in ("real", "double precision"):
-            return n.FLOAT
+            return self._INT[t]
+        m = self._NUMERIC.match(t)
+        if m:
+            if m.group(1) is None:
+                return "NUMERIC"  # no declared scale: no DuckDB type holds every value
+            return f"DECIMAL({m.group(1)},{m.group(2) or 0})"
+        if t == "real":
+            return "FLOAT"
+        if t == "double precision":
+            return "DOUBLE"
         if t == "boolean":
-            return n.BOOL
+            return "BOOLEAN"
         if self._TEXT.match(t):
-            return n.TEXT
+            return "VARCHAR"
         if t == "date":
-            return n.DATE
+            return "DATE"
         if re.match(r"^timestamp(\(\d\))? without time zone$", t):
-            return n.TS
+            return "TIMESTAMP"
         if re.match(r"^timestamp(\(\d\))? with time zone$", t):
-            return n.TSTZ
+            return "TIMESTAMP WITH TIME ZONE"
         if t == "uuid":
-            return n.UUID
+            return "UUID"
         if t == "bytea":
-            return n.BLOB
-        return n.UNSUPPORTED
+            return "BLOB"
+        return t
+
+    def nearest_float(self, col: str, float_type: str) -> str:
+        return f"CAST({col} AS {float_type})"  # int -> float rounds to nearest
+
+    def exact_float_ok(self, col: str, type_name: str, float_type: str) -> str:
+        # Integers only: Postgres prints no exact float digits (float8 -> numeric keeps 15), so
+        # a decimal against a float is refused (exact_decimal_float). An integer round-trips
+        # only when the float holds it exactly. Below 2^62 the cast back to bigint tells; above,
+        # the floats are the multiples of 2^10 (float4: 2^39). CASE fixes the order, so the cast
+        # never overflows.
+        if rules.decimal_scale(type_name) is not None or type_name == "NUMERIC":
+            raise ValueError("a Postgres decimal against a float is refused")
+        step = 1024 if float_type == self.double_type else 2**39
+        return (f"(CASE WHEN {col} BETWEEN -4611686018427387904 AND 4611686018427387904"
+                f" THEN CAST({self.nearest_float(col, float_type)} AS bigint) = {col}"
+                f" ELSE {col} % {step} = 0 END)")
 
     def hex32(self, hex_expr: str, start: int) -> str:
         return f"CAST(CAST(('x' || lpad(substr({hex_expr}, {start}, 8), 16, '0')) AS bit(64)) AS BIGINT)"
@@ -278,11 +375,11 @@ class PostgresDialect(Dialect):
     def blob_hex(self, expr: str) -> str:
         return f"encode({expr}, 'hex')"
 
-    def canon(self, col: str, family: str, mode: str) -> str:
+    def canon(self, col: str, family: str, mode: str, type_name: str = "") -> str:
         if mode == n.M_EXACT and family == n.DECIMAL:
             # trim_scale (PG 13+) drops trailing zeros in one call; numeric has no negative zero.
             return f"CAST(trim_scale({col}) AS TEXT)"
-        return super().canon(col, family, mode)
+        return super().canon(col, family, mode, type_name)
 
     def float_e17(self, x: str) -> str:
         return f"ltrim(to_char({x}, '9.9999999999999999EEEE'))"

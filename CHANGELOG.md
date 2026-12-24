@@ -83,6 +83,10 @@ Also changed in this release (behavior, not format):
 
 ### Fixed (no change in output format)
 
+- A `DECIMAL` compared with a `FLOAT` or `DOUBLE` went through DuckDB's casts between them,
+  which are not exact: `DECIMAL(20,18)` `0.100000000000000000` equalled the double `0.1` (whose
+  value is `0.1000000000000000055…`), also under `--tolerance`, and with DuckDB 1.x
+  `DECIMAL(10,9)` `0.100000000` equalled the `FLOAT` `0.1`. Both conversions now use exact digits.
 - A `TIMESTAMP` outside years 1677-2262 compared with a `TIMESTAMP_NS` column ended the diff with
   a conversion error.
 - With DuckDB 2.x, a diff of a Parquet file with a timestamp-with-zone column failed with
@@ -151,6 +155,12 @@ Also changed in this release (behavior, not format):
 ### Added (preview, not a stable API yet)
 
 - `lakesift.engine`: bucket-hash comparison engine for DuckDB sources and Postgres 14+ (read-only,
-  snapshot per pass, recheck of in-flight rows). Redshift and Databricks are **not supported**;
-  they are design targets only.
-- `pip install 'lake-sift[postgres]'` extra (psycopg).
+  snapshot per pass, recheck of in-flight rows). Python API only: the `lake-sift` command and the
+  GitHub Action do not use it yet. Redshift and Databricks are **not supported**; they are design
+  targets only.
+  It follows the same comparison rules as `diff()` (`lakesift.rules`) and refuses, with an error,
+  what it cannot decide by them: column pairs compared as text (text vs number, `BOOLEAN` vs
+  `INTEGER`, `UUID` vs `VARCHAR`), key pairs of different kinds, `TIME`, `INTERVAL`, LIST, STRUCT
+  and MAP columns, a Postgres decimal against a float, and a decimal without a declared scale
+  against a float. It has no `--tolerance` or `--ignore-case`.
+- `pip install 'lake-sift[postgres]'` extra (psycopg), for `lakesift.engine`.

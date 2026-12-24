@@ -160,7 +160,9 @@ def test_missing_column_is_different_and_types_are_reported():
     res = compare(DuckDBSide(con, "l"), DuckDBSide(con, "r"), ["id"], options=EngineOptions(buckets=1))
     assert res.verdict == DIFFERENT and res.only_left_columns == ["b"]
     plan = res.to_dict()["columns"][0]
-    assert plan["name"] == "a" and any("lower precision" in t for t in plan["notes"])
+    assert plan["name"] == "a" and any("type differs" in t for t in plan["notes"])
+    # 2**53 + 1 has no double: the cell differs, it is not rounded into "same"
+    assert [d.kind for d in res.diffs] == ["changed"]
 
 
 # -- cost: scans per side -------------------------------------------------------------------------
@@ -378,7 +380,6 @@ def test_postgres_to_postgres_native_fingerprint(pg_uri):
     with psycopg.connect(pg_uri, autocommit=True) as pc:
         pc.execute("DROP TABLE IF EXISTS mixed2")
         pc.execute("CREATE TABLE mixed2 AS SELECT * FROM mixed")
-        pc.execute("ALTER TABLE mixed2 ALTER n TYPE numeric(30,10)")  # same values, other scale
         pc.execute("UPDATE mixed2 SET f = f + 1e-12 WHERE id = 9")
         pc.execute("DELETE FROM mixed2 WHERE id = 10")
     l, r = PostgresSide(pg_uri, "mixed"), PostgresSide(pg_uri, "mixed2")
@@ -388,4 +389,68 @@ def test_postgres_to_postgres_native_fingerprint(pg_uri):
         l.close(); r.close()
     assert res.fingerprint == "native"
     assert [(d.kind, d.key) for d in res.diffs] == [("removed", ("10",)), ("changed", ("9",))]
-    assert res.fetch_mode == "all"  # the scale change makes every bucket look different; T4 decides
+    # A column whose type differs between the sides (same values, other scale) is not hashed
+    # natively: the portable fingerprint compares values.
+    with psycopg.connect(pg_uri, autocommit=True) as pc:
+        pc.execute("ALTER TABLE mixed2 ALTER n TYPE numeric(30,10)")
+    l, r = PostgresSide(pg_uri, "mixed"), PostgresSide(pg_uri, "mixed2")
+    try:
+        res = compare(l, r, ["id"], options=EngineOptions(bucket_rows=30, recheck=False))
+    finally:
+        l.close(); r.close()
+    assert res.fingerprint == "portable"
+    assert [(d.kind, d.key) for d in res.diffs] == [("removed", ("10",)), ("changed", ("9",))]
+
+
+def test_postgres_native_fingerprint_ignores_server_output_settings(pg_uri):
+    """The native fingerprint hashes the text Postgres prints. With bytea_output = 'escape' a
+    bytea 'N' prints as N, the NULL mark, and a comma prints as the field separator; the
+    session pins the output settings, so neither row pair below hashes alike."""
+    import psycopg
+
+    with psycopg.connect(pg_uri, autocommit=True) as pc:
+        pc.execute("DROP TABLE IF EXISTS bl; DROP TABLE IF EXISTS br")
+        pc.execute("CREATE TABLE bl (id bigint, a bytea, b bytea)")
+        pc.execute("CREATE TABLE br (id bigint, a bytea, b bytea)")
+        pc.execute("INSERT INTO bl VALUES (1, NULL, 'x'), (2, 'a,b', 'c')")
+        pc.execute("INSERT INTO br VALUES (1, 'N', 'x'), (2, 'a', 'b,c')")
+        db = pc.execute("SELECT current_database()").fetchone()[0]
+        pc.execute(f'ALTER DATABASE "{db}" SET bytea_output = \'escape\'')
+    try:
+        l, r = PostgresSide(pg_uri, "bl"), PostgresSide(pg_uri, "br")
+        try:
+            res = compare(l, r, ["id"], options=EngineOptions(buckets=1, recheck=False))
+        finally:
+            l.close(); r.close()
+    finally:
+        with psycopg.connect(pg_uri, autocommit=True) as pc:
+            pc.execute(f'ALTER DATABASE "{db}" RESET bytea_output')
+    assert res.fingerprint == "native"
+    assert res.verdict == DIFFERENT and sorted(d.key for d in res.diffs) == [("1",), ("2",)]
+
+
+def test_postgres_exact_numbers_against_duckdb_doubles(pg_uri):
+    """A Postgres bigint against a DuckDB double is compared exactly; a Postgres decimal against
+    a float is refused, since Postgres prints no exact float digits."""
+    import psycopg
+
+    with psycopg.connect(pg_uri, autocommit=True) as pc:
+        pc.execute("DROP TABLE IF EXISTS xn")
+        pc.execute("CREATE TABLE xn (id bigint, v bigint, d numeric(10,2))")
+        pc.execute("INSERT INTO xn VALUES (1, 9007199254740993, 1.5), (2, 4611686018427388928, 0), "
+                   "(3, 9223372036854775807, 0)")
+    con = duckdb.connect()
+    con.execute("CREATE TABLE xd (id BIGINT, v DOUBLE, d DOUBLE)")
+    con.execute("INSERT INTO xd VALUES (1, 9007199254740992, 1.5), (2, 4611686018427388928, 0), "
+                "(3, 9223372036854775807, 0)")
+    pg = PostgresSide(pg_uri, "xn")
+    try:
+        res = compare(pg, DuckDBSide(con, "xd"), ["id"], columns=["v"],
+                      options=EngineOptions(buckets=2, recheck=False))
+        # 2^53 + 1 and 2^63 - 1 have no double; 2^62 + 1024 has one
+        assert sorted(d.key for d in res.diffs) == [("1",), ("3",)]
+        with pytest.raises(EngineError, match="decimal"):
+            compare(pg, DuckDBSide(con, "xd"), ["id"], columns=["d"],
+                    options=EngineOptions(buckets=2, recheck=False))
+    finally:
+        pg.close()

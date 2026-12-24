@@ -1,14 +1,16 @@
 """The cross-engine value normalization spec and its Python reference implementation.
 
-Every compared value becomes a *canonical text* chosen by a comparison *mode*. A row is the
-concatenation of length-prefixed fields, and NULL is the bare token ``N`` (no length prefix). So a
-separator inside a value, the string ``'<null>'``, an empty string and NULL can never be confused
-with each other.
+Every compared value becomes a *canonical text* chosen by a comparison *mode*. A row is its
+fields joined with ``,``: each field is the canonical text in single quotes with quotes doubled,
+and NULL is the bare token ``N``. So a separator inside a value, the string ``'<null>'``, an empty
+string and NULL can never be confused with each other.
 
 The SQL generators in :mod:`lakesift.engine.dialects` must produce byte-identical text. The
 conformance tests check this against the functions below, which are the single source of truth.
 
-Precision policy: never blur a value into "same".
+Which pairs are equal is decided by :mod:`lakesift.rules`, the same rules the DuckDB SQL engine
+uses. A pair the rules compare as text, or refuse, is refused here: the canonical forms below are
+not any engine's text form. So are types this module has no canonical form for.
 
 * FLOAT/DOUBLE are compared **exactly**: the double printed correctly rounded to 17 significant
   digits, C ``%.16e`` layout (``1.0000000000000001e-01``), which identifies an IEEE-754 double
@@ -16,11 +18,11 @@ Precision policy: never blur a value into "same".
   "Shortest round-trip" text is *not* portable: at rounding boundaries
   Postgres' Ryu printer and Python/DuckDB pick different digits for the same double (measured:
   2.806635194614889e16 vs 2.8066351946148888e+16). REAL/FLOAT4 is widened to double first (exact).
-* TIMESTAMP is compared as an integer count of microseconds since the epoch; nanoseconds when
-  both sides store nanoseconds. When only one side can hold nanoseconds the pair is compared at
-  microseconds (floor) and the plan records it.
-* When a pair can only be compared at a lower precision (an integer or decimal against a float),
-  the plan records which column was compared how. Nothing is rounded silently.
+* An integer or decimal against a float: the exact value is printed as its float when it
+  converts to the float and back unchanged, else as ``x`` and its exact text, which no float
+  prints as.
+* DATE and TIMESTAMP are compared as integer counts since the epoch: microseconds, or
+  nanoseconds when one side stores nanoseconds (the other side's count times 1000).
 """
 
 from __future__ import annotations
@@ -32,6 +34,8 @@ import math
 import uuid as _uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
+
+from lakesift import rules
 
 # Logical families a column type maps to.
 INT = "int"
@@ -57,6 +61,11 @@ M_TS_US = "ts_us"
 M_TS_NS = "ts_ns"
 M_UUID = "uuid"
 M_BLOB = "blob"
+M_FLOAT_RT = "exact_as_float64"  # an integer or decimal compared with a double
+M_FLOAT32_RT = "exact_as_float32"  # ... with a 32-bit float
+M_DATE_US = "date_as_us"  # a date compared with a timestamp: its midnight, microseconds
+M_DATE_NS = "date_as_ns"  # ... with a nanosecond timestamp
+M_US_AS_NS = "us_as_ns"  # a microsecond timestamp compared with a nanosecond one
 
 _OWN_MODE = {
     INT: M_EXACT,
@@ -73,6 +82,15 @@ _OWN_MODE = {
 }
 
 NULL_TOKEN = "N"
+FIELD_SEP = ","
+# canonical texts of these modes never contain a quote, so SQL may skip escaping them
+QUOTE_FREE_MODES = frozenset({M_EXACT, M_FLOAT, M_BOOL, M_DATE, M_TS_US, M_TS_NS, M_UUID, M_BLOB,
+                              M_FLOAT_RT, M_FLOAT32_RT, M_DATE_US, M_DATE_NS, M_US_AS_NS})
+EXACT_AS_FLOAT_MODES = frozenset({M_FLOAT_RT, M_FLOAT32_RT})
+# DuckDB type each family stands for when a caller gives families only
+_TYPE_OF = {INT: "BIGINT", DECIMAL: "DECIMAL(38,10)", FLOAT: "DOUBLE", BOOL: "BOOLEAN",
+            TEXT: "VARCHAR", DATE: "DATE", TS: "TIMESTAMP", TSTZ: "TIMESTAMP WITH TIME ZONE",
+            TS_NS: "TIMESTAMP_NS", UUID: "UUID", BLOB: "BLOB"}
 _EPOCH_DATE = _dt.date(1970, 1, 1)
 _EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
 
@@ -92,10 +110,46 @@ class ColumnPlan:
     right_mode: str
     precision: str  # human-readable: what exactly was compared
     notes: tuple[str, ...] = field(default_factory=tuple)
+    left_type: str = ""  # DuckDB type the rules see (see Dialect.rule_type)
+    right_type: str = ""
 
     @property
     def lossy(self) -> bool:
         return any(n.startswith("lower precision") for n in self.notes)
+
+
+def family_of(rule_type: str) -> str:
+    """The family of a DuckDB type string, UNSUPPORTED when there is no canonical form."""
+    t = rule_type.upper().strip()
+    if t in rules.INT64_TYPES or t in rules.INT128_TYPES:
+        return INT
+    if rules.DECIMAL_TYPE.fullmatch(t) or t == "NUMERIC":
+        return DECIMAL
+    if t in rules.FLOAT_TYPES:
+        return FLOAT
+    if t == "BOOLEAN":
+        return BOOL
+    if t == "VARCHAR" or t.startswith("ENUM("):
+        return TEXT
+    if t == "DATE":
+        return DATE
+    if t in ("TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS"):
+        return TS
+    if t == "TIMESTAMP_NS":
+        return TS_NS
+    if t == "TIMESTAMP WITH TIME ZONE":
+        return TSTZ
+    if t == "UUID":
+        return UUID
+    if t == "BLOB":
+        return BLOB
+    return UNSUPPORTED
+
+
+def fits_int64(rule_type: str) -> bool:
+    """An integer type whose every value fits a signed 64-bit integer."""
+    t = rule_type.upper().strip()
+    return t in rules.INT64_TYPES and t != "UBIGINT"
 
 
 def _precision_label(mode: str) -> str:
@@ -109,45 +163,82 @@ def _precision_label(mode: str) -> str:
         M_TS_NS: "nanoseconds since epoch",
         M_UUID: "exact (lower-case)",
         M_BLOB: "exact bytes",
+        M_FLOAT_RT: "float64 value when exact, else the exact value",
+        M_FLOAT32_RT: "float32 value when exact, else the exact value",
+        M_DATE_US: "microseconds since epoch (midnight)",
+        M_DATE_NS: "nanoseconds since epoch (midnight)",
+        M_US_AS_NS: "nanoseconds since epoch",
     }[mode]
 
 
-def plan_column(name: str, left_family: str, right_family: str) -> ColumnPlan:
-    """Choose the comparison for a column pair. Raises on a type the engine cannot normalize."""
-    for fam, side in ((left_family, "left"), (right_family, "right")):
+_EXACT_FAMILIES = (INT, DECIMAL)
+_US_FAMILIES = (TS, TSTZ)
+
+
+def _cross_modes(lf: str, rf: str) -> tuple[str, str] | None:
+    """Modes for two different families that the rules convert into each other."""
+    if lf in _EXACT_FAMILIES and rf == FLOAT:
+        return M_FLOAT_RT, M_FLOAT
+    if lf == DATE and rf in _US_FAMILIES:
+        return M_DATE_US, M_TS_US
+    if lf == DATE and rf == TS_NS:
+        return M_DATE_NS, M_TS_NS
+    if lf in _US_FAMILIES and rf == TS_NS:
+        return M_US_AS_NS, M_TS_NS
+    return None
+
+
+def plan_column(name: str, left_family: str, right_family: str, left_type: str | None = None,
+                right_type: str | None = None, *, key: bool = False) -> ColumnPlan:
+    """Choose the comparison for a column pair, following :mod:`lakesift.rules`.
+
+    ``left_type``/``right_type`` are the DuckDB types the rules see; without them each family
+    stands for one type. Raises NormalizeError for a pair the bucket engine cannot compare by
+    the rules: a type with no canonical form, a pair compared as text, a key pair refused.
+    """
+    what = "key column" if key else "column"
+    lt = left_type if left_type is not None else _TYPE_OF.get(left_family, left_family)
+    rt = right_type if right_type is not None else _TYPE_OF.get(right_family, right_family)
+    rule = (rules.key_rule if key else rules.value_rule)(lt, rt)
+    if rule == rules.REFUSE:
+        raise NormalizeError(f"{what} {name!r} has types of different kinds on the two sides "
+                             f"({lt} vs {rt}); cast them to one type first")
+    for fam, side, t in ((left_family, "left", lt), (right_family, "right", rt)):
         if fam == UNSUPPORTED:
             raise NormalizeError(
-                f"column {name!r} has a type the bucket engine cannot normalize on the {side} "
-                "side (nested/JSON/interval/time); exclude it explicitly"
+                f"{what} {name!r} has a type the bucket engine cannot compare on the {side} "
+                f"side ({t}); exclude it explicitly"
             )
+    if rule == rules.AS_TEXT:
+        raise NormalizeError(
+            f"{what} {name!r} would be compared as text ({lt} vs {rt}), which the bucket engine "
+            "cannot do; cast both sides to one type first"
+        )
     lm, rm = _OWN_MODE[left_family], _OWN_MODE[right_family]
     notes: list[str] = []
-    if lm == rm:
-        if {left_family, right_family} == {TS, TSTZ}:
-            notes.append("type differs: naive timestamp read as UTC")
-        elif left_family != right_family:
-            notes.append(f"type differs ({left_family} vs {right_family}); compared by value")
-        return ColumnPlan(name, left_family, right_family, lm, rm, _precision_label(lm), tuple(notes))
-    pair = {lm, rm}
-    if pair == {M_EXACT, M_FLOAT}:
-        exact_side = "left" if lm == M_EXACT else "right"
-        notes.append(
-            f"lower precision: the {exact_side} {left_family if lm == M_EXACT else right_family} "
-            "values were cast to float64 (integers beyond 2^53 and long decimals are rounded)"
-        )
-        return ColumnPlan(name, left_family, right_family, M_FLOAT, M_FLOAT,
-                          _precision_label(M_FLOAT) + " after cast", tuple(notes))
-    if pair == {M_TS_US, M_TS_NS}:
-        notes.append("lower precision: nanoseconds floored to microseconds (one side has no ns)")
-        if TSTZ in (left_family, right_family):
-            notes.append("type differs: naive timestamp read as UTC")
-        return ColumnPlan(name, left_family, right_family, M_TS_US, M_TS_US,
-                          _precision_label(M_TS_US), tuple(notes))
-    # Incompatible families (e.g. text vs integer): each side keeps its own canonical form, so the
-    # values are compared as canonical text and will normally differ. Report it as a schema change.
-    notes.append(f"type differs ({left_family} vs {right_family}); compared as canonical text")
-    return ColumnPlan(name, left_family, right_family, lm, rm,
-                      f"{_precision_label(lm)} vs {_precision_label(rm)}", tuple(notes))
+    if TSTZ in (left_family, right_family) and left_family != right_family:
+        notes.append("type differs: naive timestamp read as UTC")
+    elif lt != rt:
+        notes.append(f"type differs ({lt} vs {rt}); compared by value")
+    if lm != rm:
+        modes = _cross_modes(left_family, right_family)
+        if modes is None:
+            flipped = _cross_modes(right_family, left_family)
+            modes = None if flipped is None else (flipped[1], flipped[0])
+        if modes is None:  # the rules convert only inside one family; this is a gap here
+            raise NormalizeError(f"{what} {name!r}: no comparison for {lt} vs {rt}")
+        lm, rm = modes
+        if M_FLOAT_RT in modes:
+            # the rules convert the exact number to the float side's own type
+            float_t = rt if lm == M_FLOAT_RT else lt
+            if float_t.upper() == "FLOAT":
+                lm, rm = (M_FLOAT32_RT, rm) if lm == M_FLOAT_RT else (lm, M_FLOAT32_RT)
+            exact_t = lt if lm in EXACT_AS_FLOAT_MODES else rt
+            if family_of(exact_t) == DECIMAL and rules.decimal_scale(exact_t) is None:
+                raise NormalizeError(f"{what} {name!r}: a decimal without a declared scale "
+                                     f"({exact_t}) cannot be compared with a double")
+    label = _precision_label(lm) if lm == rm else f"{_precision_label(lm)} vs {_precision_label(rm)}"
+    return ColumnPlan(name, left_family, right_family, lm, rm, label, tuple(notes), lt, rt)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -190,10 +281,26 @@ def _epoch_us(v: Any) -> int:
     raise NormalizeError(f"not a timestamp: {v!r}")
 
 
-def canonical_text(v: Any, mode: str) -> str | None:
-    """Canonical text of one value under a comparison mode; None for SQL NULL."""
+def canonical_text(v: Any, mode: str, type_name: str | None = None) -> str | None:
+    """Canonical text of one value under a comparison mode; None for SQL NULL.
+
+    ``type_name`` (the DuckDB type) is needed by the exact-as-float modes only."""
     if v is None:
         return None
+    if mode in EXACT_AS_FLOAT_MODES:
+        if type_name is None:
+            raise NormalizeError(f"{mode} needs the value's type")
+        f = rules.to_float(v, "FLOAT" if mode == M_FLOAT32_RT else "DOUBLE")
+        back = rules.from_float(f, type_name) if f is not None and math.isfinite(f) else None
+        if back is not None and decimal.Decimal(back) == decimal.Decimal(v):
+            return canon_float(f)
+        return "x" + canon_exact(v)
+    if mode in (M_DATE_US, M_DATE_NS):
+        if isinstance(v, _dt.datetime):
+            v = v.date()
+        return str((v - _EPOCH_DATE).days * 86_400 * 10 ** (6 if mode == M_DATE_US else 9))
+    if mode == M_US_AS_NS:
+        return str(_epoch_us(v) * 1000)
     if mode == M_EXACT:
         return canon_exact(v)
     if mode == M_FLOAT:
@@ -222,14 +329,23 @@ def canonical_text(v: Any, mode: str) -> str | None:
 
 
 def field_text(canonical: str | None) -> str:
-    """One length-prefixed field; the length is in UTF-8 bytes."""
+    """One field: the canonical text in single quotes with quotes doubled; NULL is ``N``.
+
+    Fields are joined with ``,`` (:func:`fields_text`). This is a prefix code (a quoted field
+    ends at the first quote not followed by another), so no two rows share a text, and unlike a
+    length prefix each canonical value appears once in the SQL that builds it.
+    """
     if canonical is None:
         return NULL_TOKEN
-    return f"{len(canonical.encode('utf-8'))}:{canonical}"
+    return "'" + canonical.replace("'", "''") + "'"
+
+
+def fields_text(canonicals: Sequence[str | None]) -> str:
+    return FIELD_SEP.join(field_text(c) for c in canonicals)
 
 
 def row_text(values: Sequence[Any], modes: Sequence[str]) -> str:
-    return "".join(field_text(canonical_text(v, m)) for v, m in zip(values, modes))
+    return fields_text([canonical_text(v, m) for v, m in zip(values, modes)])
 
 
 def md5_hex(text: str) -> str:
