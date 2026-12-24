@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import duckdb
 
+from lakesift import rules
 from lakesift._sql import quote_identifier as _q
 from lakesift.result import CellChange, DiffResult, ExactText, SchemaChange, calendar_note
 
@@ -161,83 +162,10 @@ def _schema_changes(
     return changes
 
 
-# Classify DuckDB type strings (ignoring case/parameters).
-_NUMERIC_HINTS = ("INT", "DECIMAL", "NUMERIC", "DOUBLE", "FLOAT", "REAL", "HUGEINT")
-_TEXT_HINTS = ("VARCHAR", "CHAR", "TEXT", "STRING")
-
-
-def _type_matches(t: str, hints: tuple[str, ...]) -> bool:
-    u = t.upper()
-    return any(h in u for h in hints)
-
-
-def _is_numeric(t: str) -> bool:
-    return _type_matches(t, _NUMERIC_HINTS)
-
-
-def _is_text(t: str) -> bool:
-    return _type_matches(t, _TEXT_HINTS)
-
-
-_TEMPORAL_HINTS = ("TIMESTAMP", "DATE", "TIME")
-
-
-def _family(t: str) -> str:
-    """Coarse comparison family of a DuckDB type string."""
-    u = t.upper()
-    if "[]" in u or u.startswith(("STRUCT", "MAP", "UNION")):
-        return "nested"
-    if "INTERVAL" in u:  # before the numeric check: "INTERVAL" contains "INT"
-        return "INTERVAL"
-    if _type_matches(u, _TEMPORAL_HINTS):
-        return "temporal"
-    if _is_numeric(u):
-        return "numeric"
-    if _is_text(u):
-        return "text"
-    return u  # anything else is only comparable to its own type
-
-
-# Scalar types whose values convert into one another with TRY_CAST. Two values of different
-# types from this list are equal only when each converts to the other's type and back
-# unchanged (see `_same`).
-_INT64 = frozenset(
-    ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT")
-)
-_INT128 = frozenset(("HUGEINT", "UHUGEINT"))
-_FLOAT = frozenset(("FLOAT", "DOUBLE"))
-_DECIMAL = re.compile(r"DECIMAL\((\d+),(\d+)\)")
-_TEMPORAL_SCALAR = frozenset(
-    (
-        "DATE",
-        "TIME",
-        "TIME_NS",
-        "TIME WITH TIME ZONE",
-        "TIMESTAMP",
-        "TIMESTAMP_S",
-        "TIMESTAMP_MS",
-        "TIMESTAMP_NS",
-        "TIMESTAMP WITH TIME ZONE",
-    )
-)
-
-
-def _num_kind(t: str) -> str | None:
-    """'int64', 'int128', 'decimal' or 'float' for a scalar numeric type, else None."""
-    u = t.upper()
-    if u in _INT64:
-        return "int64"
-    if u in _INT128:
-        return "int128"
-    if u in _FLOAT:
-        return "float"
-    if _DECIMAL.fullmatch(u):
-        return "decimal"
-    return None
-
-
-def _castable(t: str) -> bool:
-    return _num_kind(t) is not None or t.upper() in _TEMPORAL_SCALAR
+# The comparison rules live in lakesift.rules; this module turns them into DuckDB SQL.
+_family = rules.family
+_num_kind = rules.num_kind
+_DECIMAL = rules.DECIMAL_TYPE
 
 
 def _as_text(expr: str) -> str:
@@ -253,9 +181,10 @@ def _same(a: str, b: str, ta: str, tb: str) -> str:
     unchanged; a conversion that fails or rounds makes them different. Anything else of
     different types is compared as text.
     """
-    if ta == tb:
+    rule = rules.value_rule(ta, tb)
+    if rule == rules.EXACT:
         return f"{a} IS NOT DISTINCT FROM {b}"
-    if _family(ta) == _family(tb) and _castable(ta) and _castable(tb):
+    if rule == rules.ROUND_TRIP:
         return (
             f"({_try_cast(a, ta, tb)} IS NOT DISTINCT FROM {b} "
             f"AND {_try_cast(b, tb, ta)} IS NOT DISTINCT FROM {a})"
@@ -358,13 +287,13 @@ def _diff_pred(
     """
     rtype = ltype if rtype is None else rtype
     lc, rc = f"l.{_q(col)}", f"r.{_q(col)}"
-    if _family(ltype) != _family(rtype):
+    if rules.family(ltype) != rules.family(rtype):
         lv, rv = _as_text(lc), _as_text(rc)
         if ignore_case:
             lv, rv = f"lower({lv})", f"lower({rv})"
         return f"{lv} IS DISTINCT FROM {rv}"
     same = _same(lc, rc, ltype, rtype)
-    if tolerance is not None and _num_kind(ltype) and _num_kind(rtype):
+    if tolerance is not None and rules.tolerance_applies(ltype, rtype):
         # different = NOT (identical — NULL==NULL, NaN==NaN, inf==inf — or both finite and
         # within tol). The finiteness guard matters: arithmetic on NaN/inf yields NaN, and
         # a NaN must never be "within tolerance" of a number.
@@ -374,13 +303,9 @@ def _diff_pred(
         return (
             f"( {same} OR ({lc} IS NOT NULL AND {rc} IS NOT NULL AND {within}) ) IS NOT TRUE"
         )
-    if ignore_case and _is_scalar_text(ltype) and _is_scalar_text(rtype):
+    if ignore_case and rules.ignore_case_applies(ltype, rtype):
         return f"lower({lc}) IS DISTINCT FROM lower({rc})"
     return f"({same}) IS NOT TRUE"
-
-
-def _is_scalar_text(t: str) -> bool:
-    return _family(t) == "text"
 
 
 def _fetch_batched(cur) -> Iterator[tuple]:
@@ -672,7 +597,7 @@ def diff(
         retyped_keys = [
             f"{k} ({lschema[k]} vs {rschema[k]})"
             for k in key
-            if _family(lschema[k]) != _family(rschema[k])
+            if rules.key_rule(lschema[k], rschema[k]) == rules.REFUSE
         ]
         if retyped_keys:
             raise DiffError(
