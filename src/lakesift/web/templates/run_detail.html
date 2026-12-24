@@ -101,6 +101,7 @@
     <h2>What the metadata proves</h2>
     <table class="grid" style="max-width:520px">
       <tr><td>Provably identical</td><td class="num">{{ 'yes' if d.identical else 'no' }}</td></tr>
+      {% if bounds.key_may_be_null %}<tr><td>Key columns may hold NULL (a diff refuses them, so no key-range proof)</td><td class="num">yes</td></tr>{% endif %}
       <tr><td>Pure append/delete (no row modified)</td><td class="num">{{ 'yes' if bounds.pure_append else 'no' }}</td></tr>
       <tr><td>Provably added rows</td><td class="num">{{ bounds.provably_added | comma }}</td></tr>
       <tr><td>Provably removed rows</td><td class="num">{{ bounds.provably_removed | comma }}</td></tr>
@@ -159,7 +160,7 @@
           <div class="ex-key">{{ e.key }}</div>
           {% for c in e.cells %}
             <div class="ex-row"><span class="col">{{ c.column }}</span>
-              <span><span class="o">{{ c.old }}</span> <span class="arrow">&rarr;</span> <span class="n">{{ c.new }}</span></span></div>
+              <span><span class="o">{{ c.old }}</span> <span class="arrow">&rarr;</span> <span class="n">{{ c.new }}</span>{% if c.note %} <span class="kv">({{ c.note }})</span>{% endif %}</span></div>
           {% endfor %}
         </div>
       {% endfor %}
@@ -177,7 +178,7 @@
               <td class="mono kv">{{ c.key }}</td>
               <td class="mono">{{ c.column }}</td>
               <td class="mono old">{{ c.old }}</td>
-              <td class="mono new">{{ c.new }}</td>
+              <td class="mono new">{{ c.new }}{% if c.note %} <span class="kv">({{ c.note }})</span>{% endif %}</td>
             </tr>
           {% endfor %}
           </tbody>

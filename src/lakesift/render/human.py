@@ -26,6 +26,7 @@ from lakesift.render._shared import (
     DEFAULT_MAX_ROWS,
     fmt_cell_change,
     fmt_row,
+    NULL_KEY_NOTE,
     preview_bounds,
     preview_facts,
     sampled,
@@ -80,6 +81,8 @@ def render_preview_human(
     if bounds:
         console.print("[bold]proof[/bold] [dim](from key ranges)[/dim]")
         rows(bounds)
+    elif preview.key_may_be_null:
+        console.print(f"  [dim]{escape(NULL_KEY_NOTE)}[/dim]")
     else:
         console.print("  [dim]pass --key for the key-range proofs[/dim]")
 

@@ -40,10 +40,14 @@ class DataFileStats:
     outward — down for lower, up for upper — precisely to preserve this.) A column absent
     from either dict simply has no bound, and callers must then assume any value.
 
+    `null_counts` is column name -> number of NULLs in the file, for the columns the
+    metadata records it for. Bounds say nothing about NULLs.
+
     "Sound" includes NaN: a diff pairs a NaN key with a NaN key, but Iceberg leaves NaN out
     of its float bounds. A source must therefore omit a float column's bounds unless the
-    file records that the column holds no NaN. NULLs are outside the bounds too; that is
-    safe for key columns only because `diff()` refuses NULL keys outright.
+    file records that the column holds no NaN. NULLs are outside the bounds too; `diff()`
+    refuses NULL keys, so `preview()` makes no key-range proof unless every file records
+    zero NULLs in the key columns.
     """
 
     path: str
@@ -55,6 +59,7 @@ class DataFileStats:
     # Delete files applied to this data file (merge-on-read). Part of the file's identity:
     # the same data file with a different delete set yields different rows.
     delete_files: frozenset[str] = frozenset()
+    null_counts: dict[str, int] = field(default_factory=dict)
     # How the source reads this file (its projection, etc). Also part of the identity: the
     # same bytes read through a different projection do not yield the same rows, so a
     # source must set this to anything that changes what a read returns.

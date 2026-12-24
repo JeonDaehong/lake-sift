@@ -342,6 +342,7 @@ Later:
 - **Cell diff** — for shared keys, per-column `old → new` changes.
 - **Single & composite keys**, with duplicate-key detection. With `--allow-duplicates` *(main only)*, rows of a repeated key are compared as a multiset (a surplus row is reported as removed/added; such rows carry only the key and compared columns, and have no cell-level pairing).
 - **`NULL == NULL` treated as equal** in compared columns (unlike default SQL semantics). A NULL in a *key* column is an error (exit 2): it cannot identify a row *(main only)*.
+- **Exact comparison across types** *(main only)* — `BIGINT` vs `DOUBLE`, `DECIMAL` vs `DOUBLE` and the like are compared without rounding; see [Comparison rules](#comparison-rules).
 - **Time-zone independent** *(main only)* — comparisons run with the session zone pinned to UTC, so a naive `TIMESTAMP` is read as UTC and `TIMESTAMPTZ` values are reported in UTC, whatever the host's zone.
 - **Column scoping** — `--columns` (only these) / `--exclude` (skip these, e.g. `updated_at`).
 - **Schema-only mode** — `--schema-only` compares just the schemas (no key, no data read) as a pre-execution / contract gate.
@@ -569,6 +570,37 @@ text in them; a message that prints a value without quotes is not caught. A key 
 whose types differ in kind between the sides (text against integer), the common source of
 such errors, is refused up front with only the types named.
 
+### Comparison rules
+
+These hold for key columns, value columns, rows of repeated keys (`--allow-duplicates`) and
+`--tolerance` alike *(main only)*:
+
+- `-0.0` equals `0.0`. `NaN` equals `NaN` and nothing else. `NULL` equals `NULL`; an empty
+  string is a value and does not equal `NULL`. A `NULL` key is an error (exit 2). The same
+  holds inside LIST, STRUCT and MAP values.
+- Strings are compared code point by code point: the NFC and NFD spellings of one word differ.
+- Columns of different numeric or temporal types (`BIGINT` vs `DOUBLE`, `DECIMAL` vs
+  `DOUBLE`, `DATE` vs `TIMESTAMP`, microseconds vs nanoseconds) are equal only when each value
+  converts to the other's type and back unchanged. `2^53 + 1` does not equal the double
+  `2^53`. A decimal equals a double when the double is the nearest one to the decimal and
+  rounds back to it at the decimal's scale (`0.1` equals `0.1`). A `DATE` equals a
+  `TIMESTAMP` at midnight of that day. Columns whose types differ in kind (text vs number)
+  are compared as text, and as keys they are refused.
+- `--tolerance` applies to scalar numeric columns. Integers and decimals are subtracted
+  exactly, in `DECIMAL(38, s)` with the larger scale of the two; a value that does not fit
+  there is within tolerance only when exactly equal. When a float is involved the difference is a double, and an integer or decimal
+  with no exact double is within tolerance only when exactly equal. `NaN` and infinities
+  are never within tolerance of another value. `--tolerance` and `--ignore-case` do not
+  apply inside LIST, STRUCT or MAP columns: those are always compared exactly.
+- Timestamps with a time zone and nanosecond precision are compared as UTC `TIMESTAMP_NS`
+  (DuckDB's `TIMESTAMPTZ` holds microseconds). From remote Parquet files they are refused
+  (exit 2), since they can only be read exactly from local files.
+- Nanosecond timestamps and times print in full, as text.
+- A changed `DATE` or `TIMESTAMP` before 1582-10-15 whose two values are apart by exactly
+  the Julian/Gregorian gap of that date carries the note `possible Julian/Gregorian
+  calendar shift`. It is still reported as changed, and a real change can match the gap
+  by chance.
+
 ### Schema-only checks (pre-execution gate)
 
 <details>
@@ -712,6 +744,9 @@ Two details follow from "a shared file must yield identical rows on both sides":
   `selected_fields` are not the same rows, and are not reported as shared.
   A file with deletes counts toward the upper bound only: its `record_count` includes rows
   the deletes remove, so it adds nothing to `provably added` / `provably removed`.
+- **Key columns need NULL counts.** Bounds leave NULLs out, and a diff refuses a NULL key.
+  The key-range proofs are made only when every file on both sides records zero NULLs in
+  each key column; otherwise the preview says the key may hold NULL *(main only)*.
 - **Float keys need NaN counts.** Iceberg leaves NaN out of float bounds, but a diff pairs
   NaN keys. A float key's bounds are used only when the file records zero NaNs; PyIceberg's
   writer records none, so for its tables a float key proves nothing. A key column whose

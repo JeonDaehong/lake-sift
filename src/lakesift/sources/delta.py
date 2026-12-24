@@ -29,6 +29,7 @@ import os
 from typing import TYPE_CHECKING, Any, Sequence
 
 from lakesift.sources._deps import require
+from lakesift.sources._exact import exact_table
 
 if TYPE_CHECKING:
     import duckdb
@@ -88,7 +89,7 @@ class DeltaSource:
         # Use the projection passed by the core if any; otherwise the columns set at construction.
         cols = list(columns) if columns is not None else self.columns
         arrow = dt.to_pyarrow_table(columns=cols, filters=self.filters)
-        return con.from_arrow(arrow)
+        return con.from_arrow(exact_table(arrow))
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"DeltaSource({self.table!r})"

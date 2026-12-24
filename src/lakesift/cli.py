@@ -170,11 +170,11 @@ def _version_callback(value: bool) -> None:
 def main(
     left: str = typer.Argument(
         ...,
-        help="Base (before) source — Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>]",
+        help="Base (before) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>]",
     ),
     right: str = typer.Argument(
         ...,
-        help="Compared (after) source — Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>]",
+        help="Compared (after) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>]",
     ),
     key: Optional[str] = typer.Option(None, "--key", "-k", help="Row identity key (comma-separated)"),
     exclude: Optional[str] = typer.Option(None, "--exclude", "-x", help="Columns to exclude from comparison"),
@@ -200,7 +200,7 @@ def main(
     structural_only: bool = typer.Option(
         False,
         "--structural-only",
-        help="With --schema-only, compare column presence only (ignore type changes) — "
+        help="With --schema-only, compare column presence only (ignore type changes); "
         "appropriate when one side's types are best-effort predictions (a sql: source).",
     ),
     upstream: Optional[list[str]] = typer.Option(
@@ -252,7 +252,7 @@ def main(
     file, an Iceberg snapshot id (@1042), or a Delta version (@12). A moving Iceberg
     branch/tag (@main) advances with concurrent writes, so reserve it for the
     isolated staging branch in Write-Audit-Publish. Append '^' to an Iceberg operand
-    (@^, @1042^, @main^) to reference that snapshot's parent — diff the current
+    (@^, @1042^, @main^) to reference that snapshot's parent: diff the current
     snapshot against its parent to isolate exactly what the last commit changed.
     """
     try:
@@ -391,11 +391,27 @@ def _main(
     raise typer.Exit(code=0 if empty else 1)
 
 
+def _tolerate_console_encoding() -> None:
+    """Print characters the console cannot encode as escapes instead of crashing.
+
+    A Windows console in a legacy code page (cp949, cp1252, ...) cannot encode every
+    character a help text or a cell value may hold; Python would raise UnicodeEncodeError
+    and the run would end with exit 2."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="backslashreplace")
+            except (ValueError, OSError):
+                pass
+
+
 def main_entry() -> None:
     """Console entry point. Dispatches `lake-sift web ...` to the web server and leaves
     every other invocation to the Typer diff app, so `lake-sift <left> <right>` is
     unchanged. Kept out of the Typer app itself because the web UI is an optional extra
     (`lake-sift[web]`) that must not be imported for a plain diff."""
+    _tolerate_console_encoding()
     argv = sys.argv[1:]
     if argv and argv[0] == "web":
         from lakesift.web.server import run as run_web

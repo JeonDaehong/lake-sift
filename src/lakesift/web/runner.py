@@ -110,6 +110,7 @@ def _diff_payload(result: Any, show_values: bool = False) -> tuple[str, dict, di
         "removed": [row(r) for r in _cap(result.removed, _ROW_CAP)],
         "changed_cells": [
             {"key": c.key, "column": c.column, "old": val(c.old), "new": val(c.new)}
+            | ({"note": c.note} if c.note else {})
             for c in _cap(result.changed_cells, _CELL_CAP)
         ],
         "caps": {"rows": _ROW_CAP, "cells": _CELL_CAP},

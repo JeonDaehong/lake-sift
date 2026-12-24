@@ -195,6 +195,10 @@ class PreviewResult:
     provably_removed: int = 0
     max_changed_rows: int = 0
 
+    # A key column may hold NULL in some file (its metadata does not record zero NULLs).
+    # A real diff refuses NULL keys, so no key-range proof is made then.
+    key_may_be_null: bool = False
+
     partitions_touched: list[dict[str, Any]] = field(default_factory=list)
     # Merge-on-read deletes seen. Handled (a delete file is part of a data file's
     # identity), but worth surfacing: they make shared files rarer.
@@ -271,6 +275,7 @@ class PreviewResult:
                 "provably_removed": self.provably_removed,
                 "max_changed_rows": self.max_changed_rows,
                 "pure_append": self.is_pure_append(),
+                "key_may_be_null": self.key_may_be_null,
             },
             "partitions_touched": partitions,
             "has_deletes": self.has_deletes,
@@ -318,7 +323,12 @@ def preview(left: "Source", right: "Source", *, key: Sequence[str] | None = None
     # A key column whose type differs between the sides has bounds in two different
     # domains (days vs. microseconds, say), so comparing them proves nothing.
     retyped = {c.column for c in schema_changes}
-    prunable = [k for k in key if k not in retyped]
+    # Bounds leave NULLs out, and a real diff refuses a NULL key (exit 2). Claiming "pure
+    # append" there would prove something about a diff that does not run, so the proofs
+    # need every file on both sides to record zero NULLs in each key column.
+    key_may_be_null = any(f.null_counts.get(k) != 0 for f in lfiles + rfiles for k in key)
+    proofs = bool(key) and not key_may_be_null
+    prunable = [k for k in key if k not in retyped] if proofs else []
     if prunable:
         l_matched, r_matched = _split_by_overlap(lonly, ronly, prunable)
     else:
@@ -339,14 +349,15 @@ def preview(left: "Source", right: "Source", *, key: Sequence[str] | None = None
         bytes_left=_bytes(lfiles),
         bytes_right=_bytes(rfiles),
         bytes_to_scan=_bytes(lonly) + _bytes(ronly),
-        key_pruned=bool(key),
+        key_pruned=proofs,
+        key_may_be_null=key_may_be_null,
         # Rows in files that match nothing on the other side cannot be "changed" rows.
         # Counted only over files without merge-on-read deletes, so they stay lower bounds.
-        provably_removed=_rows_at_least(l_unmatched) if key else 0,
-        provably_added=_rows_at_least(r_unmatched) if key else 0,
+        provably_removed=_rows_at_least(l_unmatched) if proofs else 0,
+        provably_added=_rows_at_least(r_unmatched) if proofs else 0,
         # A changed row needs its key on both sides, so it must live in a matched file on
         # *each* side — whichever side has fewer such rows caps the count.
-        max_changed_rows=min(_rows(l_matched), _rows(r_matched)) if key else 0,
+        max_changed_rows=min(_rows(l_matched), _rows(r_matched)) if proofs else 0,
         partitions_touched=_partitions(lonly + ronly),
         has_deletes=any(f.delete_files for f in lfiles + rfiles),
     )

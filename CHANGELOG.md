@@ -55,17 +55,48 @@ result; none removes a flag.
    (locally); keep it out of CI. Keys are still printed: if a key is personal data, use a
    surrogate key.
 
+9. **Columns of different numeric or temporal types are compared exactly.**
+   Before: DuckDB compared `BIGINT` with `DOUBLE` (and `DECIMAL` with `DOUBLE`, `HUGEINT` with
+   `UHUGEINT`) as doubles, so `2^53 + 1` equalled `2^53`: in value columns, in key joins (rows
+   paired that should not), with duplicate keys and under `--tolerance`. Now two values of
+   different types are equal only when each converts to the other's type and back unchanged.
+   *Migrate:* expect more changed cells, or added/removed rows instead of pairs, where a column
+   changed type and the values really differ.
+10. **Nanosecond timestamps with a time zone keep their nanoseconds.**
+   Before: they were read as `TIMESTAMPTZ` (microseconds), so values 1 ns apart compared equal.
+   Now they are compared as UTC `TIMESTAMP_NS`, and the schema reports that type. From remote
+   Parquet they are refused (exit 2). *Migrate:* download such files before diffing.
+11. **Nanosecond values print in full.** `TIMESTAMP_NS` and `TIME_NS` values are text in every
+   output and in `changed_cells` / `added` / `removed` (a `str` subclass, `ExactText`), since
+   Python's `datetime` and `time` stop at microseconds. Before: both sides of a 1 ns change
+   printed the same value.
+
 Also changed in this release (behavior, not format):
 
-9. **Plain value display** (fafc322): human and Markdown output print timestamps, dates, decimals
+12. **Plain value display** (fafc322): human and Markdown output print timestamps, dates, decimals
    and UUIDs as plain text (`2024-01-01 00:00:00`, `1.50`) instead of Python reprs
    (`datetime.datetime(2024, 1, 1, 0, 0)`, `Decimal('1.50')`). Strings stay quoted.
-10. **Engine memory is capped at 2GB by default and spills to disk** (548f5e8). Large diffs that
+13. **Engine memory is capped at 2GB by default and spills to disk** (548f5e8). Large diffs that
    used to hold everything in RAM (3.8 GB for 10M rows measured) now stay under the cap and may be
    ~20% slower. *Migrate:* `--memory-limit 8GB` (or `none` for DuckDB's 80%-of-RAM default) to
    trade memory for speed.
 
 ### Fixed (no change in output format)
+
+- A `TIMESTAMP` outside years 1677-2262 compared with a `TIMESTAMP_NS` column ended the diff with
+  a conversion error.
+- With DuckDB 2.x, a diff of a Parquet file with a timestamp-with-zone column failed with
+  `ResourceInUseException`.
+- With DuckDB before 1.5.x, a Parquet `TIME` with nanosecond unit was read as microseconds, so
+  values one nanosecond apart compared equal. Such a file is now refused (exit 2).
+- `--tolerance` or `--ignore-case` with a LIST, STRUCT or MAP column failed with a binder error.
+  They now apply to scalar columns only; nested columns are compared exactly.
+- Iceberg `--preview` proved a pure append for a table with a NULL key, which a real diff refuses
+  (exit 2). The key-range proofs now need every file to record zero NULLs in the key columns;
+  `--json` has `bounds.key_may_be_null`.
+- On a Windows console in a legacy code page (cp949), `--help` crashed with UnicodeEncodeError,
+  and a value the console could not encode ended a diff with exit 2. Such characters now print
+  as escapes.
 
 - Iceberg `--preview` reported "proven identical" after a column was dropped and re-added with the
   same name and type (280e4d4).
@@ -105,6 +136,12 @@ Also changed in this release (behavior, not format):
   across pages (e7e1d49).
 
 ### Added
+
+- A changed `DATE` or `TIMESTAMP` before 1582-10-15 whose values are apart by exactly the
+  Julian/Gregorian gap of that date carries a note, `possible Julian/Gregorian calendar shift`
+  (`CellChange.note`, `"note"` in `--json`). It is still reported as changed.
+- README: the comparison rules for `-0.0`, NaN, NULL, empty strings, mixed types, tolerance and
+  nested columns.
 
 - Web UI: a top navigation bar, a Grid page (one row per comparison, one column per day, hour or
   minute, each cell the latest run), a history strip per comparison on the run list and the run

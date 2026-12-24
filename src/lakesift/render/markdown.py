@@ -27,6 +27,7 @@ from lakesift.render._shared import (
     DEFAULT_MAX_ROWS,
     fmt_cell_change,
     fmt_row,
+    NULL_KEY_NOTE,
     preview_bounds,
     preview_facts,
     sampled,
@@ -83,6 +84,8 @@ def render_preview_markdown(
         lines += ["**Proof** — from key ranges", "", "| | | |", "| --- | ---: | --- |"]
         lines += [f"| {label} | {value} | {note} |" for label, value, note in bounds]
         lines.append("")
+    elif preview.key_may_be_null:
+        lines += [f"> {NULL_KEY_NOTE}", ""]
 
     if preview.has_deletes:
         lines += ["> Note: merge-on-read delete files present.", ""]
