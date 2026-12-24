@@ -39,7 +39,7 @@ from __future__ import annotations
 import datetime as _dt
 import math
 import re
-from decimal import ROUND_HALF_EVEN, Context, Decimal
+from decimal import ROUND_HALF_UP, Context, Decimal
 from fractions import Fraction
 from typing import Any
 
@@ -192,17 +192,38 @@ def _number(v: Any, t: str):
     return Fraction(int(v))
 
 
-def _to_double(v: Any, t: str) -> float:
-    """``CAST(v AS DOUBLE)``: the nearest double."""
-    if isinstance(v, float):
-        return v
+def nearest_float32(q: Fraction) -> float | None:
+    """The 32-bit float nearest to ``q`` (ties to even), as a Python float; None when out of
+    range."""
+    if q == 0:
+        return 0.0
+    sign, a = (-1, -q) if q < 0 else (1, q)
+    e = a.numerator.bit_length() - a.denominator.bit_length()
+    if Fraction(2) ** e > a:
+        e -= 1
+    e = max(e, -126)  # subnormals share the smallest exponent
+    step = Fraction(2) ** (e - 23)
+    m = a / step
+    r = math.floor(m)
+    if m - r > Fraction(1, 2) or (m - r == Fraction(1, 2) and r % 2):
+        r += 1
+    v = r * step
+    if v > (2 - Fraction(2) ** -23) * Fraction(2) ** 127:
+        return None
+    return sign * float(v)
+
+
+def to_float(v: Any, float_type: str) -> float | None:
+    """``TRY_CAST(v AS float_type)`` of an exact number: the nearest double or 32-bit float."""
+    if float_type.upper() == "FLOAT":
+        return nearest_float32(Fraction(v) if not isinstance(v, float) else Fraction(v))
     if isinstance(v, Decimal):
         return float(v)  # correctly rounded
     return float(int(v))
 
 
-def _from_double(d: float, t: str):
-    """``TRY_CAST(d AS t)`` for a finite double; None when it does not fit."""
+def from_float(d: float, t: str):
+    """``TRY_CAST(d AS t)`` for a finite float; None when it does not fit."""
     u = t.upper()
     if u in _INT_RANGE:
         lo, hi = _INT_RANGE[u]
@@ -211,7 +232,8 @@ def _from_double(d: float, t: str):
     m = DECIMAL_TYPE.fullmatch(u)
     if m:
         p, s = int(m.group(1)), int(m.group(2))
-        q = _CTX.quantize(Decimal(d), Decimal(1).scaleb(-s), rounding=ROUND_HALF_EVEN)
+        # half away from zero, as DuckDB rounds a number's exact digits into a DECIMAL
+        q = Decimal(d).quantize(Decimal(1).scaleb(-s), rounding=ROUND_HALF_UP, context=_CTX)
         return q if abs(q) < Decimal(10) ** (p - s) else None
     raise NotModelled(t)
 
@@ -259,10 +281,10 @@ def equal(a: Any, b: Any, ltype: str, rtype: str) -> bool:
         if rule == EXACT or (ka != "float" and kb != "float") or ka == kb == "float":
             return na == nb
         # one exact number, one double: the double is CAST(x AS DOUBLE) and rounds back to x
-        x, xt, d = (a, ltype, b) if kb == "float" else (b, rtype, a)
-        if _to_double(x, xt) != d:
+        x, xt, d, ft = (a, ltype, b, rtype) if kb == "float" else (b, rtype, a, ltype)
+        if to_float(x, ft) != d:
             return False
-        back = _from_double(d, xt)
+        back = from_float(d, xt)
         return back is not None and Fraction(back) == Fraction(x)
     if family(ltype) == TEMPORAL and family(rtype) == TEMPORAL:
         if _time_of_day(ltype) or _time_of_day(rtype):

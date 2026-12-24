@@ -160,7 +160,9 @@ def test_missing_column_is_different_and_types_are_reported():
     res = compare(DuckDBSide(con, "l"), DuckDBSide(con, "r"), ["id"], options=EngineOptions(buckets=1))
     assert res.verdict == DIFFERENT and res.only_left_columns == ["b"]
     plan = res.to_dict()["columns"][0]
-    assert plan["name"] == "a" and any("lower precision" in t for t in plan["notes"])
+    assert plan["name"] == "a" and any("type differs" in t for t in plan["notes"])
+    # 2**53 + 1 has no double: the cell differs, it is not rounded into "same"
+    assert [d.kind for d in res.diffs] == ["changed"]
 
 
 # -- cost: scans per side -------------------------------------------------------------------------
@@ -378,7 +380,6 @@ def test_postgres_to_postgres_native_fingerprint(pg_uri):
     with psycopg.connect(pg_uri, autocommit=True) as pc:
         pc.execute("DROP TABLE IF EXISTS mixed2")
         pc.execute("CREATE TABLE mixed2 AS SELECT * FROM mixed")
-        pc.execute("ALTER TABLE mixed2 ALTER n TYPE numeric(30,10)")  # same values, other scale
         pc.execute("UPDATE mixed2 SET f = f + 1e-12 WHERE id = 9")
         pc.execute("DELETE FROM mixed2 WHERE id = 10")
     l, r = PostgresSide(pg_uri, "mixed"), PostgresSide(pg_uri, "mixed2")
@@ -388,4 +389,14 @@ def test_postgres_to_postgres_native_fingerprint(pg_uri):
         l.close(); r.close()
     assert res.fingerprint == "native"
     assert [(d.kind, d.key) for d in res.diffs] == [("removed", ("10",)), ("changed", ("9",))]
-    assert res.fetch_mode == "all"  # the scale change makes every bucket look different; T4 decides
+    # A column whose type differs between the sides (same values, other scale) is not hashed
+    # natively: the portable fingerprint compares values.
+    with psycopg.connect(pg_uri, autocommit=True) as pc:
+        pc.execute("ALTER TABLE mixed2 ALTER n TYPE numeric(30,10)")
+    l, r = PostgresSide(pg_uri, "mixed"), PostgresSide(pg_uri, "mixed2")
+    try:
+        res = compare(l, r, ["id"], options=EngineOptions(bucket_rows=30, recheck=False))
+    finally:
+        l.close(); r.close()
+    assert res.fingerprint == "portable"
+    assert [(d.kind, d.key) for d in res.diffs] == [("removed", ("10",)), ("changed", ("9",))]

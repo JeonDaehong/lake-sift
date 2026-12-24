@@ -190,8 +190,9 @@ class _SideSQL:
 
         def canon(plan: n.ColumnPlan, fp: bool = False) -> str:
             fam = plan.left_family if left else plan.right_family
+            typ = plan.left_type if left else plan.right_type
             f = d.fp_canon if fp else d.canon
-            return f(d.quote(plan.name), fam, mode(plan))
+            return f(d.quote(plan.name), fam, mode(plan), typ)
 
         def fields(plans, fp):
             return [d.field(canon(p, fp), mode(p)) for p in plans]
@@ -204,8 +205,9 @@ class _SideSQL:
         # ... and the canonical text of the compared columns (matches the fetched rows)
         self.row_text = d.concat(fields(col_plans, False))
         self.null_key = " OR ".join(f"{d.quote(k)} IS NULL" for k in key)
-        self.int_key = (len(key_plans) == 1 and key_plans[0].left_family == n.INT
-                        and key_plans[0].right_family == n.INT)
+        # Both sides must bucket alike, so the test reads the types of both sides.
+        self.int_key = (len(key_plans) == 1 and n.fits_int64(key_plans[0].left_type)
+                        and n.fits_int64(key_plans[0].right_type))
         fam = (lambda p: p.left_family) if left else (lambda p: p.right_family)
         self.key_cols = [d.quote(k) for k in key]
         self.key_typed = [(d.quote(p.name), fam(p)) for p in key_plans]
@@ -278,9 +280,23 @@ def _plans(left: Side, right: Side, key: Sequence[str], columns: Sequence[str] |
                  (columns is None or c in columns)]
     only_right = [c for c, _ in rcols if c not in ltype and c not in excluded and
                   (columns is None or c in columns)]
-    fam_l, fam_r = left.dialect.family, right.dialect.family
-    key_plans = [n.plan_column(k, fam_l(ltype[k]), fam_r(rtype[k])) for k in key]
-    col_plans = [n.plan_column(c, fam_l(ltype[c]), fam_r(rtype[c])) for c in wanted]
+    rule_l, rule_r = left.dialect.rule_type, right.dialect.rule_type
+
+    def plan(c: str, is_key: bool) -> n.ColumnPlan:
+        lt, rt = rule_l(ltype[c]), rule_r(rtype[c])
+        try:
+            return n.plan_column(c, n.family_of(lt), n.family_of(rt), lt, rt, key=is_key)
+        except n.NormalizeError as e:
+            raise EngineError(str(e)) from None
+
+    key_plans = [plan(k, True) for k in key]
+    col_plans = [plan(c, False) for c in wanted]
+    for p in key_plans + col_plans:
+        for mode, fam, dialect in ((p.left_mode, p.left_family, left.dialect),
+                                   (p.right_mode, p.right_family, right.dialect)):
+            if mode in n.EXACT_AS_FLOAT_MODES and fam == n.DECIMAL and not dialect.exact_decimal_float:
+                raise EngineError(f"column {p.name!r}: a {dialect.name} decimal cannot be compared "
+                                  "with a float exactly; cast one side first")
     return key_plans, col_plans, only_left, only_right
 
 
@@ -420,9 +436,15 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
     t0 = time.time()
     key_plans, col_plans, only_left, only_right = _plans(left, right, key, columns, exclude)
     strategy = opt.fingerprint
+    # The native hash reads typed values, so it is used only when every compared column has
+    # the same type on both sides; a DuckDB hash() of TRUE equals that of the integer 1.
+    same_types = all(p.left_type == p.right_type for p in key_plans + col_plans)
     if strategy == "auto":
         strategy = ("native" if left.dialect.name == right.dialect.name
-                    and left.dialect.supports_native else "portable")
+                    and left.dialect.supports_native and same_types else "portable")
+    elif strategy == "native" and not (same_types and left.dialect.name == right.dialect.name):
+        raise EngineError("the native fingerprint needs the same engine and the same column "
+                          "types on both sides; use the portable one")
     lsql = _SideSQL(left, key, key_plans, col_plans, left=True, strategy=strategy)
     rsql = _SideSQL(right, key, key_plans, col_plans, left=False, strategy=strategy)
     col_names = [p.name for p in col_plans]
