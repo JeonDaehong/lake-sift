@@ -573,7 +573,7 @@ such errors, is refused up front with only the types named.
 ### Comparison rules
 
 These hold for key columns, value columns, rows of repeated keys (`--allow-duplicates`) and
-`--tolerance` alike *(main only)*:
+`--tolerance` alike *(main only)*. They are defined once, in `lakesift.rules`:
 
 - `-0.0` equals `0.0`. `NaN` equals `NaN` and nothing else. `NULL` equals `NULL`; an empty
   string is a value and does not equal `NULL`. A `NULL` key is an error (exit 2). The same
