@@ -80,6 +80,37 @@ class Dialect:
         """``x`` (finite double) printed as ``%.16e``: 17 significant digits, correctly rounded."""
         raise NotImplementedError
 
+    power_fn = "power"
+
+    def float_fp(self, col: str) -> str:
+        """Exact fingerprint text of a double for the bucket scan: ``[-]MpE`` with
+        ``|x| = M * 2^(E-52)``, M an integer, E = floor(log2|x| - 0.5); '0', 'NaN', 'Inf', '-Inf'.
+
+        Only arithmetic every engine has (ln, power, multiply by a power of two, which is exact),
+        and about 25% cheaper than ``%.16e`` on Postgres. Different doubles always give different
+        texts. Two engines whose ``ln`` differs by an ulp can give two texts for the same double
+        when log2|x| lies within ~1e-15 of k + 0.5; that only costs a drill-down, because the rows
+        that are fetched are compared on the ``%.16e`` text.
+        """
+        x = f"CAST({col} AS {self.double_type})"
+        two = f"CAST(2 AS {self.double_type})"
+        a = f"abs({x})"
+        e = f"floor(ln({a}) / ln({two}) - 0.5)"
+        et = self.to_text(f"CAST({e} AS BIGINT)")
+        body = self.to_text(f"CAST({a} * {self.power_fn}({two}, 52 - {e}) AS BIGINT)")
+        # below 2^-971 the single power of two would overflow; split it (both factors exact)
+        tiny = self.to_text(f"CAST(({a} * {self.power_fn}({two}, 600)) * {self.power_fn}({two}, -548 - {e}) AS BIGINT)")
+        mag = f"(CASE WHEN {a} < 1e-290 THEN {tiny} ELSE {body} END || 'p' || {et})"
+        return (f"(CASE WHEN {col} IS NULL THEN NULL WHEN {self.is_nan(x)} THEN 'NaN'"
+                f" WHEN {x} = {self.pos_inf()} THEN 'Inf' WHEN {x} = {self.neg_inf()} THEN '-Inf'"
+                f" WHEN {x} = 0 THEN '0' WHEN {x} < 0 THEN '-' || {mag} ELSE {mag} END)")
+
+    def fp_canon(self, col: str, family: str, mode: str) -> str:
+        """Canonical text used only inside the bucket-scan fingerprint (cheaper exact forms)."""
+        if mode == n.M_FLOAT:
+            return self.float_fp(col)
+        return self.canon(col, family, mode)
+
     # -- canonical text ----------------------------------------------------------------------
     def canon(self, col: str, family: str, mode: str) -> str:
         """SQL expression: canonical text of column expression ``col`` (NULL stays NULL)."""
@@ -115,15 +146,15 @@ class Dialect:
             return self.blob_hex(col)
         raise ValueError(f"unknown mode {mode!r}")
 
-    def field(self, canon_expr: str) -> str:
-        """Length-prefixed field; NULL becomes the bare token ``N``."""
-        return (
-            f"(CASE WHEN {canon_expr} IS NULL THEN '{n.NULL_TOKEN}' ELSE "
-            f"{self.to_text(self.octet_length(canon_expr))} || ':' || {canon_expr} END)"
-        )
+    def field(self, canon_expr: str, mode: str = n.M_TEXT) -> str:
+        """One field of :func:`normalize.field_text`. ``canon_expr`` appears exactly once, so an
+        engine without common-subexpression elimination evaluates it once."""
+        q = "''''"  # SQL literal holding one single quote
+        inner = canon_expr if mode in n.QUOTE_FREE_MODES else f"replace({canon_expr}, {q}, '{q}')"
+        return f"coalesce({q} || {inner} || {q}, '{n.NULL_TOKEN}')"
 
     def concat(self, parts: Sequence[str]) -> str:
-        return " || ".join(parts) if parts else "''"
+        return f" || '{n.FIELD_SEP}' || ".join(parts) if parts else "''"
 
 
 class DuckDBDialect(Dialect):
@@ -210,6 +241,8 @@ class DuckDBDialect(Dialect):
 
     def float_e17(self, x: str) -> str:
         return f"printf('%.16e', {x})"
+
+    power_fn = "pow"
 
 
 class PostgresDialect(Dialect):

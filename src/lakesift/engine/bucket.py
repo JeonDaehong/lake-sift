@@ -185,17 +185,25 @@ class _SideSQL:
         d = side.dialect
         self.side, self.d, self.strategy = side, d, strategy
 
-        def canon(plan: n.ColumnPlan) -> str:
+        def mode(plan: n.ColumnPlan) -> str:
+            return plan.left_mode if left else plan.right_mode
+
+        def canon(plan: n.ColumnPlan, fp: bool = False) -> str:
             fam = plan.left_family if left else plan.right_family
-            mode = plan.left_mode if left else plan.right_mode
-            return d.canon(d.quote(plan.name), fam, mode)
+            f = d.fp_canon if fp else d.canon
+            return f(d.quote(plan.name), fam, mode(plan))
+
+        def fields(plans, fp):
+            return [d.field(canon(p, fp), mode(p)) for p in plans]
 
         self.key_canon = [canon(p) for p in key_plans]
         self.col_canon = [canon(p) for p in col_plans]
-        self.key_text = d.concat([d.field(c) for c in self.key_canon])
-        self.row_text = d.concat([d.field(c) for c in self.col_canon])
+        # bucket-scan fingerprint text (exact but cheaper float form) ...
+        self.key_text = d.concat(fields(key_plans, True))
+        self.full_text = d.concat(fields(key_plans, True) + fields(col_plans, True))
+        # ... and the canonical text of the compared columns (matches the fetched rows)
+        self.row_text = d.concat(fields(col_plans, False))
         self.null_key = " OR ".join(f"{d.quote(k)} IS NULL" for k in key)
-        self.fence = " OFFSET 0" if d.name == "postgres" else ""
         self.int_key = (len(key_plans) == 1 and key_plans[0].left_family == n.INT
                         and key_plans[0].right_family == n.INT)
         fam = (lambda p: p.left_family) if left else (lambda p: p.right_family)
@@ -227,11 +235,11 @@ class _SideSQL:
                   f"{d.native_hash(self.key_typed, 2)} AS __kt, {nk} AS __nk FROM {src}")
             dk = "count(DISTINCT __kt)" if distinct_keys else "count(*)"
             return (f"SELECT __b, count(*), sum(__h), 0, {dk}, sum(__nk) FROM ({l1}) l1 GROUP BY __b")
-        # Portable: md5 of the canonical text, first 64 bits as a signed integer. The canonical
-        # text is costly, so it is computed once below a fence (measured faster than letting
-        # Postgres parallelize a plan that evaluates it twice).
-        l0 = (f"SELECT {self.bucket_expr(buckets)} AS __b, md5({self.key_text} || {self.row_text}) "
-              f"AS __rh, {self.key_text} AS __kt, {nk} AS __nk FROM {src}{self.fence}")
+        # Portable: md5 of the canonical text, first 64 bits as a signed integer. Every canonical
+        # value appears once in the row text and there is no fence, so Postgres can run the scan
+        # as a parallel aggregate (an OFFSET 0 fence kept the projection in the leader).
+        l0 = (f"SELECT {self.bucket_expr(buckets)} AS __b, md5({self.full_text}) "
+              f"AS __rh, {self.key_text} AS __kt, {nk} AS __nk FROM {src}")
         l1 = f"SELECT __b, {d.hex64('__rh')} AS __h, __kt, __nk FROM ({l0}) l0"
         dk = "count(DISTINCT __kt)" if distinct_keys else "count(*)"
         return f"SELECT __b, count(*), sum(__h), 0, {dk}, sum(__nk) FROM ({l1}) l1 GROUP BY __b"

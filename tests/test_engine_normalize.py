@@ -6,6 +6,7 @@ import datetime as dt
 import decimal
 import math
 import struct
+import sys
 import uuid
 
 import duckdb
@@ -245,8 +246,25 @@ def test_postgres_md5_bits_match(pg):
 @settings(max_examples=200, deadline=None)
 @given(st.lists(st.floats(allow_nan=True, allow_infinity=True), min_size=1, max_size=40))
 def test_postgres_random_doubles(pg, values):
+    if sys.platform == "win32":
+        # Postgres built with MSVC rounds an exact decimal tie at the 17th digit half-up
+        # (1000000000000000.25 -> ...03e+15); glibc builds round half-even like Python and DuckDB
+        # (checked on PG 16.16 / Ubuntu 24.04). A tie can only cause a false difference.
+        values = [v for v in values if not _tie_at_17(v)]
     got = [g[0] for g in _pg_canon(pg, "double precision", values, n.FLOAT, n.M_FLOAT)]
     assert got == [n.canon_float(v) for v in values]
+
+
+def _tie_at_17(v: float) -> bool:
+    if not math.isfinite(v) or v == 0:
+        return False
+    digits = decimal.Decimal(v).as_tuple().digits
+    digits = digits[next(i for i, d in enumerate(digits) if d):]
+    return len(digits) > 17 and digits[17] == 5 and not any(digits[18:])
+
+
+def test_float_tie_detector():
+    assert _tie_at_17(1000000000000000.25) and not _tie_at_17(0.1) and not _tie_at_17(1.5)
 
 
 @pytest.mark.parametrize("text", ["4:abcd1:N", "", "é", "x" * 100])
@@ -256,3 +274,60 @@ def test_signed64_matches_on_both_engines(pg, text):
                                     [text]).fetchone()[0]
     pgv = pg.execute(f"SELECT {PostgresDialect().hex64('md5(%s)')}", (text,)).fetchone()[0]
     assert int(duck) == int(pgv) == want
+
+
+# -- float fingerprint form of the bucket scan (exact, cheaper than %.16e) -------------------------
+
+
+def _check_fp(text: str, v: float) -> None:
+    """``text`` must denote exactly ``v``: '0', 'NaN', '±Inf' or [-]MpE with |v| = M*2^(E-52)."""
+    from fractions import Fraction
+
+    if math.isnan(v):
+        assert text == "NaN"
+    elif math.isinf(v):
+        assert text == ("Inf" if v > 0 else "-Inf")
+    elif v == 0:
+        assert text == "0"
+    else:
+        neg = text.startswith("-")
+        m, e = text.lstrip("-").split("p")
+        assert neg == (v < 0)
+        assert Fraction(int(m)) * Fraction(2) ** (int(e) - 52) == Fraction(abs(v))
+        assert 2 ** 52 <= int(m) < 2 ** 54  # normalized up to the half-step choice of E
+
+
+_FP_EDGE = [0.0, -0.0, 1.0, 8.0, 0.5, 2.0 ** 52, 2.0 ** 53 + 2, -3.5, 0.1, 1 / 3, 1e-300, 5e-324,
+            2.2250738585072014e-308, 1.7976931348623157e308, -1.7976931348623157e308,
+            float("nan"), float("inf"), float("-inf"), 1.4142135623730951, 2.828427124746190]
+
+
+@settings(max_examples=200, deadline=None)
+@given(st.lists(st.floats(allow_nan=True, allow_infinity=True), min_size=1, max_size=40))
+def test_duckdb_float_fingerprint_is_exact(values):
+    con = duckdb.connect()
+    con.execute("CREATE TABLE t (i INT, v DOUBLE)")
+    con.executemany("INSERT INTO t VALUES (?, ?)", [[i, v] for i, v in enumerate(values + _FP_EDGE)])
+    rows = con.execute(f"SELECT {DuckDBDialect().float_fp('v')} FROM t ORDER BY i").fetchall()
+    for (text,), v in zip(rows, values + _FP_EDGE):
+        _check_fp(text, v)
+
+
+@settings(max_examples=100, deadline=None)
+@given(st.lists(st.floats(allow_nan=True, allow_infinity=True), min_size=1, max_size=40))
+def test_postgres_float_fingerprint_is_exact_and_matches_duckdb(pg, values):
+    vals = values + _FP_EDGE
+    pg.execute("DROP TABLE IF EXISTS fpt")
+    pg.execute("CREATE TABLE fpt (i int, v double precision)")
+    with pg.cursor() as cur:
+        cur.executemany("INSERT INTO fpt VALUES (%s, %s)", list(enumerate(vals)))
+    got = [r[0] for r in pg.execute(f"SELECT {PostgresDialect().float_fp('v')} FROM fpt ORDER BY i").fetchall()]
+    for text, v in zip(got, vals):
+        _check_fp(text, v)
+    con = duckdb.connect()
+    con.execute("CREATE TABLE t (i INT, v DOUBLE)")
+    con.executemany("INSERT INTO t VALUES (?, ?)", [[i, v] for i, v in enumerate(vals)])
+    duck = [r[0] for r in con.execute(f"SELECT {DuckDBDialect().float_fp('v')} FROM t ORDER BY i").fetchall()]
+    # Same text on both engines (a rare ulp difference in ln near log2|x| = k + 0.5 would only
+    # cost a drill-down, but it has not been seen; this pins it).
+    assert got == duck

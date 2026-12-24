@@ -1,9 +1,9 @@
 """The cross-engine value normalization spec and its Python reference implementation.
 
-Every compared value becomes a *canonical text* chosen by a comparison *mode*. A row is the
-concatenation of length-prefixed fields, and NULL is the bare token ``N`` (no length prefix). So a
-separator inside a value, the string ``'<null>'``, an empty string and NULL can never be confused
-with each other.
+Every compared value becomes a *canonical text* chosen by a comparison *mode*. A row is its
+fields joined with ``,``: each field is the canonical text in single quotes with quotes doubled,
+and NULL is the bare token ``N``. So a separator inside a value, the string ``'<null>'``, an empty
+string and NULL can never be confused with each other.
 
 The SQL generators in :mod:`lakesift.engine.dialects` must produce byte-identical text. The
 conformance tests check this against the functions below, which are the single source of truth.
@@ -73,6 +73,9 @@ _OWN_MODE = {
 }
 
 NULL_TOKEN = "N"
+FIELD_SEP = ","
+# canonical texts of these modes never contain a quote, so SQL may skip escaping them
+QUOTE_FREE_MODES = frozenset({M_EXACT, M_FLOAT, M_BOOL, M_DATE, M_TS_US, M_TS_NS, M_UUID, M_BLOB})
 _EPOCH_DATE = _dt.date(1970, 1, 1)
 _EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
 
@@ -222,14 +225,23 @@ def canonical_text(v: Any, mode: str) -> str | None:
 
 
 def field_text(canonical: str | None) -> str:
-    """One length-prefixed field; the length is in UTF-8 bytes."""
+    """One field: the canonical text in single quotes with quotes doubled; NULL is ``N``.
+
+    Fields are joined with ``,`` (:func:`fields_text`). This is a prefix code (a quoted field
+    ends at the first quote not followed by another), so no two rows share a text, and unlike a
+    length prefix each canonical value appears once in the SQL that builds it.
+    """
     if canonical is None:
         return NULL_TOKEN
-    return f"{len(canonical.encode('utf-8'))}:{canonical}"
+    return "'" + canonical.replace("'", "''") + "'"
+
+
+def fields_text(canonicals: Sequence[str | None]) -> str:
+    return FIELD_SEP.join(field_text(c) for c in canonicals)
 
 
 def row_text(values: Sequence[Any], modes: Sequence[str]) -> str:
-    return "".join(field_text(canonical_text(v, m)) for v, m in zip(values, modes))
+    return fields_text([canonical_text(v, m) for v, m in zip(values, modes)])
 
 
 def md5_hex(text: str) -> str:
