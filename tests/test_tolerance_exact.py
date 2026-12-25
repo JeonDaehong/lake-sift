@@ -22,6 +22,7 @@ rule stays: DECIMAL(38,18) 123.45 differs from the double 123.45 (0.1000...0028 
 
 from __future__ import annotations
 
+import decimal
 import math
 import os
 import random
@@ -91,6 +92,19 @@ def _rand_exact(rng: random.Random, t: str):
     return Decimal(units).scaleb(-scale)
 
 
+def _scaled(x0, factor: float, t: str):
+    """x0 times about ``factor``, still of type ``t``."""
+    scale = rules.decimal_scale(t)
+    if scale is None:
+        hi = 2**64 - 1 if t.startswith("U") else 2**63 - 1
+        return max(-hi - 1 if not t.startswith("U") else 0, min(hi, int(x0 * factor)))
+    precision = int(t[t.index("(") + 1:t.index(",")])
+    top = Decimal(10) ** (precision - scale) - Decimal(1).scaleb(-scale)
+    ctx = decimal.Context(prec=100)
+    v = ctx.multiply(x0, Decimal(repr(factor))).quantize(Decimal(1).scaleb(-scale), context=ctx)
+    return max(-top, min(top, v))
+
+
 def _float_near(rng: random.Random, x, tol: float, ft: str) -> float:
     to_f = f32 if ft == "FLOAT" else float
     tol_q = Fraction(Decimal(repr(tol)))
@@ -123,6 +137,25 @@ def _fits(x, f, xt, tol) -> bool:
     return s <= 36 and abs(Fraction(x)) < top and (not math.isfinite(f) or abs(Fraction(f)) < top)
 
 
+def _mismatches(con, xt, ft, tol, rows) -> list:
+    """Rows (x, f) where the SQL predicate disagrees with fractions, both ways round."""
+    bad = []
+    for lt, rt, swap in ((xt, ft, False), (ft, xt, True)):
+        if not rows:
+            continue
+        pred = _diff_pred("v", lt, tolerance=tol, ignore_case=False, rtype=rt)
+        pairs = [(f, x) if swap else (x, f) for x, f in rows]
+        body = " UNION ALL ".join(
+            f"SELECT {i} AS i, {_literal(lv, lt)} AS lv, {_literal(rv, rt)} AS rv"
+            for i, (lv, rv) in enumerate(pairs))
+        pred = pred.replace('l."v"', "t.lv").replace('r."v"', "t.rv")
+        got = dict(con.execute(f"SELECT i, {pred} FROM ({body}) t").fetchall())
+        for i, (x, f) in enumerate(rows):
+            if got[i] != _expected(x, xt, f, ft, tol):
+                bad.append((lt, rt, tol, str(pairs[i][0]), repr(pairs[i][1]), got[i]))
+    return bad
+
+
 @pytest.mark.parametrize("seed", range(SEEDS))
 def test_tolerance_matches_fractions(seed):
     rng = random.Random(seed)
@@ -138,20 +171,39 @@ def test_tolerance_matches_fractions(seed):
                                 rng.choice([math.nan, math.inf, -0.0])])
                 if _fits(x, f, xt, tol):
                     rows.append((x, f))
-            for lt, rt, swap in ((xt, ft, False), (ft, xt, True)):
-                if not rows:
-                    continue
-                pred = _diff_pred("v", lt, tolerance=tol, ignore_case=False, rtype=rt)
-                pairs = [(f, x) if swap else (x, f) for x, f in rows]
-                body = " UNION ALL ".join(
-                    f"SELECT {i} AS i, {_literal(lv, lt)} AS lv, {_literal(rv, rt)} AS rv"
-                    for i, (lv, rv) in enumerate(pairs))
-                pred = pred.replace('l."v"', "t.lv").replace('r."v"', "t.rv")
-                got = dict(con.execute(f"SELECT i, {pred} FROM ({body}) t").fetchall())
-                for i, (x, f) in enumerate(rows):
-                    if got[i] != _expected(x, xt, f, ft, tol):
-                        bad.append((lt, rt, tol, str(pairs[i][0]), repr(pairs[i][1]), got[i]))
+            bad += _mismatches(con, xt, ft, tol, rows)
     assert bad == []
+
+
+@pytest.mark.parametrize("seed", range(SEEDS))
+def test_tolerance_boundary_matches_fractions(seed):
+    """Right at the boundary, where the double screen hands rows to the exact path: a
+    tolerance close to the rounding of x itself (2^-30 .. 2^-56 of |x|), and f a few floats
+    either side of x +- tol."""
+    rng = random.Random(1000 + seed)
+    con = duckdb.connect()
+    bad, outcomes = [], set()
+    for xt in EXACT_TYPES:
+        for ft in FLOAT_TYPES:
+            for _ in range(3):
+                x0 = _rand_exact(rng, xt)
+                if x0 == 0:
+                    continue
+                k = rng.randint(30, 56) if ft == "DOUBLE" else rng.randint(10, 27)
+                tol = float(f"{float(abs(Fraction(x0))) * 2.0**-k:.{rng.randint(1, 6)}g}")
+                to_f = f32 if ft == "FLOAT" else float
+                rows = []
+                for _ in range(30):
+                    x = _scaled(x0, rng.uniform(0.5, 2), xt)
+                    f = to_f(float(Fraction(x) + rng.choice([1, -1]) * Fraction(Decimal(repr(tol)))))
+                    for _ in range(rng.randint(0, 4)):
+                        f = to_f(math.nextafter(f, rng.choice([math.inf, -math.inf])))
+                    if _fits(x, f, xt, tol):
+                        rows.append((x, f))
+                        outcomes.add(_expected(x, xt, f, ft, tol))
+                bad += _mismatches(con, xt, ft, tol, rows)
+    assert bad == []
+    assert outcomes == {True, False}
 
 
 @pytest.mark.parametrize("x, xt", [(2**127 - 1, "HUGEINT"), (Decimal("1.5"), "DECIMAL(38,37)")])
