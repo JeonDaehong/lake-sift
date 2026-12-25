@@ -12,7 +12,7 @@ import re
 from typing import Sequence
 
 from lakesift import rules
-from lakesift._sql import exact_to_float, float_to_exact
+from lakesift._sql import exact_round_trips, exact_to_float
 
 from . import normalize as n
 
@@ -280,9 +280,7 @@ class DuckDBDialect(Dialect):
         return exact_to_float(col, float_type)  # the SQL engine's conversion
 
     def exact_float_ok(self, col: str, type_name: str, float_type: str) -> str:
-        back = float_to_exact(self.nearest_float(col, float_type), type_name,
-                              rules.decimal_scale(type_name) is not None)
-        return f"{back} = {col}"
+        return exact_round_trips(col, type_name, rules.decimal_scale(type_name) or 0, float_type)
 
     power_fn = "pow"
 

@@ -39,7 +39,13 @@ from typing import TYPE_CHECKING, Any, Iterator, Sequence
 import duckdb
 
 from lakesift import rules
-from lakesift._sql import exact_to_float, float_to_exact
+from lakesift._sql import (
+    exact_equals_float,
+    exact_float_close,
+    exact_float_within,
+    exact_to_float,
+    float_to_exact,
+)
 from lakesift._sql import quote_identifier as _q
 from lakesift.result import CellChange, DiffResult, ExactText, SchemaChange, calendar_note
 
@@ -185,12 +191,34 @@ def _same(a: str, b: str, ta: str, tb: str) -> str:
     rule = rules.value_rule(ta, tb)
     if rule == rules.EXACT:
         return f"{a} IS NOT DISTINCT FROM {b}"
+    mixed = _exact_and_float(a, ta, b, tb)
+    if rule == rules.ROUND_TRIP and mixed:
+        x, xt, f, ft = mixed
+        return exact_equals_float(x, xt, _scale(xt), f, ft)
     if rule == rules.ROUND_TRIP:
         return (
             f"({_try_cast(a, ta, tb)} IS NOT DISTINCT FROM {b} "
             f"AND {_try_cast(b, tb, ta)} IS NOT DISTINCT FROM {a})"
         )
     return f"{_as_text(a)} IS NOT DISTINCT FROM {_as_text(b)}"
+
+
+_EXACT_KINDS = ("int64", "int128", "decimal")
+
+
+def _scale(t: str) -> int:
+    return rules.decimal_scale(t) or 0
+
+
+def _exact_and_float(a: str, ta: str, b: str, tb: str):
+    """(exact expr, its type, float expr, its type) when one side is an integer or decimal and
+    the other a float, else None."""
+    ka, kb = _num_kind(ta), _num_kind(tb)
+    if ka in _EXACT_KINDS and kb == "float":
+        return a, ta, b, tb
+    if kb in _EXACT_KINDS and ka == "float":
+        return b, tb, a, ta
+    return None
 
 
 # TIMESTAMP_NS holds int64 nanoseconds since the epoch; these are the first and last
@@ -211,7 +239,7 @@ def _try_cast(expr: str, src: str, dst: str) -> str:
     if ks in ("int64", "int128", "decimal") and kd == "float":
         return exact_to_float(expr, dst)
     if ks == "float" and kd in ("int64", "int128", "decimal"):
-        return float_to_exact(expr, dst, kd == "decimal")
+        return float_to_exact(expr, dst, _scale(dst))
     if dst.upper() == "TIMESTAMP_NS" and src.upper().startswith("TIMESTAMP"):
         return (
             f"CASE WHEN CAST({expr} AS TIMESTAMP) BETWEEN TIMESTAMP '{_NS_FIRST_US}' "
@@ -224,10 +252,14 @@ def _within(a: str, b: str, ta: str, tb: str, tol: float) -> str:
     """SQL that is TRUE when non-NULL numbers `a` and `b` differ by at most `tol`, FALSE
     otherwise (never NULL, never an error).
 
-    Integers and decimals are subtracted exactly. When a float takes part, the difference
-    is a double, and an integer or decimal that does not convert to a double and back
-    unchanged is never within tolerance (only exactly equal), so a lost digit cannot hide
-    inside the tolerance.
+    Every value is taken exactly, as stored, and `tol` as the decimal it is written as
+    (`repr`). Integers and decimals are subtracted exactly; an integer or decimal against a
+    float is decided exactly from the float's printed digits (`exact_float_within`). Two
+    floats are subtracted as doubles: both are exact, and the subtraction is exact when they
+    are within a factor 2 of each other (any difference that could be within tolerance of
+    values above 2 * tol), else rounded by half a unit of the difference; `tol` is then the
+    double nearest to it. So only a difference within about 1e-16 (relative) of `tol` can go
+    either way, and no digit is lost.
     """
     ka, kb = _num_kind(ta), _num_kind(tb)
     if ka == kb == "int64":
@@ -259,6 +291,11 @@ def _within(a: str, b: str, ta: str, tb: str, tol: float) -> str:
             f"WHEN ({x} >= 0) = ({y} >= 0) THEN abs({x} - {y}) <= {lim} "
             f"ELSE abs({x}) <= {lim} - abs({y}) END, FALSE)"
         )
+
+    mixed = _exact_and_float(a, ta, b, tb)
+    if mixed:
+        x, xt, f, _ = mixed
+        return exact_float_within(x, _scale(xt), f, Decimal(repr(float(tol))))
 
     def as_double(expr: str, kind: str | None, t: str) -> str:
         return f"CAST({expr} AS DOUBLE)" if kind == "float" else _try_cast(expr, t, "DOUBLE")
@@ -308,6 +345,11 @@ def _diff_pred(
         # different = NOT (identical — NULL==NULL, NaN==NaN, inf==inf — or both finite and
         # within tol). The finiteness guard matters: arithmetic on NaN/inf yields NaN, and
         # a NaN must never be "within tolerance" of a number.
+        mixed = _exact_and_float(lc, ltype, rc, rtype)
+        if mixed:
+            x, xt, f, ft = mixed
+            tol = Decimal(repr(float(tolerance)))
+            return f"({exact_float_close(x, xt, _scale(xt), f, ft, tol)}) IS NOT TRUE"
         within = _within(lc, rc, ltype, rtype, float(tolerance))
         # IS NOT TRUE: anything but a definite "equal" is a difference, so a NULL can
         # never drop a row from the WHERE clause.
