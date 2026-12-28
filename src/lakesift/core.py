@@ -592,6 +592,39 @@ def schema_diff(left: "Source", right: "Source", *, compare_types: bool = True) 
 
 ENGINES = ("sql", "bucket")
 
+
+def _stamp(src: "Source") -> dict:
+    """The source's version (`version_stamp()`), or why it has none to check."""
+    fn = getattr(src, "version_stamp", None)
+    if fn is None:
+        return {"kind": type(src).__name__, "checked_by": None,
+                "why": "this source gives no version to check"}
+    try:
+        return fn()
+    except Exception as e:
+        return {"kind": type(src).__name__, "checked_by": None,
+                "why": f"cannot read its version ({type(e).__name__})"}
+
+
+def _check_inputs(before: dict, sources: dict) -> dict:
+    """Compare each side's version now with the one taken before the comparison.
+
+    ``status``: "changed" when a side's version moved (the result may mix two versions; an
+    error), "unchecked" when a side could not be checked, else "unchanged". Each side says how
+    it was checked (``checked_by``) and whether it was read once or by every query."""
+    out: dict[str, Any] = {}
+    for side, src in sources.items():
+        b = before[side]
+        info = {k: v for k, v in b.items() if k not in ("files",)}
+        if b.get("checked_by") is None:
+            info["unchanged"] = None
+        else:
+            info["unchanged"] = _stamp(src) == b
+        out[side] = info
+    states = [out[s]["unchanged"] for s in out]
+    status = "changed" if False in states else "unchecked" if None in states else "unchanged"
+    return {"status": status, **out}
+
 # Above this share of differing buckets every row is compared anyway (a scattered change
 # touches nearly every bucket, and filtering by bucket then only adds work).
 _BUCKET_ALL_RATIO = 0.3
@@ -691,6 +724,10 @@ def diff(
     # columns are never read. Side effect: added/removed rows then show only those columns
     # (schema-change detection is still based on the full schema).
     projection_active = columns_filter is not None or bool(exclude_set)
+
+    # Before anything is read: what each side's version is, to tell afterwards whether an
+    # input changed during the comparison (DiffResult.check_inputs).
+    stamps = {"left": _stamp(left), "right": _stamp(right)}
 
     con = connect(memory_limit)  # in-memory; on success DiffResult takes ownership.
     try:
@@ -855,6 +892,7 @@ def diff(
             },
             resource=con,
             engine=engine_info,
+            input_check=lambda: _check_inputs(stamps, {"left": left, "right": right}),
         )
     except BaseException:
         # Failure before returning the result -> we close the connection (on success DiffResult owns it).
