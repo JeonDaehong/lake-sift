@@ -141,6 +141,54 @@ def test_delta_version_is_fixed_at_the_first_load(tmp_path):
     assert src.version_stamp()["version"] == 0
 
 
+def test_delta_column_mapping_goes_through_the_query_engine(tmp_path, monkeypatch):
+    """Column mapping turned on by the table property alone (reader version 2, no feature
+    list) is still read through delta-rs's engine, which maps physical names to column names."""
+    pytest.importorskip("deltalake")
+    from deltalake import QueryBuilder, write_deltalake  # noqa: F401
+
+    from lakesift import DeltaSource
+
+    path = str(tmp_path / "t")
+    write_deltalake(path, pa.table({"id": pa.array([1, 2], pa.int64()), "v": ["a", None]}),
+                    configuration={"delta.columnMapping.mode": "name"})
+    src = DeltaSource(path)
+    assert src._needs_engine(src._load()) == ["columnMapping"]
+    used = []
+    real = DeltaSource._engine_reader
+    monkeypatch.setattr(DeltaSource, "_engine_reader",
+                        lambda self, *a: used.append(a[-1]) or real(self, *a))
+    rel = src.to_relation(duckdb.connect())
+    assert used == [["columnMapping"]]
+    assert rel.columns == ["id", "v"]
+    assert sorted(rel.fetchall(), key=repr) == [(1, "a"), (2, None)]
+    assert [str(t) for t in rel.types] == ["BIGINT", "VARCHAR"]
+
+
+def test_delta_engine_failure_is_an_error(tmp_path, monkeypatch):
+    pytest.importorskip("deltalake")
+    import deltalake
+    from deltalake import write_deltalake
+
+    from lakesift import DeltaSource
+    from lakesift.core import DiffError
+
+    path = str(tmp_path / "t")
+    write_deltalake(path, pa.table({"id": pa.array([1], pa.int64())}),
+                    configuration={"delta.columnMapping.mode": "name"})
+
+    class Refuses:
+        def register(self, *a):
+            return self
+
+        def execute(self, sql):
+            raise RuntimeError("Unsupported table features required: [typeWidening]")
+
+    monkeypatch.setattr(deltalake, "QueryBuilder", Refuses)
+    with pytest.raises(DiffError, match="cannot read this Delta table exactly"):
+        DeltaSource(path).to_relation(duckdb.connect())
+
+
 # --- Iceberg -----------------------------------------------------------------------------------
 
 
@@ -228,12 +276,15 @@ def test_iceberg_equality_deletes_are_an_error(tmp_path, monkeypatch):
     tbl = cat.create_table("ns.t", schema=pa.schema([("id", pa.int64())]))
     tbl.append(pa.table({"id": pa.array([1], pa.int64())}))
 
-    def refuse(self, *a, **k):
-        raise NotImplementedError("PyIceberg does not yet support equality deletes: x.parquet")
+    # what PyIceberg raises while planning a scan that meets an equality delete file
+    for exc in (ValueError("PyIceberg does not yet support equality deletes: https://..."),
+                NotImplementedError("PyIceberg does not yet support equality deletes: x.parquet")):
+        def refuse(self, *a, exc=exc, **k):
+            raise exc
 
-    monkeypatch.setattr(DataScan, "to_arrow_batch_reader", refuse)
-    with pytest.raises(DiffError, match="equality delete"):
-        IcebergSource(tbl).to_relation(duckdb.connect())
+        monkeypatch.setattr(DataScan, "plan_files", refuse)
+        with pytest.raises(DiffError, match="equality delete"):
+            IcebergSource(tbl).to_relation(duckdb.connect())
 
 
 # --- inputs that change during the comparison --------------------------------------------------

@@ -39,6 +39,33 @@ if TYPE_CHECKING:
     from pyiceberg.table import Table
 
 
+def _file_by_file(scan: Any) -> Any:
+    """A reader that reads the scan's data files one after another, each with its own delete
+    files applied. PyIceberg's `to_arrow_batch_reader` reads every file at once in a thread
+    pool and keeps each whole, so it holds about the whole table in memory; this holds one
+    file. Planning happens here, so an equality delete file raises as it does there.
+
+    Returns None when this PyIceberg does not have the pieces used here."""
+    try:
+        import pyarrow as pa
+        from pyiceberg.io.pyarrow import ArrowScan, schema_to_pyarrow
+
+        projected = scan.projection()
+        target = schema_to_pyarrow(projected)
+        arrow_scan = ArrowScan(scan.table_metadata, scan.io, projected, scan.row_filter,
+                               scan.case_sensitive, scan.limit)
+        to_batches = arrow_scan.to_record_batches
+    except (ImportError, AttributeError, TypeError):
+        return None
+    tasks = list(scan.plan_files())
+
+    def batches():
+        for task in tasks:
+            yield from to_batches([task])
+
+    return pa.RecordBatchReader.from_batches(target, batches()).cast(target)
+
+
 class IcebergSource:
     """Reads a PyIceberg `Table` into a DuckDB relation.
 
@@ -199,8 +226,11 @@ class IcebergSource:
         fields = tuple(columns) if columns is not None else self.selected_fields
         scan = self._scan(fields)
         try:
-            if hasattr(scan, "to_arrow_batch_reader"):
-                return load_reader(con, scan.to_arrow_batch_reader())
+            reader = _file_by_file(scan)
+            if reader is None and hasattr(scan, "to_arrow_batch_reader"):
+                reader = scan.to_arrow_batch_reader()
+            if reader is not None:
+                return load_reader(con, reader)
             return con.from_arrow(exact_table(scan.to_arrow()))  # PyIceberg before 0.7
         except (NotImplementedError, ValueError) as e:
             if "equality delete" in str(e).lower():

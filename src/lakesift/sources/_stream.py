@@ -25,7 +25,7 @@ the rows of one read of one snapshot.
 from __future__ import annotations
 
 import itertools
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 import pyarrow as pa
 
@@ -46,11 +46,14 @@ def _cast(batches: Iterator[pa.RecordBatch], target: pa.Schema) -> Iterator[pa.R
         yield from pa.Table.from_batches([b]).cast(target).to_batches()
 
 
-def load_reader(con: "duckdb.DuckDBPyConnection", reader: pa.RecordBatchReader) -> "duckdb.DuckDBPyRelation":
+def load_reader(con: "duckdb.DuckDBPyConnection", reader: Any) -> "duckdb.DuckDBPyRelation":
     """Copy every batch of ``reader`` into a new DuckDB table and return it as a relation.
 
-    Nanosecond timestamps with a zone are cast batch by batch, as `exact_table` does for a
-    whole table."""
+    ``reader`` is a pyarrow RecordBatchReader or any Arrow stream (such as the arro3 reader
+    delta-rs returns). Nanosecond timestamps with a zone are cast batch by batch, as
+    `exact_table` does for a whole table."""
+    if not isinstance(reader, pa.RecordBatchReader):
+        reader = pa.RecordBatchReader.from_stream(reader)
     target = exact_schema(reader.schema)
     if target is not reader.schema:
         reader = pa.RecordBatchReader.from_batches(target, _cast(reader, target))

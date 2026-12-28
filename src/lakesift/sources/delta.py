@@ -89,8 +89,13 @@ class DeltaSource:
         return dt
 
     def _needs_engine(self, dt: "DeltaTable") -> list[str]:
-        """Reader features the pyarrow dataset cannot apply."""
-        features = getattr(dt.protocol(), "reader_features", None) or []
+        """Reader features the pyarrow dataset cannot apply. Column mapping is also turned on
+        by a table property alone (reader version 2, no feature list), so that is checked too:
+        read as a plain dataset, a mapped column would come back under its physical name."""
+        features = list(getattr(dt.protocol(), "reader_features", None) or [])
+        mode = (dt.metadata().configuration or {}).get("delta.columnMapping.mode", "none")
+        if mode and mode.lower() != "none" and "columnMapping" not in features:
+            features.append("columnMapping")
         return [f for f in ("deletionVectors", "columnMapping") if f in features]
 
     def version_stamp(self) -> dict:
@@ -116,7 +121,11 @@ class DeltaSource:
         from pyarrow.parquet import filters_to_expression
 
         flt = filters_to_expression(self.filters) if isinstance(self.filters, list) else self.filters
-        reader = dt.to_pyarrow_dataset().scanner(columns=cols, filter=flt).to_reader()
+        # One file and a few batches ahead: pyarrow's default read-ahead holds many batches of
+        # several files at once, which costs more memory than the DuckDB side.
+        reader = dt.to_pyarrow_dataset().scanner(
+            columns=cols, filter=flt, fragment_readahead=1, batch_readahead=2
+        ).to_reader()
         return load_reader(con, reader)
 
     def _engine_reader(self, dt: "DeltaTable", cols: list[str] | None, features: list[str]):
@@ -134,7 +143,10 @@ class DeltaSource:
                 f"filters are not supported for a Delta table that needs {', '.join(features)}."
             )
         proj = "*" if cols is None else ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
-        return QueryBuilder().register("t", dt).execute(f"SELECT {proj} FROM t")
+        try:
+            return QueryBuilder().register("t", dt).execute(f"SELECT {proj} FROM t")
+        except Exception as e:  # e.g. a reader feature delta-rs does not support yet
+            raise DiffError(f"deltalake cannot read this Delta table exactly: {e}") from e
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"DeltaSource({self.table!r})"
