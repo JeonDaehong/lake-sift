@@ -604,7 +604,7 @@ lake-sift records each input's version before reading and checks it again after 
 
 | Input | Read | Checked by |
 |---|---|---|
-| local Parquet | by every query | size and modification time of each file |
+| local Parquet (file, glob, directory) | by every query | size and modification time of each file DuckDB reads |
 | remote Parquet (`s3://`, `https://`, ...) | once, into DuckDB | size and last-modified time of each file, to the second; an ETag is not read |
 | Iceberg | once | the snapshot id of the loaded metadata |
 | Delta | once | the table version loaded first |
@@ -612,7 +612,7 @@ lake-sift records each input's version before reading and checks it again after 
 A changed input is an error (exit 2), also after `--json` has been written; the JSON ends with
 an `"inputs"` field (`"status": "unchanged" | "changed" | "unchecked"`, and per side how it was
 checked), so a reader of the JSON alone can tell. An input that could not be checked (a server
-that does not report size and time, a source without a version) is named on stderr and has
+that does not report size and time, a check that failed, a source without a version) is named on stderr and has
 `"unchecked"` in the JSON. The check of a remote file can miss a rewrite of the same size within
 the same second; since it is read once, the comparison still sees one version of it. In Python,
 `diff()` does not raise: call `result.check_inputs()` after reading the result.

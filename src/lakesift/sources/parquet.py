@@ -157,9 +157,8 @@ class ParquetSource:
             return {"kind": "parquet", "read": "once",
                     "checked_by": "size and last-modified time (whole seconds)",
                     "files": [[f, int(n), m] for f, n, m in rows]}
-        files = sorted(glob.glob(self.path, recursive=True)) if glob.has_magic(self.path) else [self.path]
         out = []
-        for f in files:
+        for f in self._local_files():
             try:
                 st = os.stat(f)
                 out.append([f, st.st_size, st.st_mtime_ns])
@@ -167,6 +166,22 @@ class ParquetSource:
                 out.append([f, None, None])
         return {"kind": "parquet", "read": "per query",
                 "checked_by": "size and modification time", "files": out}
+
+    def _local_files(self) -> list[str]:
+        """The local files `read_parquet` reads for this path, as DuckDB lists them: Python's
+        glob skips names that start with a dot, and a directory's own time does not move when a
+        file in it is rewritten. Empty when they cannot be listed."""
+        import duckdb
+
+        sql = ("SELECT file_name FROM parquet_file_metadata(?)" if os.path.isdir(self.path)
+               else "SELECT file FROM glob(?)")
+        con = duckdb.connect()
+        try:
+            return sorted(r[0] for r in con.execute(sql, [self.path]).fetchall())
+        except Exception:
+            return []
+        finally:
+            con.close()
 
     def _refuse_truncated_time(
         self, con: "duckdb.DuckDBPyConnection", rel: "duckdb.DuckDBPyRelation"

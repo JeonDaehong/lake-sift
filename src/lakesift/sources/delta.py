@@ -100,7 +100,8 @@ class DeltaSource:
 
     def version_stamp(self) -> dict:
         """What pins the rows this source reads: the table version."""
-        return {"kind": "delta", "version": self._load().version(), "read": "once"}
+        return {"kind": "delta", "version": self._load().version(), "read": "once",
+                "checked_by": "table version, fixed when first loaded"}
 
     def arrow_schema(self) -> Any:
         """Return the table schema as an Arrow schema without reading data (metadata)."""

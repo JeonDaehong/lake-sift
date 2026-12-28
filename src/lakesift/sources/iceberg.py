@@ -244,7 +244,7 @@ class IcebergSource:
         """What pins the rows this source reads: the snapshot of the loaded table metadata."""
         snap = self._resolved_snapshot()
         return {"kind": "iceberg", "snapshot_id": getattr(snap, "snapshot_id", None),
-                "read": "once"}
+                "read": "once", "checked_by": "snapshot id of the loaded metadata"}
 
     def data_files(self) -> list[DataFileStats]:
         """Describe the scanned snapshot's data files from the manifests — no data read.

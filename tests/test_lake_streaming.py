@@ -337,6 +337,77 @@ def test_a_source_without_a_version_is_reported_unchecked(tmp_path):
     assert got["left"]["why"]
 
 
+@pytest.mark.parametrize("where", ["dir", "glob", "url"])
+def test_every_local_file_read_is_checked(tmp_path, where):
+    """The files checked are the files DuckDB reads: those in a directory, a name that starts
+    with a dot under a glob, a file:// path. Rewriting one must not pass as unchanged."""
+    d = tmp_path / "in"
+    d.mkdir()
+    _parquet(d / "a.parquet", {"id": [1], "v": [1]})
+    _parquet(d / ".b.parquet", {"id": [2], "v": [2]})
+    path = {"dir": str(d), "glob": str(d / "*.parquet"),
+            "url": ("file://" if d.as_posix().startswith("/") else "file:///")
+            + d.as_posix() + "/.b.parquet"}[where]
+    try:
+        duckdb.connect().execute("SELECT * FROM read_parquet(?)", [path]).fetchall()
+    except Exception:
+        pytest.skip("this DuckDB does not read such a path")
+    with diff(ParquetSource(path), ParquetSource(path), key=["id"]) as r:
+        assert r.check_inputs()["status"] == "unchanged"
+        _parquet(d / ".b.parquet", {"id": [2, 3], "v": [2, 3]})
+        assert r.check_inputs()["status"] == "changed"
+        (d / ".b.parquet").unlink()
+        assert r.check_inputs()["status"] == "changed"
+
+
+@pytest.mark.parametrize("kind", ["delta", "iceberg"])
+def test_a_lake_table_is_checked_by_its_version(tmp_path, kind):
+    """The version read is fixed at the first load, so a commit made meanwhile is not seen and
+    the input counts as checked, not as "unchecked"."""
+    rows = pa.table({"id": pa.array([1, 2], pa.int64()), "v": pa.array([1, 2], pa.int64())})
+    if kind == "delta":
+        deltalake = pytest.importorskip("deltalake")
+        path = str(tmp_path / "t")
+        deltalake.write_deltalake(path, rows)
+        from lakesift import DeltaSource
+
+        src = DeltaSource(path)
+
+        def commit():
+            deltalake.write_deltalake(path, rows, mode="append")
+    else:
+        pytest.importorskip("pyiceberg")
+        from lakesift import IcebergSource
+
+        cat = _catalog(tmp_path)
+        cat.create_table("ns.t", schema=rows.schema).append(rows)
+        src = IcebergSource(cat.load_table("ns.t"))
+
+        def commit():
+            cat.load_table("ns.t").append(rows)
+    with diff(src, src, key=["id"]) as r:
+        commit()
+        got = r.check_inputs()
+        assert got["status"] == "unchanged" and got["left"]["checked_by"], got
+        assert r.summary()["added"] == 0
+
+
+def test_a_lake_table_prints_no_unchecked_note(tmp_path):
+    deltalake = pytest.importorskip("deltalake")
+    path = str(tmp_path / "t")
+    deltalake.write_deltalake(path, pa.table({"id": pa.array([1], pa.int64())}))
+    r = runner.invoke(app, [f"delta:{path}", f"delta:{path}", "-k", "id"])
+    assert r.exit_code == 0 and "not checked" not in r.output
+
+
+def test_a_failed_second_check_is_unchecked_not_changed(tmp_path, monkeypatch):
+    a = _parquet(tmp_path / "a.parquet", {"id": [1], "v": [1]})
+    with diff(ParquetSource(a), ParquetSource(a), key=["id"]) as r:
+        monkeypatch.setattr(ParquetSource, "version_stamp", lambda self: 1 / 0)
+        got = r.check_inputs()
+    assert got["status"] == "unchecked" and "after the comparison" in got["left"]["why"]
+
+
 class _Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass

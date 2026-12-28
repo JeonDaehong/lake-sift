@@ -615,15 +615,26 @@ def _check_inputs(before: dict, sources: dict) -> dict:
     out: dict[str, Any] = {}
     for side, src in sources.items():
         b = before[side]
-        info = {k: v for k, v in b.items() if k not in ("files",)}
-        if b.get("checked_by") is None:
+        info = {k: v for k, v in b.items() if k != "files"}
+        files = b.get("files")
+        if b.get("checked_by") is not None and files is not None and (
+            not files or any(None in f for f in files)
+        ):
+            info.update(checked_by=None, why="cannot read the size and time of its files")
+        if info.get("checked_by") is None:
             info["unchanged"] = None
         else:
-            info["unchanged"] = _stamp(src) == b
+            now = _stamp(src)
+            if now.get("checked_by") is None:  # not known to have changed, only not checked
+                info.update(checked_by=None, why=f"after the comparison: {now.get('why')}")
+                info["unchanged"] = None
+            else:
+                info["unchanged"] = now == b
         out[side] = info
     states = [out[s]["unchanged"] for s in out]
     status = "changed" if False in states else "unchecked" if None in states else "unchanged"
     return {"status": status, **out}
+
 
 # Above this share of differing buckets every row is compared anyway (a scattered change
 # touches nearly every bucket, and filtering by bucket then only adds work).
