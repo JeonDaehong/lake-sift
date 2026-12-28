@@ -116,6 +116,9 @@ def _probe_schema(con, source: "Source") -> dict[str, str]:
     way the type strings are unified to DuckDB's representation, so left/right comparison
     stays consistent.
     """
+    duckdb_schema = getattr(source, "duckdb_schema", None)
+    if duckdb_schema is not None:  # a database: its catalog, no rows read
+        return dict(duckdb_schema())
     arrow_schema = getattr(source, "arrow_schema", None)
     if arrow_schema is not None:
         return _schema_of_arrow(con, arrow_schema())
@@ -585,12 +588,15 @@ def schema_diff(left: "Source", right: "Source", *, compare_types: bool = True) 
         rschema = _probe_schema(con, right)
     finally:
         con.close()
+        for src in (left, right):
+            if _is_database(src):
+                src.close()
     return DiffResult(
         key=[], schema_changes=_schema_changes(lschema, rschema, compare_types=compare_types)
     )
 
 
-ENGINES = ("sql", "bucket")
+ENGINES = ("auto", "sql", "bucket")
 
 # Above this share of differing buckets every row is compared anyway (a scattered change
 # touches nearly every bucket, and filtering by bucket then only adds work).
@@ -645,6 +651,148 @@ def _bucket_prefilter(con, key: list[str], compare_cols: list[str], allow_duplic
             "rows_compared": "differing buckets"}
 
 
+def _is_database(source: Any) -> bool:
+    """A source that compares inside a database (``lakesift.sources.postgres``)."""
+    return bool(getattr(source, "is_database", False))
+
+
+def _begin_db_passes(left: Any, right: Any, sides: list) -> bool:
+    """Begin a read-only snapshot pass on every side in ``sides`` (left, right), in order;
+    two database sides on the same server share one snapshot. Returns whether they do.
+    The caller ends the passes (``end_pass`` is a no-op on a side that has none)."""
+    lside, rside = sides
+    lside.begin_pass()
+    if _is_database(left) and _is_database(right) and left.same_server(right):
+        rside.begin_pass(snapshot_id=lside.export_snapshot())
+        return True
+    rside.begin_pass()
+    return False
+
+
+def _db_info(sources: dict, shared: bool, rows: dict, passes: dict) -> dict:
+    out: dict[str, Any] = {}
+    for label, src in sources.items():
+        if _is_database(src):
+            out[label] = {"source": src.label, "rows_read": rows.get(label, 0),
+                          "snapshot": passes.get(label)}
+    if shared:
+        out["shared_snapshot"] = True
+    return out
+
+
+def _read_databases(con, left, right, proj) -> tuple[dict, Any, Any]:
+    """``--engine sql`` with a database side: every row, each side in one read-only snapshot
+    (shared when both sides are on the same server)."""
+    sources = {"left": left, "right": right}
+    db = {k: s for k, s in sources.items() if _is_database(s)}
+    sides = [s.side() if _is_database(s) else _NoPass() for s in (left, right)]
+    rows, passes, rels = {}, {}, {}
+    try:
+        shared = _begin_db_passes(left, right, sides)
+        for label, src in db.items():
+            side = sides[0 if label == "left" else 1]
+            passes[label] = side.pass_info()
+            table = f"__lsr_{label}_db"
+            rows[label] = src.fetch(con, table, proj)
+            rels[label] = con.table(table)
+    finally:
+        for side in sides:
+            side.end_pass()
+    info = {"requested": "sql", "used": "sql", "reason": None,
+            "database": _db_info(sources, shared, rows, passes)}
+    return info, rels.get("left"), rels.get("right")
+
+
+class _NoPass:
+    """Stands in for a file side where only database sides take passes."""
+
+    def begin_pass(self, snapshot_id: str | None = None) -> None:
+        pass
+
+    def end_pass(self) -> None:
+        pass
+
+
+def _bucket_databases(con, left, right, lrel, rrel, key: list[str], compare_cols: list[str],
+                      proj, allow_duplicates: bool) -> tuple[dict, Any, Any]:
+    """The bucket engine with a database side.
+
+    The bucket scan runs inside each database. In the same read-only snapshot, only the rows
+    of the differing buckets are read into DuckDB (``l_all``/``r_all`` then hold just those
+    rows), and the exact comparison follows as for any source. A file side is filtered the same
+    way as in :func:`_bucket_prefilter`. When the scan cannot fingerprint a column by the rules
+    every row is read instead, and the report says why."""
+    from lakesift.engine import DuckDBSide, EngineError, EngineOptions, scan_buckets
+
+    sources = {"left": left, "right": right}
+    sides = []
+    for label, src, rel in (("l", left, lrel), ("r", right, rrel)):
+        if _is_database(src):
+            sides.append(src.side())
+        else:
+            rel.create_view(f"{label}_src", replace=True)
+            sides.append(DuckDBSide(con, f"{label}_src"))
+    rows: dict[str, int] = {}
+    passes: dict[str, Any] = {}
+    reason = None
+    stats: dict[str, Any] = {}
+    try:
+        shared = _begin_db_passes(left, right, sides)
+        for label, side in zip(("left", "right"), sides):
+            if _is_database(sources[label]):
+                passes[label] = side.pass_info()
+        try:
+            scan = scan_buckets(sides[0], sides[1], key, columns=compare_cols,
+                                options=EngineOptions(bucket_rows=_BUCKET_ROWS,
+                                                      verify_key_unique=not allow_duplicates),
+                                own_passes=False)
+        except EngineError as e:
+            scan = None
+            reason = (f"the bucket engine cannot compare this by the rules ({e}); every row was "
+                      "read and compared exactly")
+        which: list[int] | None = None
+        if scan is not None:
+            for label in ("left", "right"):
+                if scan.null_keys[label]:
+                    raise DiffError(
+                        f"{label} has {scan.null_keys[label]} row(s) with NULL in key columns "
+                        f"{key}; a NULL key cannot identify a row. Filter or fill them first.")
+                if scan.duplicate_keys[label]:
+                    raise DiffError(f"{label} has duplicate keys. Use --allow-duplicates to bypass.")
+            stats = {"buckets": scan.buckets, "differing_buckets": len(scan.differing),
+                     "fingerprint": scan.fingerprint, "collision_bound": scan.collision_bound}
+            if len(scan.differing) <= _BUCKET_ALL_RATIO * max(1, scan.nonempty):
+                which = scan.differing
+        rels = {}
+        for label, short, src in (("left", "l", left), ("right", "r", right)):
+            if which is None:
+                where = None
+            elif not which:
+                where = "FALSE"
+            else:
+                bsql = scan.left_bucket_sql if label == "left" else scan.right_bucket_sql
+                # bucket numbers are ints the engine computed, never user input
+                where = f"({bsql}) IN ({', '.join(str(int(b)) for b in which)})"
+            if _is_database(src):
+                table = f"__lsr_{label}_db"
+                rows[label] = src.fetch(con, table, proj, where=where)
+                rels[label] = con.table(table)
+                con.execute(f"CREATE OR REPLACE VIEW {short}_all AS SELECT * FROM {_q(table)}")
+            elif where is None:
+                con.execute(f"CREATE OR REPLACE VIEW {short}_all AS SELECT * FROM {short}_src")
+            else:
+                con.execute(f"CREATE OR REPLACE VIEW {short}_all AS SELECT * FROM {short}_src "
+                            f"WHERE {where}")
+    finally:
+        for side in sides:
+            side.end_pass()
+    used = "sql" if scan is None else "bucket"
+    compared = ("all rows" if which is None else "differing buckets")
+    info = {"requested": "bucket", "used": used, "reason": reason, **stats,
+            "rows_compared": compared, "database": _db_info(sources, shared, rows, passes)}
+    return info, rels.get("left", lrel), rels.get("right", rrel)
+
+
 def diff(
     left: "Source",
     right: "Source",
@@ -656,7 +804,7 @@ def diff(
     tolerance: float | None = None,
     ignore_case: bool = False,
     memory_limit: str | None = DEFAULT_MEMORY_LIMIT,
-    engine: str = "sql",
+    engine: str = "auto",
 ) -> DiffResult:
     """Compare `left` and `right` cell by cell, keyed on `key`.
 
@@ -664,7 +812,9 @@ def diff(
     compares exactly, as `"sql"` does, only the rows of the buckets whose checksums differ, so
     the join holds those rows instead of a whole side. The result is the same. A pair the bucket
     scan cannot fingerprint by the rules (TIME, LIST, keys of different kinds, ...) is compared
-    by the SQL engine alone; `result.engine` says which engine ran and why.
+    by the SQL engine alone; `result.engine` says which engine ran and why. `"auto"` (the
+    default) is `"bucket"` when a side is a database (`lakesift.sources.postgres`), so the scan
+    runs inside the database and only the rows of differing buckets are read, else `"sql"`.
 
     The returned `DiffResult` owns a live DuckDB connection. Since it streams rows/cells
     to the end, use it as `with diff(...) as result:` or call `result.close()` to close
@@ -683,6 +833,22 @@ def diff(
         raise DiffError(f"tolerance must be a finite number >= 0, got {tolerance!r}")
     if engine not in ENGINES:
         raise DiffError(f"engine must be one of {', '.join(ENGINES)}, got {engine!r}")
+    databases = [s for s in (left, right) if _is_database(s)]
+    if engine == "auto":
+        engine = "bucket" if databases else "sql"
+    try:
+        return _diff(left, right, key, exclude=exclude, columns=columns,
+                     allow_duplicates=allow_duplicates, tolerance=tolerance,
+                     ignore_case=ignore_case, memory_limit=memory_limit, engine=engine,
+                     databases=bool(databases))
+    finally:
+        # Every row a comparison needs is in DuckDB by now; nothing stays open in a database.
+        for src in databases:
+            src.close()
+
+
+def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ignore_case,
+          memory_limit, engine, databases: bool) -> DiffResult:
 
     exclude_set = set(exclude or [])
     columns_filter = set(columns) if columns else None
@@ -694,8 +860,9 @@ def diff(
 
     con = connect(memory_limit)  # in-memory; on success DiffResult takes ownership.
     try:
-        if projection_active:
-            # Get the schema cheaply before materializing data, to decide which columns to read.
+        if projection_active or databases:
+            # Get the schema cheaply before materializing data, to decide which columns to read
+            # (a database: before reading any row).
             lschema = _probe_schema(con, left)
             rschema = _probe_schema(con, right)
         else:
@@ -749,12 +916,25 @@ def diff(
         # --- materialize relations + register views ---
         # When projection is active, scan only key + compared columns here (pushdown).
         # Otherwise we already materialized everything above.
-        if projection_active:
-            proj = key + compare_cols  # compare_cols excludes key, so no duplicates
-            lrel = left.to_relation(con, columns=proj)
-            rrel = right.to_relation(con, columns=proj)
+        proj = key + compare_cols if projection_active else None  # compare_cols excludes key
+        if projection_active or databases:
+            lrel = None if _is_database(left) else left.to_relation(con, columns=proj)
+            rrel = None if _is_database(right) else right.to_relation(con, columns=proj)
+        for src in (left, right):
+            if _is_database(src):
+                # A compared column must be read exactly; refuse before reading any row.
+                src.refuse_inexact(key + compare_cols)
         engine_info: dict[str, Any] = {"requested": engine, "used": "sql", "reason": None}
-        if engine == "bucket":
+        if databases and engine == "bucket":
+            engine_info, lrel, rrel = _bucket_databases(
+                con, left, right, lrel, rrel, key, compare_cols, proj, allow_duplicates)
+        elif databases:
+            engine_info, dl, dr = _read_databases(con, left, right, proj)
+            lrel = dl if lrel is None else lrel
+            rrel = dr if rrel is None else rrel
+            lrel.create_view("l_all", replace=True)
+            rrel.create_view("r_all", replace=True)
+        elif engine == "bucket":
             lrel.create_view("l_src", replace=True)
             rrel.create_view("r_src", replace=True)
             engine_info = _bucket_prefilter(con, key, compare_cols, allow_duplicates)
