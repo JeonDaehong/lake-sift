@@ -120,12 +120,53 @@ class ParquetSource:
         select = "*" if columns is None else ", ".join(_q(c) for c in columns)
         rel = con.from_query(f"SELECT {select} FROM read_parquet(?)", params=[self.path])
         self._refuse_truncated_time(con, rel)
-        if not any("WITH TIME ZONE" in str(t) for t in rel.types):
-            return rel
-        exact = self._exact_relation(con, rel)
-        if exact is None:
-            return rel
-        return exact if columns is None else exact.project(select)
+        if any("WITH TIME ZONE" in str(t) for t in rel.types):
+            exact = self._exact_relation(con, rel)
+            if exact is not None:
+                rel = exact if columns is None else exact.project(select)
+        if _is_remote(self.path):
+            # Read remote files once, into DuckDB's own storage (it spills beyond the memory
+            # limit): every query of the comparison then sees the same bytes, and they are
+            # downloaded once instead of once per query.
+            from lakesift.sources._stream import new_table_name
+
+            name = new_table_name()
+            rel.create(name)
+            return con.table(name)
+        return rel
+
+    def version_stamp(self) -> dict:
+        """The files this source names, each with its size and modification time, to tell
+        whether one changed during the comparison. Local files are read by every query, so a
+        change at any point would mix two versions; remote files are read once."""
+        if _is_remote(self.path):
+            import duckdb
+
+            con = duckdb.connect()
+            try:
+                configure_remote_io(con, self.path)
+                rows = con.execute(
+                    "SELECT filename, size, CAST(last_modified AS VARCHAR) FROM read_blob(?) "
+                    "ORDER BY filename", [self.path]
+                ).fetchall()
+            except Exception as e:
+                return {"kind": "parquet", "read": "once", "checked_by": None,
+                        "why": f"cannot read the files' size and modification time ({type(e).__name__})"}
+            finally:
+                con.close()
+            return {"kind": "parquet", "read": "once",
+                    "checked_by": "size and last-modified time (whole seconds)",
+                    "files": [[f, int(n), m] for f, n, m in rows]}
+        files = sorted(glob.glob(self.path, recursive=True)) if glob.has_magic(self.path) else [self.path]
+        out = []
+        for f in files:
+            try:
+                st = os.stat(f)
+                out.append([f, st.st_size, st.st_mtime_ns])
+            except OSError:
+                out.append([f, None, None])
+        return {"kind": "parquet", "read": "per query",
+                "checked_by": "size and modification time", "files": out}
 
     def _refuse_truncated_time(
         self, con: "duckdb.DuckDBPyConnection", rel: "duckdb.DuckDBPyRelation"
