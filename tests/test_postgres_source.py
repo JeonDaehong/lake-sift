@@ -746,7 +746,8 @@ def test_columns_changed_before_the_snapshot_are_an_error(pg, server, tmp_path, 
         code, out, err = _run(["postgres:big", rp, "-k", "id", "--engine", engine])
     finally:
         writer.close()
-    assert code == 2 and "changed while lake-sift was reading" in err, (out, err)
+    # the message is wrapped at the terminal width
+    assert code == 2 and "changed while lake-sift was reading" in " ".join(err.split()), (out, err)
 
 
 @pytest.mark.parametrize("engine", ["bucket", "sql"])
@@ -779,3 +780,14 @@ def test_truncate_and_rewrite_wait_for_the_comparison(pg, server, tmp_path, monk
     assert code == 1, (out, err)
     j = json.loads(out)
     assert j["summary"]["changed"] == 1 and j["summary"]["removed"] == 0
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+def test_a_relation_that_cannot_be_locked_is_refused(pg, tmp_path, engine):
+    """PostgreSQL has no LOCK TABLE for a materialized view, so a REFRESH could replace its rows
+    under the snapshot: an error, not a comparison."""
+    pg.execute("DROP MATERIALIZED VIEW IF EXISTS mv")
+    pg.execute("CREATE MATERIALIZED VIEW mv AS SELECT i AS id FROM generate_series(1, 10) i")
+    rp = _parquet(tmp_path / "r.parquet", "SELECT CAST(i AS INTEGER) AS id FROM range(1, 11) t(i)")
+    code, out, err = _run(["postgres:mv", rp, "-k", "id", "--engine", engine])
+    assert code == 2 and "cannot lock" in " ".join(err.split()), (out, err)

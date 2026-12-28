@@ -914,7 +914,10 @@ one snapshot; two tables on the same server share one snapshot. The table is loc
 table-rewriting `ALTER TABLE`, which would make it look empty to the snapshot, waits until the
 comparison ends (and the comparison waits at most 60 s for one already running). The columns
 are read from the catalog before the transaction and checked again inside it; if they changed,
-the run is an error (exit 2). A Parquet, Iceberg or Delta
+the run is an error (exit 2). PostgreSQL cannot lock a materialized view or a foreign table this
+way, so naming one is an error (exit 2). A view that reads one is compared, but only the ordinary
+tables under the view are locked, and row-level security on the server behind a foreign table is
+not seen: rows it hides are not compared. A Parquet, Iceberg or Delta
 side is not at the same point in time as the database: rows written to PostgreSQL after the
 snapshot are not seen, and nothing is re-checked. stderr and the JSON's `"engine"` field say how
 many rows were read from each database, and when the snapshot was taken. `--engine sql` reads
