@@ -50,9 +50,10 @@ ICEBERG_PKG = os.environ.get(
 )
 DELTA_PKG = os.environ.get("LAKESIFT_DELTA_SPARK", "io.delta:delta-spark_2.12:3.3.2")
 
-TYPES = {"int": "int", "long": "bigint", "float": "float", "double": "double",
+TYPES = {"short": "smallint", "int": "int", "long": "bigint", "float": "float", "double": "double",
          "str": "string", "dec": "decimal(10,2)", "date": "date"}
-WIDEN = {"int": "long", "float": "double"}
+WIDEN = {"int": "long", "float": "double"}  # Iceberg
+DELTA_WIDEN = {"short": "int"}  # what Delta 3.3 type widening allows of these
 
 
 @pytest.fixture(scope="module")
@@ -87,7 +88,7 @@ def spark(tmp_path_factory):
 def _value(rng: random.Random, kind: str):
     if rng.random() < 0.15:
         return None
-    if kind in ("int", "long"):
+    if kind in ("short", "int", "long"):
         return rng.randint(-50, 50)
     if kind in ("float", "double"):
         return rng.choice([0.5, -0.0, 1.25, 3.0, -7.5])
@@ -130,7 +131,7 @@ class History:
         return [c for c in self.cols if c != "p"]
 
 
-def _ops(spark, h: History, table: str, *, can_rename: bool, can_widen: bool, steps: int):
+def _ops(spark, h: History, table: str, *, can_rename: bool, widen: dict, steps: int):
     rng = h.rng
 
     def frame(rows):
@@ -150,7 +151,7 @@ def _ops(spark, h: History, table: str, *, can_rename: bool, can_widen: bool, st
             k, r = rng.randint(2, 7), rng.randint(0, 1)
             spark.sql(f"DELETE FROM {table} WHERE id % {k} = {r}")
         elif op == "update":
-            ints = [c for c, k in h.cols.items() if k in ("int", "long")]
+            ints = [c for c, k in h.cols.items() if k in ("short", "int", "long")]
             if ints:
                 c = rng.choice(ints)
                 spark.sql(f"UPDATE {table} SET `{c}` = coalesce(`{c}`, 0) + 1 "
@@ -178,12 +179,17 @@ def _ops(spark, h: History, table: str, *, can_rename: bool, can_widen: bool, st
             c = rng.choice(h.free())
             spark.sql(f"ALTER TABLE {table} DROP COLUMN `{c}`")
             del h.cols[c]
-        elif op == "widen" and can_widen:
-            narrow = [c for c, k in h.cols.items() if k in WIDEN and c != "p"]
-            if narrow:
-                c = rng.choice(narrow)
-                spark.sql(f"ALTER TABLE {table} ALTER COLUMN `{c}` TYPE {TYPES[WIDEN[h.cols[c]]]}")
-                h.cols[c] = WIDEN[h.cols[c]]
+        elif op == "widen" and widen:
+            narrow = [c for c, k in h.cols.items() if k in widen and c != "p"]
+            if not narrow:  # add a narrow column, with some rows, to widen later
+                name, kind = h.new_name(), rng.choice(list(widen))
+                spark.sql(f"ALTER TABLE {table} ADD COLUMNS (`{name}` {TYPES[kind]})")
+                h.cols[name] = kind
+                insert(rng.randint(1, 20))
+                narrow = [name]
+            c = rng.choice(narrow)
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN `{c}` TYPE {TYPES[widen[h.cols[c]]]}")
+            h.cols[c] = widen[h.cols[c]]
 
 
 def _canon(rows) -> list[str]:
@@ -243,7 +249,7 @@ def test_iceberg_written_by_spark(spark, seed):
         f"'format-version'='{version}', 'write.delete.mode'='{mode}', "
         f"'write.update.mode'='{mode}', 'write.merge.mode'='{mode}')"
     )
-    _ops(s, h, name, can_rename=True, can_widen=True, steps=rng.randint(3, 10))
+    _ops(s, h, name, can_rename=True, widen=WIDEN, steps=rng.randint(3, 10))
 
     meta = Path(wh) / "db" / f"t{seed}" / "metadata"
     hint = (meta / "version-hint.text").read_text().strip()
@@ -285,7 +291,7 @@ def test_delta_written_by_spark(spark, seed, tmp_path):
     path = (tmp_path / "t").as_posix()
     table = f"delta.`{path}`"
     s.sql(f"CREATE TABLE {table} ({h.ddl()}) USING delta {part} TBLPROPERTIES ({', '.join(props)})")
-    _ops(s, h, table, can_rename=cm, can_widen=tw, steps=rng.randint(3, 10))
+    _ops(s, h, table, can_rename=cm, widen=DELTA_WIDEN if tw else {}, steps=rng.randint(3, 10))
 
     last = DeltaTable(path).version()
     for v in [None] + list(range(last + 1)):
