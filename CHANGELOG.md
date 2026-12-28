@@ -152,6 +152,16 @@ Also changed in this release (behavior, not format):
   first, then the exact comparison of only the rows of the differing buckets. Same report,
   JSON and exit code as `--engine sql` (the default). Pairs the scan cannot fingerprint go to
   the SQL engine. The JSON has a new `"engine"` field saying which engine ran and why.
+- PostgreSQL tables and views as a source: `postgres:[<service>/][<schema>.]<table>`
+  (`pip install "lake-sift[postgres]"`), against Parquet, Iceberg, Delta or another
+  PostgreSQL table. The connection comes from the `PG*` environment variables, the service file
+  and the password file, never from the command line. Sessions and transactions are read-only;
+  each side is read in one `REPEATABLE READ` snapshot, shared by two tables on one server. The
+  bucket scan runs inside PostgreSQL and only the rows of differing buckets are read. Columns
+  with no exact type (`numeric` without precision and scale, `json`, arrays, `interval`, ...)
+  are refused by name (exit 2) unless excluded.
+- `--engine auto` is the new default: `bucket` when a side is a database, else `sql` (so
+  commands on files run as before).
 - A local Parquet input whose size or modification time changes during the run is an error
   (exit 2), with either engine.
 - A changed `DATE` or `TIMESTAMP` before 1582-10-15 whose values are apart by exactly the
