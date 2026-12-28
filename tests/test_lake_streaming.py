@@ -52,7 +52,8 @@ try:  # bucket partitions need the optional Rust core
 except ImportError:
     _HAS_ICEBERG_CORE = False
 
-def _rows(rel) -> tuple[list[str], list]:
+
+def _rows(rel) -> tuple[list[str], list, list[str]]:
     cols = rel.columns
     rows = rel.fetchall()
     return [str(t) for t in rel.types], sorted(rows, key=repr), cols
