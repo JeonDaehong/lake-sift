@@ -8,6 +8,7 @@ snapshot. Two different systems are never at the same point in time; that is wha
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -164,133 +165,279 @@ class DuckDBSide(Side):
             yield rows
 
 
+# -- read-only guard ------------------------------------------------------------------------------
+
+# Every statement lake-sift sends to a database starts with one of these words. Writes are refused
+# here, before they reach the server, and again by the server: sessions are READ ONLY and every
+# pass is a READ ONLY transaction.
+_READ_STATEMENTS = ("SELECT", "SET", "BEGIN", "ROLLBACK", "SHOW")
+# Words that never appear outside quotes in the SQL lake-sift generates; a statement holding one
+# is refused even when it starts with SELECT (``SELECT ... INTO`` creates a table).
+_WRITE_WORDS = frozenset((
+    "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "INTO", "CREATE", "DROP", "ALTER", "TRUNCATE",
+    "GRANT", "REVOKE", "COPY", "UNLOAD", "CALL", "DO", "EXECUTE", "PREPARE", "LOCK", "VACUUM",
+    "ANALYZE", "COMMIT", "NEXTVAL", "SETVAL", "OPTIMIZE", "REFRESH", "COMMENT", "REINDEX",
+    "CLUSTER", "LISTEN", "NOTIFY", "IMPORT", "EXPORT", "LO_IMPORT", "LO_EXPORT", "DBLINK",
+))
+
+
+class WriteRefused(SideError):
+    """A statement that is not a plain read was about to be sent to a database."""
+
+
+def _unquoted_words(sql: str) -> list[str]:
+    """The words of ``sql`` outside string literals and quoted identifiers, upper-cased.
+
+    Raises WriteRefused for a statement separator, a comment, a dollar sign or an unterminated
+    quote outside quotes: generated SQL has none, so one can only come from a bug or an injected name."""
+    words: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if c in "'\"`":
+            j = i + 1
+            while True:
+                j = sql.find(c, j)
+                if j < 0:
+                    raise WriteRefused("refused a statement with an unterminated quote")
+                if j + 1 < n and sql[j + 1] == c:  # doubled quote inside the quote
+                    j += 2
+                    continue
+                break
+            i = j + 1
+            continue
+        if c == ";":
+            raise WriteRefused("refused a statement holding more than one statement")
+        if c == "$":  # dollar quoting could hide anything; generated SQL quotes every name
+            raise WriteRefused("refused a statement holding a dollar sign outside quotes")
+        if sql.startswith("--", i) or sql.startswith("/*", i):
+            raise WriteRefused("refused a statement holding a comment")
+        if c.isalpha() or c == "_":
+            j = i
+            while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                j += 1
+            words.append(sql[i:j].upper())
+            i = j
+            continue
+        i += 1
+    return words
+
+
+def check_read_only(sql: str) -> str:
+    """``sql`` unchanged when it is a read lake-sift may send; WriteRefused otherwise.
+
+    The message names the offending word only, never the statement (it may hold a table name
+    the user did not want in a log)."""
+    words = _unquoted_words(sql)
+    if not words or words[0] not in _READ_STATEMENTS:
+        raise WriteRefused(f"refused to send a statement starting with {words[0] if words else 'nothing'}")
+    bad = sorted(set(words) & _WRITE_WORDS)
+    if bad:
+        raise WriteRefused(f"refused to send a statement containing {bad[0]}")
+    return sql
+
+
+def _run(cur, sql: str, params=None) -> None:
+    cur.execute(check_read_only(sql), params)
+
+
 def set_utc(cur) -> None:
     """Session time zone UTC; a numeric offset when the server has no time-zone database."""
     try:
-        cur.execute("SET TIME ZONE 'UTC'")
+        _run(cur, "SET TIME ZONE 'UTC'")
+    except WriteRefused:
+        raise
     except Exception:
-        cur.execute("SET TIME ZONE INTERVAL '+00:00' HOUR TO MINUTE")
+        _run(cur, "SET TIME ZONE INTERVAL '+00:00' HOUR TO MINUTE")
+
+
+_SNAPSHOT_ID = re.compile(r"^[0-9A-Fa-f]+(-[0-9A-Fa-f]+)+$")
 
 
 class PostgresSide(Side):
-    """A Postgres table or view, read in ``READ ONLY`` transactions with the session in UTC."""
+    """A Postgres table or view, read in ``READ ONLY`` transactions with the session in UTC.
 
-    def __init__(self, dsn: str, table: str, *, schema: str = "public", snapshot: bool = True,
-                 label: str | None = None, connect_timeout: int = 10,
-                 parallel_workers: int | None = None) -> None:
+    The connection comes from libpq: ``dsn`` (default empty) plus ``connect_kwargs`` (e.g.
+    ``service``), and the standard ``PG*`` environment variables, service file and password
+    file. lake-sift never reads or prints a password itself.
+    """
+
+    def __init__(self, dsn: str = "", table: str = "", *, schema: str = "public",
+                 snapshot: bool = True, label: str | None = None, connect_timeout: int = 10,
+                 parallel_workers: int | None = None,
+                 connect_kwargs: dict[str, Any] | None = None) -> None:
         super().__init__()
         try:
             import psycopg  # noqa: F401
         except ImportError as exc:  # pragma: no cover - depends on the environment
-            raise SideError("Postgres needs psycopg: pip install 'lake-sift[postgres]'") from exc
+            raise SideError('PostgreSQL needs psycopg: pip install "lake-sift[postgres]"') from exc
+        import os
+
         import psycopg
 
+        if not table:
+            raise SideError("no table given")
         self.dialect = PostgresDialect()
         self.snapshot = snapshot
         self.live = True
         self.label = label or f"postgres:{schema}.{table}"
         self._schema, self._table = schema, table
         self._from = f"{self.dialect.quote(schema)}.{self.dialect.quote(table)}"
-        self._conn = psycopg.connect(dsn, autocommit=True, connect_timeout=connect_timeout)
+        kwargs = dict(connect_kwargs or {})
+        if "PGCONNECT_TIMEOUT" not in os.environ:
+            kwargs.setdefault("connect_timeout", connect_timeout)
+        if "PGAPPNAME" not in os.environ:
+            kwargs.setdefault("application_name", "lake-sift")
+        try:
+            self._conn = psycopg.connect(dsn, autocommit=True, **kwargs)
+        except psycopg.Error as exc:
+            # libpq's message names host, port and user, never the password.
+            raise SideError(f"cannot connect to PostgreSQL: {_first_line(exc)}") from None
         self._in_pass = False
-        with self._conn.cursor() as cur:
-            set_utc(cur)
-            # The native fingerprint hashes printed values, so printing is pinned: shortest
-            # exact floats, hex bytea (in 'escape' a bytea N prints as N, the NULL mark, and a
-            # comma as the separator), ISO dates.
-            cur.execute("SET extra_float_digits = 1")
-            cur.execute("SET bytea_output = 'hex'")
-            cur.execute("SET DateStyle = 'ISO, YMD'")
-            if parallel_workers is not None:
-                # Per-session planner setting; lets the bucket scan run as a parallel query.
-                cur.execute("SELECT set_config('max_parallel_workers_per_gather', %s, false)",
-                            (str(int(parallel_workers)),))
-            cur.execute("SELECT current_setting('server_version_num')::int, "
-                        "current_setting('server_encoding')")
-            version, encoding = cur.fetchone()
+        try:
+            with self._conn.cursor() as cur:
+                # Every statement outside a pass runs read-only too.
+                _run(cur, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+                set_utc(cur)
+                # The native fingerprint hashes printed values, so printing is pinned: shortest
+                # exact floats, hex bytea (in 'escape' a bytea N prints as N, the NULL mark, and a
+                # comma as the separator), ISO dates.
+                _run(cur, "SET extra_float_digits = 1")
+                _run(cur, "SET bytea_output = 'hex'")
+                _run(cur, "SET DateStyle = 'ISO, YMD'")
+                _run(cur, "SET IntervalStyle = 'postgres'")
+                if parallel_workers is not None:
+                    # Per-session planner setting; lets the bucket scan run as a parallel query.
+                    _run(cur, "SELECT set_config('max_parallel_workers_per_gather', %s, false)",
+                         (str(int(parallel_workers)),))
+                _run(cur, "SELECT current_setting('server_version_num')::int, "
+                     "current_setting('server_encoding')")
+                version, encoding = cur.fetchone()
+        except psycopg.Error as exc:
+            self._conn.close()
+            raise SideError(f"PostgreSQL session setup failed: {_first_line(exc)}") from None
         if version < 140000:
+            self._conn.close()
             raise SideError(f"Postgres 14 or newer is required (server is {version})")
-        if encoding.upper() not in ("UTF8", "SQL_ASCII"):
+        if encoding.upper() != "UTF8":
+            self._conn.close()
             raise SideError(f"Postgres server encoding must be UTF8 (is {encoding})")
         self.metrics.scan_bytes_estimate = self._relation_bytes()
 
+    def server_identity(self) -> tuple:
+        """(host, port, database) of the connection: two sides with the same identity can share
+        one snapshot."""
+        info = self._conn.info
+        return (info.host, info.port, info.dbname)
+
+    def _query(self, sql: str, params: Sequence[Any] | None = None) -> list[tuple]:
+        import psycopg
+
+        try:
+            with self._conn.cursor() as cur:
+                _run(cur, sql, params)
+                return cur.fetchall()
+        except psycopg.Error as exc:
+            raise SideError(f"PostgreSQL error: {_first_line(exc)}") from None
+
     def _relation_bytes(self) -> int | None:
-        with self._conn.cursor() as cur:
-            cur.execute("SELECT pg_relation_size(to_regclass(%s))", (self._from,))
-            row = cur.fetchone()
-        return int(row[0]) if row and row[0] is not None else None
+        rows = self._query("SELECT pg_relation_size(to_regclass(%s))", (self._from,))
+        return int(rows[0][0]) if rows and rows[0][0] is not None else None
 
     def source_sql(self) -> str:
         return self._from
 
     def columns(self) -> list[tuple[str, str]]:
-        with self._conn.cursor() as cur:
-            cur.execute(
-                "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
-                "WHERE a.attrelid = to_regclass(%s) AND a.attnum > 0 AND NOT a.attisdropped "
-                "ORDER BY a.attnum",
-                (self._from,),
-            )
-            cols = [(r[0], r[1]) for r in cur.fetchall()]
+        rows = self._query(
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+            "WHERE a.attrelid = to_regclass(%s) AND a.attnum > 0 AND NOT a.attisdropped "
+            "ORDER BY a.attnum",
+            (self._from,),
+        )
+        cols = [(r[0], r[1]) for r in rows]
         if not cols:
-            raise SideError(f"table not found or has no columns: {self._from}")
+            raise SideError(f"table not found, not readable, or without columns: {self.label}")
         return cols
 
     def estimate_rows(self) -> int:
         self.metrics.queries += 1
-        with self._conn.cursor() as cur:
-            cur.execute("SELECT reltuples FROM pg_class WHERE oid = to_regclass(%s)", (self._from,))
-            row = cur.fetchone()
-        est = float(row[0]) if row else -1
+        row = self._query("SELECT reltuples FROM pg_class WHERE oid = to_regclass(%s)", (self._from,))
+        est = float(row[0][0]) if row else -1
         if est >= 0:
             return int(est)
         # Never analyzed: count, which is a full scan (outside any pass; only sizes the buckets).
         self.metrics.scans += 1
-        with self._conn.cursor() as cur:
-            cur.execute(f"SELECT count(*) FROM {self._from}")
-            return int(cur.fetchone()[0])
+        return int(self._query(f"SELECT count(*) FROM {self._from}")[0][0])
 
-    def begin_pass(self) -> None:
+    def begin_pass(self, snapshot_id: str | None = None) -> None:
+        """Open the pass's transaction. ``snapshot_id`` (from another session's
+        :meth:`export_snapshot` on the same server) makes this pass see that session's snapshot."""
         with self._conn.cursor() as cur:
-            if self.snapshot:
-                cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            if self.snapshot or snapshot_id:
+                _run(cur, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             else:
-                cur.execute("BEGIN READ ONLY")
+                _run(cur, "BEGIN READ ONLY")
+            self._in_pass = True
+            if snapshot_id:
+                if not _SNAPSHOT_ID.match(snapshot_id):
+                    raise SideError("unexpected snapshot id from the server")
+                _run(cur, f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
             # The bucket scan groups ~B buckets; Postgres often plans a sort of every row (it
             # spilled ~80 MB per worker for 500k wide rows) where a hash aggregate is 2x faster.
             # The pass only runs our own aggregate / filter queries, none of which need a sort.
-            cur.execute("SET LOCAL enable_sort = off")
+            _run(cur, "SET LOCAL enable_sort = off")
             # Postgres prices md5()/hashtextextended() like an addition, so it thinks the row
             # expressions are free and skips the parallel partial aggregate. Measured on 1M rows:
             # bucket scan 0.72 -> 0.39 s (native), 1.79 -> 0.96 s (portable).
-            cur.execute("SET LOCAL cpu_operator_cost = 1")
-        self._in_pass = True
+            _run(cur, "SET LOCAL cpu_operator_cost = 1")
+
+    def export_snapshot(self) -> str:
+        """The id of this pass's snapshot, for another session on the same server."""
+        if not self._in_pass:
+            raise SideError("no pass to export")
+        return str(self._query("SELECT pg_export_snapshot()")[0][0])
+
+    def pass_info(self) -> dict[str, Any]:
+        """What the current pass sees: its isolation level and when its snapshot was taken."""
+        rows = self._query("SELECT current_setting('transaction_isolation'), "
+                           "current_setting('transaction_read_only'), "
+                           "CAST(now() AS text)")
+        iso, ro, started = rows[0]
+        return {"isolation": iso, "read_only": ro == "on", "transaction_start": started}
 
     def end_pass(self) -> None:
         if self._in_pass:
             self._in_pass = False
             with self._conn.cursor() as cur:
-                cur.execute("ROLLBACK")
+                _run(cur, "ROLLBACK")
 
     def _execute(self, sql: str, params: Sequence[Any]) -> list[tuple]:
         if not self._in_pass:
             raise SideError("query outside a pass")
-        with self._conn.cursor() as cur:
-            cur.execute(sql, list(params) if params else None)
-            return cur.fetchall()
+        return self._query(sql, list(params) if params else None)
 
     def _stream(self, sql: str, batch_rows: int):
         if not self._in_pass:
             raise SideError("query outside a pass")
+        import psycopg
+
         # A named (server-side) cursor inside the pass's transaction streams the rows.
-        with self._conn.cursor(name="lakesift_fetch") as cur:
-            cur.itersize = batch_rows
-            cur.execute(sql)
-            while True:
-                rows = cur.fetchmany(batch_rows)
-                if not rows:
-                    return
-                yield rows
+        try:
+            with self._conn.cursor(name="lakesift_fetch") as cur:
+                cur.itersize = batch_rows
+                _run(cur, sql)
+                while True:
+                    rows = cur.fetchmany(batch_rows)
+                    if not rows:
+                        return
+                    yield rows
+        except psycopg.Error as exc:
+            raise SideError(f"PostgreSQL error: {_first_line(exc)}") from None
 
     def close(self) -> None:
         self._conn.close()
+
+
+def _first_line(exc: BaseException) -> str:
+    text = str(exc).strip()
+    return text.splitlines()[0] if text else type(exc).__name__
