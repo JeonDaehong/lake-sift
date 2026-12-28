@@ -317,9 +317,9 @@ Next (planned for 0.7):
 
 - **PostgreSQL as a source** (read-only, snapshot-pinned), compared with Parquet, Iceberg,
   Delta or another PostgreSQL table.
-- **A new engine** that hashes rows into buckets inside each source in one scan, compares
-  bucket sums, and fetches only the buckets that differ. One normalization spec for every
-  engine, tested so it gives the same answer as a full comparison.
+- **The new engine for PostgreSQL and other databases.** The bucket scan is in the CLI as
+  `--engine bucket` *(main only)* for Parquet, Iceberg and Delta; reading a database through
+  it, and choosing the engine automatically, are still to come.
 - **Migration runs**: a schema or a list of tables in one command, automatic table and
   column pairing, key guessing that is verified before use, cheap checks first (schema,
   row count, aggregates) then row level, concurrency and cost limits, rerun only the
@@ -555,7 +555,19 @@ lake-sift prod.parquet pr.parquet -k id || echo "data change detected!"
 Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 `--summary`, `--schema-only`, `--structural-only`, `--preview`, `--upstream/-u`,
 `--sql-dialect`, `--allow-duplicates`, `--tolerance/-t`, `--ignore-case/-i`,
-`--sample/-n`, `--top`, `--show-values`, `--version`.
+`--memory-limit`, `--engine`, `--sample/-n`, `--top`, `--show-values`, `--version`.
+
+`--engine bucket` *(main only)* first checksums both sides in buckets of rows by key, in one
+scan each, and then compares exactly, as the default `--engine sql` does, only the rows of the
+buckets whose checksums differ; when more than 30% of the buckets differ it compares every
+row. The report, the JSON and the exit code are the same as with `--engine sql` (tests compare
+the two on random tables). Two equal checksums can hide a difference only by a 64-bit
+collision; the JSON gives the bound. Column pairs the bucket scan cannot fingerprint by the
+comparison rules below (`TIME`, `INTERVAL`, LIST, STRUCT and MAP columns, pairs compared as
+text) are compared by the SQL engine alone. The JSON's `"engine"` field says which engine ran
+and why (`used`, `requested`, `reason`, and for the bucket engine the bucket counts), and
+stderr prints the same in one line. With either engine, a local Parquet file whose size or
+modification time changes during the run makes it an error (exit 2).
 
 Values are masked by default in the report of every output mode *(main only)*: added and
 removed rows show their key, changed cells show key, column and `*** → ***` (a NULL stays

@@ -201,15 +201,22 @@ def test_a_damaged_file_is_an_error_in_both(tmp_path):
         assert code == 2 and "error" in err, engine
 
 
-def test_a_full_spill_directory_is_an_error_in_both(tmp_path, monkeypatch):
-    """Out of temp space while joining: an error (2), never a partial "identical"."""
+@pytest.mark.parametrize("trouble", ["full", "not a directory"])
+def test_a_spill_directory_that_fails_is_an_error_in_both(tmp_path, monkeypatch, trouble):
+    """Out of temp space, or a temp path that is not a directory, while joining: an error (2),
+    never a partial "identical"."""
     lp = _write(tmp_path, "l.parquet", "SELECT i AS id, repeat('x', 200) || i AS v FROM range(300000) t(i)")
     rp = _write(tmp_path, "r.parquet", "SELECT i AS id, repeat('y', 200) || i AS v FROM range(300000) t(i)")
     real = core.connect
 
     def tiny(memory_limit=None):
         con = real("32MB")
-        con.execute("SET GLOBAL max_temp_directory_size = '1MB'")
+        if trouble == "full":
+            con.execute("SET GLOBAL max_temp_directory_size = '1MB'")
+        else:
+            blocker = tmp_path / "spill"
+            blocker.write_text("not a directory")
+            con.execute("SET GLOBAL temp_directory = ?", [str(blocker / "sub")])
         return con
 
     monkeypatch.setattr(core, "connect", tiny)

@@ -228,8 +228,9 @@ def main(
     engine: str = typer.Option(
         "sql", "--engine",
         help="sql: compare every row in DuckDB. bucket: checksum both sides by key bucket first "
-        "and compare only the rows of differing buckets (less memory; same result). Pairs the "
-        "bucket engine cannot fingerprint go to the sql engine; the output says so.",
+        "and compare only the rows of differing buckets (same result; the join holds only "
+        "those rows). Pairs the bucket engine cannot fingerprint go to the sql engine; the "
+        "output says so.",
     ),
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
