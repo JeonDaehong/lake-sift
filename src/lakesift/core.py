@@ -38,6 +38,14 @@ from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import duckdb
 
+from lakesift import rules
+from lakesift._sql import (
+    exact_equals_float,
+    exact_float_close,
+    exact_float_within,
+    exact_to_float,
+    float_to_exact,
+)
 from lakesift._sql import quote_identifier as _q
 from lakesift.result import CellChange, DiffResult, ExactText, SchemaChange, calendar_note
 
@@ -161,83 +169,10 @@ def _schema_changes(
     return changes
 
 
-# Classify DuckDB type strings (ignoring case/parameters).
-_NUMERIC_HINTS = ("INT", "DECIMAL", "NUMERIC", "DOUBLE", "FLOAT", "REAL", "HUGEINT")
-_TEXT_HINTS = ("VARCHAR", "CHAR", "TEXT", "STRING")
-
-
-def _type_matches(t: str, hints: tuple[str, ...]) -> bool:
-    u = t.upper()
-    return any(h in u for h in hints)
-
-
-def _is_numeric(t: str) -> bool:
-    return _type_matches(t, _NUMERIC_HINTS)
-
-
-def _is_text(t: str) -> bool:
-    return _type_matches(t, _TEXT_HINTS)
-
-
-_TEMPORAL_HINTS = ("TIMESTAMP", "DATE", "TIME")
-
-
-def _family(t: str) -> str:
-    """Coarse comparison family of a DuckDB type string."""
-    u = t.upper()
-    if "[]" in u or u.startswith(("STRUCT", "MAP", "UNION")):
-        return "nested"
-    if "INTERVAL" in u:  # before the numeric check: "INTERVAL" contains "INT"
-        return "INTERVAL"
-    if _type_matches(u, _TEMPORAL_HINTS):
-        return "temporal"
-    if _is_numeric(u):
-        return "numeric"
-    if _is_text(u):
-        return "text"
-    return u  # anything else is only comparable to its own type
-
-
-# Scalar types whose values convert into one another with TRY_CAST. Two values of different
-# types from this list are equal only when each converts to the other's type and back
-# unchanged (see `_same`).
-_INT64 = frozenset(
-    ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT")
-)
-_INT128 = frozenset(("HUGEINT", "UHUGEINT"))
-_FLOAT = frozenset(("FLOAT", "DOUBLE"))
-_DECIMAL = re.compile(r"DECIMAL\((\d+),(\d+)\)")
-_TEMPORAL_SCALAR = frozenset(
-    (
-        "DATE",
-        "TIME",
-        "TIME_NS",
-        "TIME WITH TIME ZONE",
-        "TIMESTAMP",
-        "TIMESTAMP_S",
-        "TIMESTAMP_MS",
-        "TIMESTAMP_NS",
-        "TIMESTAMP WITH TIME ZONE",
-    )
-)
-
-
-def _num_kind(t: str) -> str | None:
-    """'int64', 'int128', 'decimal' or 'float' for a scalar numeric type, else None."""
-    u = t.upper()
-    if u in _INT64:
-        return "int64"
-    if u in _INT128:
-        return "int128"
-    if u in _FLOAT:
-        return "float"
-    if _DECIMAL.fullmatch(u):
-        return "decimal"
-    return None
-
-
-def _castable(t: str) -> bool:
-    return _num_kind(t) is not None or t.upper() in _TEMPORAL_SCALAR
+# The comparison rules live in lakesift.rules; this module turns them into DuckDB SQL.
+_family = rules.family
+_num_kind = rules.num_kind
+_DECIMAL = rules.DECIMAL_TYPE
 
 
 def _as_text(expr: str) -> str:
@@ -253,14 +188,37 @@ def _same(a: str, b: str, ta: str, tb: str) -> str:
     unchanged; a conversion that fails or rounds makes them different. Anything else of
     different types is compared as text.
     """
-    if ta == tb:
+    rule = rules.value_rule(ta, tb)
+    if rule == rules.EXACT:
         return f"{a} IS NOT DISTINCT FROM {b}"
-    if _family(ta) == _family(tb) and _castable(ta) and _castable(tb):
+    mixed = _exact_and_float(a, ta, b, tb)
+    if rule == rules.ROUND_TRIP and mixed:
+        x, xt, f, ft = mixed
+        return exact_equals_float(x, xt, _scale(xt), f, ft)
+    if rule == rules.ROUND_TRIP:
         return (
             f"({_try_cast(a, ta, tb)} IS NOT DISTINCT FROM {b} "
             f"AND {_try_cast(b, tb, ta)} IS NOT DISTINCT FROM {a})"
         )
     return f"{_as_text(a)} IS NOT DISTINCT FROM {_as_text(b)}"
+
+
+_EXACT_KINDS = ("int64", "int128", "decimal")
+
+
+def _scale(t: str) -> int:
+    return rules.decimal_scale(t) or 0
+
+
+def _exact_and_float(a: str, ta: str, b: str, tb: str):
+    """(exact expr, its type, float expr, its type) when one side is an integer or decimal and
+    the other a float, else None."""
+    ka, kb = _num_kind(ta), _num_kind(tb)
+    if ka in _EXACT_KINDS and kb == "float":
+        return a, ta, b, tb
+    if kb in _EXACT_KINDS and ka == "float":
+        return b, tb, a, ta
+    return None
 
 
 # TIMESTAMP_NS holds int64 nanoseconds since the epoch; these are the first and last
@@ -277,6 +235,11 @@ def _try_cast(expr: str, src: str, dst: str) -> str:
     out first. The range check goes through a microsecond TIMESTAMP: in DuckDB 2.x,
     functions such as epoch_us() on a TIMESTAMP_S or TIMESTAMP_MS convert to
     TIMESTAMP_NS themselves and fail the same way."""
+    ks, kd = _num_kind(src), _num_kind(dst)
+    if ks in ("int64", "int128", "decimal") and kd == "float":
+        return exact_to_float(expr, dst)
+    if ks == "float" and kd in ("int64", "int128", "decimal"):
+        return float_to_exact(expr, dst, _scale(dst))
     if dst.upper() == "TIMESTAMP_NS" and src.upper().startswith("TIMESTAMP"):
         return (
             f"CASE WHEN CAST({expr} AS TIMESTAMP) BETWEEN TIMESTAMP '{_NS_FIRST_US}' "
@@ -289,9 +252,14 @@ def _within(a: str, b: str, ta: str, tb: str, tol: float) -> str:
     """SQL that is TRUE when non-NULL numbers `a` and `b` differ by at most `tol`, FALSE
     otherwise (never NULL, never an error).
 
-    Integers and decimals are subtracted exactly. When a float takes part, the difference
-    is a double, and an integer or decimal that has no exact double is never within
-    tolerance (only exactly equal), so a lost digit cannot hide inside the tolerance.
+    Every value is taken exactly, as stored, and `tol` as the decimal it is written as
+    (`repr`). Integers and decimals are subtracted exactly; an integer or decimal against a
+    float is decided exactly from the float's printed digits (`exact_float_within`). Two
+    floats are subtracted as doubles: both are exact, and the subtraction is exact when they
+    are within a factor 2 of each other (any difference that could be within tolerance of
+    values above 2 * tol), else rounded by half a unit of the difference; `tol` is then the
+    double nearest to it. So only a difference within about 1e-16 (relative) of `tol` can go
+    either way, and no digit is lost.
     """
     ka, kb = _num_kind(ta), _num_kind(tb)
     if ka == kb == "int64":
@@ -324,15 +292,24 @@ def _within(a: str, b: str, ta: str, tb: str, tol: float) -> str:
             f"ELSE abs({x}) <= {lim} - abs({y}) END, FALSE)"
         )
 
+    mixed = _exact_and_float(a, ta, b, tb)
+    if mixed:
+        x, xt, f, _ = mixed
+        return exact_float_within(x, _scale(xt), f, Decimal(repr(float(tol))))
+
+    def as_double(expr: str, kind: str | None, t: str) -> str:
+        return f"CAST({expr} AS DOUBLE)" if kind == "float" else _try_cast(expr, t, "DOUBLE")
+
     def exact_double(expr: str, kind: str | None, t: str) -> str:
-        d = f"CAST({expr} AS DOUBLE)"
+        d = as_double(expr, kind, t)
         if kind == "float":
             return f"isfinite({d})"
-        return f"TRY_CAST({d} AS {t}) IS NOT DISTINCT FROM {expr}"
+        return f"{_try_cast(d, 'DOUBLE', t)} IS NOT DISTINCT FROM {expr}"
 
     return (
         f"COALESCE({exact_double(a, ka, ta)} AND {exact_double(b, kb, tb)} "
-        f"AND abs(CAST({a} AS DOUBLE) - CAST({b} AS DOUBLE)) <= CAST({float(tol)!r} AS DOUBLE), FALSE)"
+        f"AND abs({as_double(a, ka, ta)} - {as_double(b, kb, tb)}) "
+        f"<= CAST({float(tol)!r} AS DOUBLE), FALSE)"
     )
 
 
@@ -358,29 +335,30 @@ def _diff_pred(
     """
     rtype = ltype if rtype is None else rtype
     lc, rc = f"l.{_q(col)}", f"r.{_q(col)}"
-    if _family(ltype) != _family(rtype):
+    if rules.family(ltype) != rules.family(rtype):
         lv, rv = _as_text(lc), _as_text(rc)
         if ignore_case:
             lv, rv = f"lower({lv})", f"lower({rv})"
         return f"{lv} IS DISTINCT FROM {rv}"
     same = _same(lc, rc, ltype, rtype)
-    if tolerance is not None and _num_kind(ltype) and _num_kind(rtype):
+    if tolerance is not None and rules.tolerance_applies(ltype, rtype):
         # different = NOT (identical — NULL==NULL, NaN==NaN, inf==inf — or both finite and
         # within tol). The finiteness guard matters: arithmetic on NaN/inf yields NaN, and
         # a NaN must never be "within tolerance" of a number.
+        mixed = _exact_and_float(lc, ltype, rc, rtype)
+        if mixed:
+            x, xt, f, ft = mixed
+            tol = Decimal(repr(float(tolerance)))
+            return f"({exact_float_close(x, xt, _scale(xt), f, ft, tol)}) IS NOT TRUE"
         within = _within(lc, rc, ltype, rtype, float(tolerance))
         # IS NOT TRUE: anything but a definite "equal" is a difference, so a NULL can
         # never drop a row from the WHERE clause.
         return (
             f"( {same} OR ({lc} IS NOT NULL AND {rc} IS NOT NULL AND {within}) ) IS NOT TRUE"
         )
-    if ignore_case and _is_scalar_text(ltype) and _is_scalar_text(rtype):
+    if ignore_case and rules.ignore_case_applies(ltype, rtype):
         return f"lower({lc}) IS DISTINCT FROM lower({rc})"
     return f"({same}) IS NOT TRUE"
-
-
-def _is_scalar_text(t: str) -> bool:
-    return _family(t) == "text"
 
 
 def _fetch_batched(cur) -> Iterator[tuple]:
@@ -672,7 +650,7 @@ def diff(
         retyped_keys = [
             f"{k} ({lschema[k]} vs {rschema[k]})"
             for k in key
-            if _family(lschema[k]) != _family(rschema[k])
+            if rules.key_rule(lschema[k], rschema[k]) == rules.REFUSE
         ]
         if retyped_keys:
             raise DiffError(

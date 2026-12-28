@@ -79,6 +79,29 @@ def test_values_that_are_equal_are_not_reported(tmp_path, lv, lt, rv, rt):
     assert _changed(tmp_path, lv, lt, rv, rt) == 0
 
 
+# DuckDB's casts between DECIMAL and FLOAT/DOUBLE are not exact: CAST(0.1::DOUBLE AS
+# DECIMAL(20,18)) is 0.100000000000000000, though the double is 0.1000000000000000055...
+# A decimal equals a float only when the float is its nearest one and its exact value
+# rounds back to the decimal at the decimal's scale.
+@pytest.mark.parametrize(
+    "lv, lt, rv, rt, changed",
+    [
+        ([Decimal("0.100000000000000000")], pa.decimal128(20, 18), [0.1], pa.float64(), 1),
+        ([Decimal("0.100000000000000006")], pa.decimal128(20, 18), [0.1], pa.float64(), 0),
+        ([Decimal("0.100000000")], pa.decimal128(10, 9), [0.1], pa.float32(), 1),
+        ([Decimal("0.100000001")], pa.decimal128(10, 9), [0.1], pa.float32(), 0),
+        ([Decimal("1.10000000")], pa.decimal128(18, 8), [1.1], pa.float32(), 1),
+        ([Decimal("1.10000002")], pa.decimal128(18, 8), [1.1], pa.float32(), 0),
+        ([Decimal("0.10")], pa.decimal128(4, 2), [0.1], pa.float32(), 0),
+        ([Decimal("0.12345678901234567890123456789")], pa.decimal128(38, 29),
+         [0.12345678901234567890123456789], pa.float64(), 1),
+    ],
+)
+@pytest.mark.parametrize("tol", [None, 1e-30])
+def test_decimal_against_float_uses_exact_digits(tmp_path, lv, lt, rv, rt, changed, tol):
+    assert _changed(tmp_path, lv, lt, rv, rt, tolerance=tol) == changed
+
+
 def test_hugeint_and_uhugeint_are_compared_exactly():
     import duckdb
 
@@ -92,6 +115,18 @@ def test_hugeint_and_uhugeint_are_compared_exactly():
         "UHUGEINT",
     )
     assert con.execute(f"SELECT {sql}").fetchone()[0] is False
+
+
+@pytest.mark.parametrize("value, equal", [(-(2**127), True), (2**100, True), (2**100 + 1, False)])
+def test_hugeint_against_double(value, equal):
+    """DuckDB 1.x casts the double -2^127 to NULL as a HUGEINT; the value is still equal."""
+    import duckdb
+
+    from lakesift.core import _same
+
+    con = duckdb.connect()
+    sql = _same(f"CAST('{value}' AS HUGEINT)", f"CAST('{value}' AS DOUBLE)", "HUGEINT", "DOUBLE")
+    assert con.execute(f"SELECT {sql}").fetchone()[0] is equal
 
 
 @pytest.mark.parametrize("tol", [0.0, 0.5])

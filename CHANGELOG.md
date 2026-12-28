@@ -60,6 +60,9 @@ result; none removes a flag.
    `UHUGEINT`) as doubles, so `2^53 + 1` equalled `2^53`: in value columns, in key joins (rows
    paired that should not), with duplicate keys and under `--tolerance`. Now two values of
    different types are equal only when each converts to the other's type and back unchanged.
+   Under `--tolerance`, an integer or decimal against a float is within tolerance when the exact
+   difference of the stored values is at most the tolerance (`2^53 + 1` is within `1` of the
+   double `2^53`, not within `0.5`).
    *Migrate:* expect more changed cells, or added/removed rows instead of pairs, where a column
    changed type and the values really differ.
 10. **Nanosecond timestamps with a time zone keep their nanoseconds.**
@@ -83,6 +86,14 @@ Also changed in this release (behavior, not format):
 
 ### Fixed (no change in output format)
 
+- A `DECIMAL` compared with a `FLOAT` or `DOUBLE` went through DuckDB's casts between them,
+  which are not exact: `DECIMAL(20,18)` `0.100000000000000000` equalled the double `0.1` (whose
+  value is `0.1000000000000000055…`), also under `--tolerance`, and with DuckDB 1.x
+  `DECIMAL(10,9)` `0.100000000` equalled the `FLOAT` `0.1`. Both conversions now use exact digits.
+- `--tolerance` between a `DECIMAL` or integer and a `FLOAT`/`DOUBLE` counted a value that does
+  not convert to a double and back unchanged as within tolerance only when exactly equal, so
+  `DECIMAL(38,18)` `62334734.7957` against its nearest double was reported different at any
+  tolerance. The difference is now taken exactly.
 - A `TIMESTAMP` outside years 1677-2262 compared with a `TIMESTAMP_NS` column ended the diff with
   a conversion error.
 - With DuckDB 2.x, a diff of a Parquet file with a timestamp-with-zone column failed with
@@ -151,6 +162,12 @@ Also changed in this release (behavior, not format):
 ### Added (preview, not a stable API yet)
 
 - `lakesift.engine`: bucket-hash comparison engine for DuckDB sources and Postgres 14+ (read-only,
-  snapshot per pass, recheck of in-flight rows). Redshift and Databricks are **not supported**;
-  they are design targets only.
-- `pip install 'lake-sift[postgres]'` extra (psycopg).
+  snapshot per pass, recheck of in-flight rows). Python API only: the `lake-sift` command and the
+  GitHub Action do not use it yet. Redshift and Databricks are **not supported**; they are design
+  targets only.
+  It follows the same comparison rules as `diff()` (`lakesift.rules`) and refuses, with an error,
+  what it cannot decide by them: column pairs compared as text (text vs number, `BOOLEAN` vs
+  `INTEGER`, `UUID` vs `VARCHAR`), key pairs of different kinds, `TIME`, `INTERVAL`, LIST, STRUCT
+  and MAP columns, a Postgres decimal against a float, and a decimal without a declared scale
+  against a float. It has no `--tolerance` or `--ignore-case`.
+- `pip install 'lake-sift[postgres]'` extra (psycopg), for `lakesift.engine`.
