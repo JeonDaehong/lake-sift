@@ -223,11 +223,21 @@ def _unquoted_words(sql: str) -> list[str]:
     return words
 
 
+_QIDENT = r'"(?:[^"]|"")+"'
+_LOCK_SHARE = re.compile(rf"LOCK TABLE {_QIDENT}(?:\.{_QIDENT})?(?:, {_QIDENT}(?:\.{_QIDENT})?)* "
+                         r"IN ACCESS SHARE MODE")
+
+
 def check_read_only(sql: str) -> str:
     """``sql`` unchanged when it is a read lake-sift may send; WriteRefused otherwise.
 
-    The message names the offending word only, never the statement (it may hold a table name
-    the user did not want in a log)."""
+    The one exception to "starts with a read word" is ``LOCK TABLE <quoted names> IN ACCESS
+    SHARE MODE``, the weakest lock, which only keeps TRUNCATE and ALTER TABLE out while lake-sift
+    reads. The message names the offending word only, never the statement (it may hold a table
+    name the user did not want in a log)."""
+    if _LOCK_SHARE.fullmatch(sql):
+        _unquoted_words(sql)  # still no separator, comment or stray quote
+        return sql
     words = _unquoted_words(sql)
     if not words or words[0] not in _READ_STATEMENTS:
         raise WriteRefused(f"refused to send a statement starting with {words[0] if words else 'nothing'}")
@@ -306,6 +316,9 @@ class PostgresSide(Side):
                 _run(cur, "SET bytea_output = 'hex'")
                 _run(cur, "SET DateStyle = 'ISO, YMD'")
                 _run(cur, "SET IntervalStyle = 'postgres'")
+                # A row-level security policy would hide rows without an error, and the hidden
+                # rows would never be compared. Off, PostgreSQL refuses such a query instead.
+                _run(cur, "SET row_security = off")
                 if parallel_workers is not None:
                     # Per-session planner setting; lets the bucket scan run as a parallel query.
                     _run(cur, "SELECT set_config('max_parallel_workers_per_gather', %s, false)",
@@ -330,15 +343,16 @@ class PostgresSide(Side):
         info = self._conn.info
         return (info.host, info.port, info.dbname)
 
-    def _query(self, sql: str, params: Sequence[Any] | None = None) -> list[tuple]:
+    def _query(self, sql: str, params: Sequence[Any] | None = None, *,
+               fetch: bool = True) -> list[tuple]:
         import psycopg
 
         try:
             with self._conn.cursor() as cur:
                 _run(cur, sql, params)
-                return cur.fetchall()
+                return cur.fetchall() if fetch else []
         except psycopg.Error as exc:
-            raise SideError(f"PostgreSQL error: {_first_line(exc)}") from None
+            raise _pg_error(exc) from None
 
     def _relation_bytes(self) -> int | None:
         rows = self._query("SELECT pg_relation_size(to_regclass(%s))", (self._from,))
@@ -369,9 +383,20 @@ class PostgresSide(Side):
         self.metrics.scans += 1
         return int(self._query(f"SELECT count(*) FROM {self._from}")[0][0])
 
-    def begin_pass(self, snapshot_id: str | None = None) -> None:
+    # Settings every pass depends on; set again inside the transaction (a connection pooler may
+    # hand over another session between transactions) and read back before any row is read.
+    _PASS_SETTINGS = (("row_security", "off"), ("extra_float_digits", "1"),
+                      ("bytea_output", "hex"), ("DateStyle", "ISO, YMD"),
+                      ("IntervalStyle", "postgres"))
+
+    def begin_pass(self, snapshot_id: str | None = None, also_lock: Sequence[str] = ()) -> None:
         """Open the pass's transaction. ``snapshot_id`` (from another session's
-        :meth:`export_snapshot` on the same server) makes this pass see that session's snapshot."""
+        :meth:`export_snapshot` on the same server) makes this pass see that session's snapshot.
+
+        The table (and ``also_lock``, quoted names of other tables on this server) is locked in
+        ACCESS SHARE mode before the snapshot is taken, so a TRUNCATE or a table-rewriting ALTER
+        TABLE cannot commit in between and make the table look empty to the snapshot (the MVCC
+        caveat). Then the session settings are read back inside the transaction."""
         with self._conn.cursor() as cur:
             if self.snapshot or snapshot_id:
                 _run(cur, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -382,6 +407,11 @@ class PostgresSide(Side):
                 if not _SNAPSHOT_ID.match(snapshot_id):
                     raise SideError("unexpected snapshot id from the server")
                 _run(cur, f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
+            for name, value in self._PASS_SETTINGS:
+                _run(cur, f"SET LOCAL {name} = '{value}'")
+            _run(cur, "SET LOCAL TIME ZONE 'UTC'")
+            # Wait for a running ALTER TABLE at most this long, then fail (exit 2).
+            _run(cur, "SET LOCAL lock_timeout = '60s'")
             # The bucket scan groups ~B buckets; Postgres often plans a sort of every row (it
             # spilled ~80 MB per worker for 500k wide rows) where a hash aggregate is 2x faster.
             # The pass only runs our own aggregate / filter queries, none of which need a sort.
@@ -390,6 +420,29 @@ class PostgresSide(Side):
             # expressions are free and skips the parallel partial aggregate. Measured on 1M rows:
             # bucket scan 0.72 -> 0.39 s (native), 1.79 -> 0.96 s (portable).
             _run(cur, "SET LOCAL cpu_operator_cost = 1")
+        try:
+            self._query(f"LOCK TABLE {', '.join([self._from, *also_lock])} IN ACCESS SHARE MODE",
+                        fetch=False)
+        except SideError as e:
+            raise SideError(f"cannot lock {self.label} for reading: {e}") from None
+        # The first query of the transaction: the snapshot is taken here, after the lock.
+        names = [n for n, _ in self._PASS_SETTINGS]
+        got = self._query("SELECT " + ", ".join(f"current_setting('{n}')" for n in names)
+                          + ", current_setting('transaction_read_only'), "
+                          "current_setting('transaction_isolation'), "
+                          "CAST(EXTRACT(TIMEZONE FROM now()) AS integer)")[0]
+        for (name, value), have in zip(self._PASS_SETTINGS, got):
+            if have != value:
+                raise SideError(f"PostgreSQL did not keep {name} = {value} inside the transaction "
+                                f"(it is {have}); connect to the server directly, not through a "
+                                "pooler that drops session settings")
+        read_only, isolation, utc_offset = got[len(names):]
+        if read_only != "on":
+            raise SideError("PostgreSQL did not start a read-only transaction")
+        if (self.snapshot or snapshot_id) and isolation != "repeatable read":
+            raise SideError("PostgreSQL did not start a repeatable read transaction")
+        if int(utc_offset) != 0:
+            raise SideError("PostgreSQL did not keep the time zone at UTC inside the transaction")
 
     def export_snapshot(self) -> str:
         """The id of this pass's snapshot, for another session on the same server."""
@@ -432,10 +485,20 @@ class PostgresSide(Side):
                         return
                     yield rows
         except psycopg.Error as exc:
-            raise SideError(f"PostgreSQL error: {_first_line(exc)}") from None
+            raise _pg_error(exc) from None
 
     def close(self) -> None:
         self._conn.close()
+
+
+def _pg_error(exc: BaseException) -> "SideError":
+    """A PostgreSQL error as a SideError, saying what to do for the ones lake-sift provokes."""
+    text = _first_line(exc)
+    if getattr(exc, "sqlstate", None) == "42501" and "row-level security" in text:
+        return SideError("row-level security would hide rows of this table from this role, so "
+                         "the comparison would be incomplete; connect as a role with BYPASSRLS "
+                         f"or as the table owner (PostgreSQL: {text})")
+    return SideError(f"PostgreSQL error: {text}")
 
 
 def _first_line(exc: BaseException) -> str:

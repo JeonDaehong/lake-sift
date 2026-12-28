@@ -102,7 +102,8 @@ def test_inexact_types_are_refused_with_a_reason(pg_type):
 @pytest.mark.parametrize("sql", [
     "SELECT 1", 'SELECT "a;b" FROM "t"', "SELECT 'x;--'", 'SELECT "drop" FROM "insert"',
     "SET TRANSACTION SNAPSHOT '00000003-0000001B-1'", "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-    "ROLLBACK", "SHOW transaction_read_only",
+    "ROLLBACK", "SHOW transaction_read_only", 'LOCK TABLE "public"."t" IN ACCESS SHARE MODE',
+    'LOCK TABLE "s"."a;b", "t" IN ACCESS SHARE MODE',
 ])
 def test_guard_lets_reads_through(sql):
     assert check_read_only(sql) == sql
@@ -113,7 +114,8 @@ def test_guard_lets_reads_through(sql):
     "SELECT 1; DROP TABLE t", "SELECT * INTO x FROM t", "SELECT 1 -- x", "SELECT /* x */ 1",
     "SELECT $$a$$", "SELECT 'open", "COPY t TO STDOUT", "CREATE TABLE t (a int)",
     "SELECT nextval('s')", "SELECT 1 FOR UPDATE", "COMMIT", "CALL p()", "DO 'x'", "", "VACUUM",
-    "SELECT \"a\" FROM t; SELECT 1",
+    "SELECT \"a\" FROM t; SELECT 1", 'LOCK TABLE "t" IN ACCESS EXCLUSIVE MODE', "LOCK TABLE t IN ACCESS SHARE MODE",
+    'LOCK TABLE "t" IN ACCESS SHARE MODE; DROP TABLE "t"', 'LOCK TABLE "t"', 'LOCK "t" IN ACCESS SHARE MODE',
 ])
 def test_guard_refuses_everything_else(sql):
     with pytest.raises(WriteRefused):
@@ -159,6 +161,8 @@ class _Cursor:
 class FakeConnection:
     info = _Info()
 
+    settings = ("off", "1", "hex", "ISO, YMD", "postgres", "on", "repeatable read", 0)
+
     def __init__(self, columns):
         self.columns, self.statements = columns, []
 
@@ -174,6 +178,8 @@ class FakeConnection:
             return list(self.columns)
         if "reltuples" in sql:
             return [(3.0,)]
+        if "current_setting('row_security')" in sql:
+            return [self.settings]
         if "transaction_isolation" in sql:
             return [("repeatable read", "on", "2026-01-01 00:00:00+00")]
         return []
@@ -233,6 +239,33 @@ def test_every_statement_is_a_quoted_read(tmp_path, monkeypatch, engine):
     begins = [s for s in sent if s.startswith("BEGIN")]
     assert begins and all(s.endswith("READ ONLY") for s in begins)
     assert sum(s == "ROLLBACK" for s in sent) == len(begins)
+    assert "SET row_security = off" in sent
+    # inside every pass: settings again, the lock, then the read-back, before any data query
+    for i, s in enumerate(sent):
+        if s.startswith("BEGIN"):
+            rest = sent[i + 1:]
+            assert "SET LOCAL row_security = 'off'" in rest[:12]
+            lock = next(j for j, x in enumerate(rest) if x.startswith("LOCK TABLE"))
+            assert rest[lock] == 'LOCK TABLE "public"."x""; DROP TABLE victim; --" IN ACCESS SHARE MODE'
+            assert "current_setting('row_security')" in rest[lock + 1]
+            assert not any(x.startswith("SELECT") for x in rest[:lock])
+
+
+@pytest.mark.parametrize("bad, needle", [
+    (0, "row_security"), (2, "bytea_output"), (5, "read-only"), (6, "repeatable read"), (7, "UTC"),
+])
+def test_a_setting_lost_inside_the_transaction_is_an_error(monkeypatch, bad, needle):
+    """A pooler that hands over another session between transactions loses session settings;
+    the pass reads them back and stops."""
+    from lakesift.engine.sides import PostgresSide, SideError
+
+    conns = _fake(monkeypatch, [("id", "bigint")])
+    side = PostgresSide("", "t")
+    wrong = list(FakeConnection.settings)
+    wrong[bad] = {0: "on", 2: "escape", 5: "off", 6: "read committed", 7: 32400}[bad]
+    conns[0].settings = tuple(wrong)
+    with pytest.raises(SideError, match=needle):
+        side.begin_pass()
 
 
 def test_an_injected_statement_never_reaches_the_connection(monkeypatch):

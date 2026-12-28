@@ -655,3 +655,127 @@ def test_char_padding_follows_postgresql(pg, tmp_path):
     j = json.loads(out)
     # PostgreSQL stores 'ab' and 'ab  ' alike in character(4); the Parquet 'ab  ' differs
     assert code == 1 and [c["key"]["id"] for c in j["changed_cells"]] == [2]
+
+
+# -- rows the role cannot see, and tables changed under the snapshot ----------------------------
+
+
+def _role(pg, name, extra=""):
+    """A login role unique to this database (roles are shared by the whole server)."""
+    db = re.sub(r"\W", "_", pg.execute("SELECT current_database()").fetchone()[0])
+    role = f"lsr_{name}_{db}"
+    if not pg.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchall():
+        pg.execute(f'CREATE ROLE "{role}" LOGIN {extra}')
+    pg.execute(f'GRANT USAGE ON SCHEMA public TO "{role}"')
+    return role
+
+
+def _rls_table(pg, tmp_path):
+    """rls_t: 100 rows; a policy shows a reader only the even ids. The Parquet side has all."""
+    pg.execute("DROP VIEW IF EXISTS rls_v_reader, rls_v_owner")
+    pg.execute("DROP TABLE IF EXISTS rls_t")
+    pg.execute("CREATE TABLE rls_t (id int, v int)")
+    pg.execute("INSERT INTO rls_t SELECT i, i * 2 FROM generate_series(1, 100) i")
+    pg.execute("ALTER TABLE rls_t ENABLE ROW LEVEL SECURITY")
+    pg.execute("CREATE POLICY even_only ON rls_t FOR SELECT USING (id % 2 = 0)")
+    pg.execute("ANALYZE rls_t")
+    return _parquet(tmp_path / "r.parquet", "SELECT CAST(i AS INTEGER) AS id, CAST(i * 2 AS INTEGER) "
+                    "AS v FROM range(1, 101) t(i)")
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+def test_rows_hidden_by_row_level_security_are_an_error(pg, tmp_path, monkeypatch, engine):
+    rp = _rls_table(pg, tmp_path)
+    reader = _role(pg, "rls_reader")
+    pg.execute(f'GRANT SELECT ON rls_t TO "{reader}"')
+    # a view owned by the reader: the policy applies to the view owner, so it filters too
+    pg.execute("CREATE VIEW rls_v_reader AS SELECT * FROM rls_t")
+    pg.execute(f'ALTER VIEW rls_v_reader OWNER TO "{reader}"')
+    # a view owned by the table owner, who is not subject to the policy: every row
+    pg.execute("CREATE VIEW rls_v_owner AS SELECT * FROM rls_t")
+    pg.execute(f'GRANT SELECT ON rls_v_owner TO "{reader}"')
+    monkeypatch.setenv("PGUSER", reader)
+    for table in ("rls_t", "rls_v_reader"):
+        code, out, err = _run([f"postgres:{table}", rp, "-k", "id", "--engine", engine])
+        assert code == 2, (table, out, err)
+        assert "row-level security would hide rows" in err and "BYPASSRLS" in err, err
+    code, out, err = _run(["postgres:rls_v_owner", rp, "-k", "id", "--engine", engine])
+    assert code == 0, (out, err)
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+def test_a_role_that_bypasses_row_level_security_compares_every_row(pg, tmp_path, monkeypatch, engine):
+    rp = _rls_table(pg, tmp_path)
+    bypass = _role(pg, "rls_bypass", "BYPASSRLS")
+    pg.execute(f'GRANT SELECT ON rls_t TO "{bypass}"')
+    monkeypatch.setenv("PGUSER", bypass)
+    code, out, err = _run(["postgres:rls_t", rp, "-k", "id", "--engine", engine, "--json"])
+    assert code == 0, (out, err)
+    pg.execute("UPDATE rls_t SET v = 0 WHERE id = 3")  # an odd id: the policy would hide it
+    code, out, err = _run(["postgres:rls_t", rp, "-k", "id", "--engine", engine, "--json"])
+    assert code == 1, (out, err)
+    assert [c["key"]["id"] for c in json.loads(out)["changed_cells"]] == [3]
+
+
+def test_the_table_owner_compares_every_row(pg, tmp_path):
+    rp = _rls_table(pg, tmp_path)  # the test connection's role owns rls_t
+    pg.execute("DELETE FROM rls_t WHERE id = 5")
+    code, out, err = _run(["postgres:rls_t", rp, "-k", "id", "--json"])
+    assert code == 1, (out, err)
+    assert json.loads(out)["summary"]["added"] == 1
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+def test_columns_changed_before_the_snapshot_are_an_error(pg, server, tmp_path, monkeypatch, engine):
+    """The columns are planned from the catalog before the pass; a column added or retyped
+    in between is caught inside the pass."""
+    from lakesift.engine.sides import PostgresSide
+
+    _big(pg, n=200)
+    rp = _parquet(tmp_path / "r.parquet", "SELECT CAST(i AS INTEGER) AS id, CAST(i * 2 AS INTEGER) AS v, "
+                  "md5(CAST(i AS VARCHAR)) AS s FROM range(1, 201) t(i)")
+    real = PostgresSide.begin_pass
+    writer = psycopg.connect(server, autocommit=True)
+
+    def begin(self, *a, **kw):
+        writer.execute("ALTER TABLE big ALTER COLUMN v TYPE bigint")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(PostgresSide, "begin_pass", begin)
+    try:
+        code, out, err = _run(["postgres:big", rp, "-k", "id", "--engine", engine])
+    finally:
+        writer.close()
+    assert code == 2 and "changed while lake-sift was reading" in err, (out, err)
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+def test_truncate_and_rewrite_wait_for_the_comparison(pg, server, tmp_path, monkeypatch, engine):
+    """TRUNCATE and a rewriting ALTER TABLE are not MVCC-safe: committed after the snapshot,
+    the table would look empty. The pass locks the table before its snapshot, so they wait."""
+    _big(pg, n=300)
+    rp = _parquet(tmp_path / "r.parquet", "SELECT CAST(i AS INTEGER) AS id, CAST(i * 2 AS INTEGER) AS v, "
+                  "md5(CAST(i AS VARCHAR)) AS s FROM range(1, 301) t(i)")
+    pg.execute("UPDATE big SET v = -1 WHERE id = 9")  # so the bucket engine reads a bucket
+    real = PostgresSource.fetch
+    writer = psycopg.connect(server, autocommit=True)
+    writer.execute("SET lock_timeout = '300ms'")
+    blocked = []
+
+    def fetch(self, *a, **kw):
+        for ddl in ("TRUNCATE big", "ALTER TABLE big ALTER COLUMN s TYPE varchar(40)"):
+            try:
+                writer.execute(ddl)
+            except psycopg.errors.LockNotAvailable:
+                blocked.append(ddl)
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(PostgresSource, "fetch", fetch)
+    try:
+        code, out, err = _run(["postgres:big", rp, "-k", "id", "--json", "--engine", engine])
+    finally:
+        writer.close()
+    assert blocked == ["TRUNCATE big", "ALTER TABLE big ALTER COLUMN s TYPE varchar(40)"]
+    assert code == 1, (out, err)
+    j = json.loads(out)
+    assert j["summary"]["changed"] == 1 and j["summary"]["removed"] == 0

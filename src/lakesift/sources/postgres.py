@@ -207,6 +207,7 @@ class PostgresSource:
     def __init__(self, table: str, *, schema: str = "public", service: str | None = None) -> None:
         self.table, self.schema, self.service = table, schema, service
         self._side = None
+        self._reads: list[ColumnRead] | None = None
 
     @classmethod
     def from_spec(cls, rest: str) -> "PostgresSource":
@@ -244,6 +245,7 @@ class PostgresSource:
             finally:
                 self._side.close()
                 self._side = None
+                self._reads = None
 
     def same_server(self, other: Any) -> bool:
         return (isinstance(other, PostgresSource) and other._side is not None
@@ -251,16 +253,35 @@ class PostgresSource:
                 and self.side().server_identity() == other.side().server_identity())
 
     # -- schema --------------------------------------------------------------------------
-    def column_reads(self) -> list[ColumnRead]:
+    def _catalog(self) -> list[tuple[str, str]]:
         from lakesift.engine.sides import SideError
 
         try:
-            cols = self.side().columns()
+            return self.side().columns()
         except SideError as e:
             from lakesift.core import DiffError
 
             raise DiffError(redact_error(str(e))) from None
-        return [column_plan(n, t) for n, t in cols]
+
+    def column_reads(self) -> list[ColumnRead]:
+        """The columns and how each is read, from the catalog when first asked (before any
+        pass); :meth:`verify_columns` checks them again inside the pass."""
+        if self._reads is None:
+            self._reads = [column_plan(n, t) for n, t in self._catalog()]
+        return self._reads
+
+    def verify_columns(self) -> None:
+        """Inside a pass (the table locked, the snapshot taken): DiffError when the columns or
+        their types are no longer those the comparison was planned with."""
+        if self._reads is None:
+            return
+        now = self._catalog()
+        if now != [(c.name, c.pg_type) for c in self._reads]:
+            from lakesift.core import DiffError
+
+            raise DiffError(f"the columns of {self.label} changed while lake-sift was reading "
+                            "them (a column was added, dropped or retyped); run the comparison "
+                            "again")
 
     def duckdb_schema(self) -> dict[str, str]:
         """Column -> the DuckDB type it is read as; a type with no exact counterpart keeps
@@ -337,6 +358,7 @@ class PostgresSource:
             self.refuse_inexact(columns)
         side.begin_pass()
         try:
+            self.verify_columns()
             self.fetch(con, name, columns)
         finally:
             side.end_pass()

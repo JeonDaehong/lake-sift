@@ -897,14 +897,24 @@ command line, and none is printed in errors or written to the report.
 
 **Read-only.** The session is set to read-only, every query runs in a `READ ONLY`
 transaction, and lake-sift refuses before sending any statement that is not a single `SELECT`,
-`SET`, `BEGIN`, `ROLLBACK` or `SHOW`. The user needs only `SELECT` on the table (and `USAGE`
-on its schema). Table and column names are always quoted.
+`SET`, `BEGIN`, `ROLLBACK` or `SHOW` (or a `LOCK TABLE ... IN ACCESS SHARE MODE`, see below).
+The user needs only `SELECT` on the table (and `USAGE` on its schema). Table and column names
+are always quoted. Row-level security is turned off for the session (`row_security = off`), so a
+table or view whose policy would hide rows from the user is an error (exit 2) instead of a
+comparison of only the visible rows; connect as the table owner or a role with `BYPASSRLS`.
+The session settings the comparison depends on are set again inside each transaction and read
+back, so a connection pooler that drops them makes the run fail instead of compare wrongly.
 
 **What is read.** With the default engine the bucket scan runs inside PostgreSQL: it computes
 one checksum per bucket of rows, and only the rows of the buckets whose checksums differ are
 read into lake-sift and compared exactly. If more than 30% of the buckets differ, every row is
 read. The scan and the read run in one `REPEATABLE READ READ ONLY` transaction, so they see
-one snapshot; two tables on the same server share one snapshot. A Parquet, Iceberg or Delta
+one snapshot; two tables on the same server share one snapshot. The table is locked in
+`ACCESS SHARE` mode before the snapshot is taken, the weakest lock, so a `TRUNCATE` or a
+table-rewriting `ALTER TABLE`, which would make it look empty to the snapshot, waits until the
+comparison ends (and the comparison waits at most 60 s for one already running). The columns
+are read from the catalog before the transaction and checked again inside it; if they changed,
+the run is an error (exit 2). A Parquet, Iceberg or Delta
 side is not at the same point in time as the database: rows written to PostgreSQL after the
 snapshot are not seen, and nothing is re-checked. stderr and the JSON's `"engine"` field say how
 many rows were read from each database, and when the snapshot was taken. `--engine sql` reads

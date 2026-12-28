@@ -661,12 +661,19 @@ def _begin_db_passes(left: Any, right: Any, sides: list) -> bool:
     two database sides on the same server share one snapshot. Returns whether they do.
     The caller ends the passes (``end_pass`` is a no-op on a side that has none)."""
     lside, rside = sides
-    lside.begin_pass()
-    if _is_database(left) and _is_database(right) and left.same_server(right):
+    shared = _is_database(left) and _is_database(right) and left.same_server(right)
+    if shared:
+        # The left pass locks both tables before its snapshot, which the right pass then
+        # imports: neither table can be truncated or rewritten in between.
+        lside.begin_pass(also_lock=[rside.source_sql()])
         rside.begin_pass(snapshot_id=lside.export_snapshot())
-        return True
-    rside.begin_pass()
-    return False
+    else:
+        lside.begin_pass()
+        rside.begin_pass()
+    for src in (left, right):
+        if _is_database(src):
+            src.verify_columns()  # the plan was made from the catalog before the pass
+    return shared
 
 
 def _db_info(sources: dict, shared: bool, rows: dict, passes: dict) -> dict:
@@ -706,7 +713,7 @@ def _read_databases(con, left, right, proj) -> tuple[dict, Any, Any]:
 class _NoPass:
     """Stands in for a file side where only database sides take passes."""
 
-    def begin_pass(self, snapshot_id: str | None = None) -> None:
+    def begin_pass(self, snapshot_id: str | None = None, also_lock=()) -> None:
         pass
 
     def end_pass(self) -> None:
