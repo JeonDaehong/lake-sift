@@ -590,6 +590,61 @@ def schema_diff(left: "Source", right: "Source", *, compare_types: bool = True) 
     )
 
 
+ENGINES = ("sql", "bucket")
+
+# Above this share of differing buckets every row is compared anyway (a scattered change
+# touches nearly every bucket, and filtering by bucket then only adds work).
+_BUCKET_ALL_RATIO = 0.3
+# Rows per bucket the scan aims for (tests set it low to get many buckets from small tables).
+_BUCKET_ROWS = 2000
+
+
+def _bucket_prefilter(con, key: list[str], compare_cols: list[str], allow_duplicates: bool) -> dict:
+    """Bucket-scan views `l_src`/`r_src` and define `l_all`/`r_all` as the rows of the differing
+    buckets. Returns the engine report for `DiffResult.engine`.
+
+    NULL keys and (without allow_duplicates) duplicate keys are counted over all rows by the scan
+    itself, since the later checks only see the rows kept."""
+    from lakesift.engine import DuckDBSide, EngineError, EngineOptions, scan_buckets
+
+    def all_rows(reason: str | None, used: str) -> dict:
+        con.execute("CREATE OR REPLACE VIEW l_all AS SELECT * FROM l_src")
+        con.execute("CREATE OR REPLACE VIEW r_all AS SELECT * FROM r_src")
+        return {"requested": "bucket", "used": used, "reason": reason}
+
+    left, right = DuckDBSide(con, "l_src"), DuckDBSide(con, "r_src")
+    try:
+        scan = scan_buckets(left, right, key, columns=compare_cols,
+                            options=EngineOptions(bucket_rows=_BUCKET_ROWS,
+                                                  verify_key_unique=not allow_duplicates))
+    except EngineError as e:
+        return all_rows(f"the bucket engine cannot compare this by the rules ({e}); "
+                        "the SQL engine compared every row", "sql")
+    for label in ("left", "right"):
+        if scan.null_keys[label]:
+            raise DiffError(
+                f"{label} has {scan.null_keys[label]} row(s) with NULL in key columns {key}; "
+                "a NULL key cannot identify a row. Filter or fill them first."
+            )
+        if scan.duplicate_keys[label]:
+            raise DiffError(f"{label} has duplicate keys. Use --allow-duplicates to bypass.")
+    stats = {"buckets": scan.buckets, "differing_buckets": len(scan.differing),
+             "fingerprint": scan.fingerprint, "collision_bound": scan.collision_bound}
+    if len(scan.differing) > _BUCKET_ALL_RATIO * max(1, scan.nonempty):
+        # Most buckets differ: every row is compared (filtering would only add work).
+        return {**all_rows(None, "bucket"), **stats, "rows_compared": "all rows"}
+    # A plain table: the cursors DiffResult streams through do not see TEMP objects.
+    con.execute("CREATE OR REPLACE TABLE __lsr_buckets (b BIGINT)")
+    if scan.differing:
+        con.executemany("INSERT INTO __lsr_buckets VALUES (?)", [[b] for b in scan.differing])
+    for view, src, expr in (("l_all", "l_src", scan.left_bucket_sql),
+                            ("r_all", "r_src", scan.right_bucket_sql)):
+        con.execute(f"CREATE OR REPLACE VIEW {view} AS SELECT * FROM {src} "
+                    f"WHERE ({expr}) IN (SELECT b FROM __lsr_buckets)")
+    return {"requested": "bucket", "used": "bucket", "reason": None, **stats,
+            "rows_compared": "differing buckets"}
+
+
 def diff(
     left: "Source",
     right: "Source",
@@ -601,8 +656,15 @@ def diff(
     tolerance: float | None = None,
     ignore_case: bool = False,
     memory_limit: str | None = DEFAULT_MEMORY_LIMIT,
+    engine: str = "sql",
 ) -> DiffResult:
     """Compare `left` and `right` cell by cell, keyed on `key`.
+
+    `engine="bucket"` first runs the bucket scan of `lakesift.engine` over both sides and then
+    compares exactly, as `"sql"` does, only the rows of the buckets whose checksums differ, so
+    the join holds those rows instead of a whole side. The result is the same. A pair the bucket
+    scan cannot fingerprint by the rules (TIME, LIST, keys of different kinds, ...) is compared
+    by the SQL engine alone; `result.engine` says which engine ran and why.
 
     The returned `DiffResult` owns a live DuckDB connection. Since it streams rows/cells
     to the end, use it as `with diff(...) as result:` or call `result.close()` to close
@@ -619,6 +681,8 @@ def diff(
 
     if tolerance is not None and not (math.isfinite(tolerance) and tolerance >= 0):
         raise DiffError(f"tolerance must be a finite number >= 0, got {tolerance!r}")
+    if engine not in ENGINES:
+        raise DiffError(f"engine must be one of {', '.join(ENGINES)}, got {engine!r}")
 
     exclude_set = set(exclude or [])
     columns_filter = set(columns) if columns else None
@@ -689,8 +753,14 @@ def diff(
             proj = key + compare_cols  # compare_cols excludes key, so no duplicates
             lrel = left.to_relation(con, columns=proj)
             rrel = right.to_relation(con, columns=proj)
-        lrel.create_view("l_all", replace=True)
-        rrel.create_view("r_all", replace=True)
+        engine_info: dict[str, Any] = {"requested": engine, "used": "sql", "reason": None}
+        if engine == "bucket":
+            lrel.create_view("l_src", replace=True)
+            rrel.create_view("r_src", replace=True)
+            engine_info = _bucket_prefilter(con, key, compare_cols, allow_duplicates)
+        else:
+            lrel.create_view("l_all", replace=True)
+            rrel.create_view("r_all", replace=True)
 
         # --- NULL key ---
         # A NULL key has no identity: pairing it with the other side's NULL-key row would
@@ -784,6 +854,7 @@ def diff(
                 "changed_cells": n_changed_cells,
             },
             resource=con,
+            engine=engine_info,
         )
     except BaseException:
         # Failure before returning the result -> we close the connection (on success DiffResult owns it).

@@ -186,6 +186,7 @@ class DiffResult:
         changed_by_column: Sequence[tuple[str, int]] | None = None,
         counts: dict[str, int] | None = None,
         resource: Any = None,
+        engine: dict[str, Any] | None = None,
     ) -> None:
         self.key = list(key)
         self.schema_changes: list[SchemaChange] = list(schema_changes or [])
@@ -197,6 +198,8 @@ class DiffResult:
         self.changed_by_column: list[tuple[str, int]] = list(changed_by_column or [])
         self._counts = counts or {}
         self._resource = resource  # owned DuckDB connection (responsible for closing it)
+        # Which engine ran ("used"), which was asked for, and why they differ ("reason").
+        self.engine: dict[str, Any] = dict(engine or {"requested": "sql", "used": "sql", "reason": None})
 
     # --- lazy accessors (fresh on every access) ---
     @property
@@ -260,6 +263,7 @@ class DiffResult:
         return {
             "key": self.key,
             "values": values_label(show_values),
+            "engine": self.engine,
             "summary": self.summary(),
             "schema_changes": [_schema_change_obj(c) for c in self.schema_changes],
             "changed_by_column": [_col_count_obj(t) for t in self.changed_by_column],
@@ -296,6 +300,7 @@ class DiffResult:
         stream.write("{")
         stream.write('"key":' + dump(self.key))
         stream.write(',"values":' + dump(values_label(show_values)))
+        stream.write(',"engine":' + dump(self.engine))
         stream.write(',"summary":' + dump(self.summary()))
         stream.write(',"schema_changes":')
         array(self.schema_changes, _schema_change_obj)
