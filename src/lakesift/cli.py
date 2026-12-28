@@ -225,6 +225,13 @@ def main(
         help="Cap the engine's memory (e.g. 1GB, 8GB); beyond it work spills to the temp "
         "directory. 'none' = DuckDB default (80%% of RAM)",
     ),
+    engine: str = typer.Option(
+        "sql", "--engine",
+        help="sql: compare every row in DuckDB. bucket: checksum both sides by key bucket first "
+        "and compare only the rows of differing buckets (same result; the join holds only "
+        "those rows). Pairs the bucket engine cannot fingerprint go to the sql engine; the "
+        "output says so.",
+    ),
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
     ),
@@ -283,6 +290,7 @@ def _main(
     tolerance: Optional[float],
     ignore_case: bool,
     memory_limit: str,
+    engine: str,
     sample: Optional[int],
     show_values: bool,
     top: int,
@@ -322,6 +330,7 @@ def _main(
         # 0 only when the sides are provably identical; otherwise they *may* differ.
         raise typer.Exit(code=0 if p.is_empty() else 1)
 
+    stamps = None if schema_only else _input_stamps((left, right))
     try:
         upstreams = _parse_upstreams(upstream)
         if schema_only:
@@ -342,12 +351,15 @@ def _main(
                 tolerance=tolerance,
                 ignore_case=ignore_case,
                 memory_limit=None if memory_limit.strip().lower() == "none" else memory_limit,
+                engine=engine,
             )
     except Exception as e:
         # DiffError is the expected case; any other exception (read failures, etc.) is
         # also treated as comparison-not-possible and mapped to exit code 2.
         err.print(f"[red]error:[/red] {escape(error_text(e, show_values))}")
         raise typer.Exit(code=2)
+
+    _report_engine(err, getattr(result, "engine", None))
 
     # Only override the renderer's default row cap when --sample was given.
     row_cap = {} if sample is None else {"max_rows": sample}
@@ -381,6 +393,11 @@ def _main(
                     **row_cap,
                 )
             empty = result.is_empty()
+        if stamps is not None and _input_stamps((left, right)) != stamps:
+            raise DiffError(
+                "an input file changed while it was being compared; the result above mixes "
+                "two versions of it. Compare files that are not being written."
+            )
     except Exception as e:
         err.print(
                 "[red]error:[/red] failed while writing results (output is incomplete): "
@@ -389,6 +406,42 @@ def _main(
         raise typer.Exit(code=2)
 
     raise typer.Exit(code=0 if empty else 1)
+
+
+def _input_stamps(specs) -> Optional[dict]:
+    """Size and modification time of every local Parquet file the operands name (a glob is
+    expanded), so a file rewritten during the comparison can be caught. Both engines read a
+    source more than once; a change between the reads would mix two versions."""
+    import glob as _glob
+    import os as _os
+
+    out: dict = {}
+    for spec in specs:
+        if spec.startswith((_ICEBERG_PREFIX, _DELTA_PREFIX, _SQL_PREFIX)) or "://" in spec:
+            continue
+        paths = sorted(_glob.glob(spec)) if _glob.has_magic(spec) else [spec]
+        out[spec] = []
+        for p in paths:
+            try:
+                st = _os.stat(p)
+                out[spec].append((p, st.st_size, st.st_mtime_ns))
+            except OSError:
+                out[spec].append((p, None, None))
+    return out
+
+
+def _report_engine(err: Console, info: Optional[dict]) -> None:
+    """Say on stderr which engine compared, when it was asked for or replaced (stdout stays
+    the report; `--json` carries the same in its "engine" field)."""
+    if not info or info.get("requested") == "sql":
+        return
+    line = f"engine: {info['used']}"
+    if info.get("used") == "bucket":
+        line += (f" ({info.get('differing_buckets')} of {info.get('buckets')} buckets differ; "
+                 f"compared {info.get('rows_compared')})")
+    if info.get("reason"):
+        line += f" - {info['reason']}"
+    err.print(escape(line))
 
 
 def _tolerate_console_encoding() -> None:

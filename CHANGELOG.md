@@ -148,6 +148,12 @@ Also changed in this release (behavior, not format):
 
 ### Added
 
+- `--engine bucket` (CLI) and `diff(engine="bucket")`: a bucket checksum scan of both sides
+  first, then the exact comparison of only the rows of the differing buckets. Same report,
+  JSON and exit code as `--engine sql` (the default). Pairs the scan cannot fingerprint go to
+  the SQL engine. The JSON has a new `"engine"` field saying which engine ran and why.
+- A local Parquet input whose size or modification time changes during the run is an error
+  (exit 2), with either engine.
 - A changed `DATE` or `TIMESTAMP` before 1582-10-15 whose values are apart by exactly the
   Julian/Gregorian gap of that date carries a note, `possible Julian/Gregorian calendar shift`
   (`CellChange.note`, `"note"` in `--json`). It is still reported as changed.

@@ -561,3 +561,76 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
         metrics={"left": left.metrics.to_dict(), "right": right.metrics.to_dict()},
         collision_bound=same_buckets * 2.0 ** -64, window=(t0, t1), notes=notes,
     )
+
+
+@dataclass
+class BucketScan:
+    """The bucket scan alone: which buckets differ, and the SQL that puts a row in a bucket.
+
+    Used by ``lakesift.diff(engine="bucket")``: rows of buckets whose checksums match are equal
+    by the rules (up to a 64-bit collision), so only the rows of the differing buckets need the
+    exact comparison. Every row of a key lands in the same bucket on both sides.
+    """
+
+    buckets: int
+    nonempty: int
+    differing: list[int]
+    left_bucket_sql: str
+    right_bucket_sql: str
+    rows_left: int
+    rows_right: int
+    null_keys: dict[str, int]
+    duplicate_keys: dict[str, int]
+    fingerprint: str
+    seconds: float
+
+    @property
+    def collision_bound(self) -> float:
+        return (self.nonempty - len(self.differing)) * 2.0 ** -64
+
+
+def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
+                 columns: Sequence[str] | None = None, exclude: Sequence[str] = (),
+                 options: EngineOptions | None = None) -> BucketScan:
+    """Run only the bucket scan (no fetch, no recheck). ``EngineError`` when a column pair cannot
+    be fingerprinted by the rules; NULL and duplicate keys are counted, not raised (duplicates only
+    when ``options.verify_key_unique``)."""
+    opt = options or EngineOptions()
+    key = list(key)
+    if not key:
+        raise EngineError("the bucket engine needs a key")
+    t0 = time.time()
+    key_plans, col_plans, _, _ = _plans(left, right, key, columns, exclude)
+    same_types = all(p.left_type == p.right_type for p in key_plans + col_plans)
+    strategy = opt.fingerprint
+    if strategy == "auto":
+        strategy = ("native" if left.dialect.name == right.dialect.name
+                    and left.dialect.supports_native and same_types else "portable")
+    elif strategy == "native" and not (same_types and left.dialect.name == right.dialect.name):
+        raise EngineError("the native fingerprint needs the same engine and the same column "
+                          "types on both sides; use the portable one")
+    lsql = _SideSQL(left, key, key_plans, col_plans, left=True, strategy=strategy)
+    rsql = _SideSQL(right, key, key_plans, col_plans, left=False, strategy=strategy)
+    if opt.buckets:
+        nb = int(opt.buckets)
+    else:
+        est = max(left.estimate_rows(), right.estimate_rows())
+        nb = max(1, min(opt.max_buckets, math.ceil(est / max(1, opt.bucket_rows))))
+    for s in (left, right):
+        s.begin_pass()
+    try:
+        lb, rb = _both(_scan, (lsql, nb, opt.verify_key_unique), (rsql, nb, opt.verify_key_unique))
+    finally:
+        for s in (left, right):
+            s.end_pass()
+    differing = sorted(b for b in set(lb) | set(rb)
+                       if lb.get(b, (0, 0, 0))[:3] != rb.get(b, (0, 0, 0))[:3])
+    return BucketScan(
+        buckets=nb, nonempty=len(set(lb) | set(rb)), differing=differing,
+        left_bucket_sql=lsql.bucket_expr(nb), right_bucket_sql=rsql.bucket_expr(nb),
+        rows_left=sum(v[0] for v in lb.values()), rows_right=sum(v[0] for v in rb.values()),
+        null_keys={"left": sum(v[4] for v in lb.values()), "right": sum(v[4] for v in rb.values())},
+        duplicate_keys={"left": sum(v[0] - v[3] for v in lb.values()) if opt.verify_key_unique else 0,
+                        "right": sum(v[0] - v[3] for v in rb.values()) if opt.verify_key_unique else 0},
+        fingerprint=strategy, seconds=time.time() - t0,
+    )
