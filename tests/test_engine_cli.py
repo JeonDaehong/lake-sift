@@ -269,3 +269,48 @@ def test_equal_values_of_other_type_pairs_differ_in_no_bucket(tmp_path, monkeypa
     j = json.loads(out)
     assert j["summary"]["changed_cells"] == 0 and code in (0, 1), j
     assert j["engine"]["used"] == "bucket" and j["engine"]["differing_buckets"] == 0, j["engine"]
+
+
+def test_delta_tables_give_the_same_report(tmp_path, monkeypatch):
+    pytest.importorskip("deltalake")
+    import pyarrow as pa
+    from deltalake import write_deltalake
+
+    monkeypatch.setattr(core, "_BUCKET_ROWS", 10)
+    n = 400
+    write_deltalake(str(tmp_path / "a"), pa.table({"id": pa.array(range(n), pa.int64()),
+                                                   "v": [f"x{i}" for i in range(n)]}))
+    write_deltalake(str(tmp_path / "b"), pa.table({"id": pa.array(range(1, n + 1), pa.int64()),
+                                                   "v": [f"x{i}" if i != 9 else "y" for i in range(1, n + 1)]}))
+    args = [f"delta:{tmp_path / 'a'}", f"delta:{tmp_path / 'b'}", "-k", "id", "--json", "--show-values"]
+    sql, bucket = _run(args, "sql"), _run(args, "bucket")
+    assert sql[0] == bucket[0] == 1
+    assert _norm_json(sql[1]) == _norm_json(bucket[1])
+    assert json.loads(bucket[1])["engine"]["rows_compared"] == "differing buckets"
+
+
+def test_iceberg_tables_give_the_same_result(tmp_path, monkeypatch):
+    pytest.importorskip("pyiceberg")
+    import pyarrow as pa
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    from lakesift import IcebergSource, diff
+
+    monkeypatch.setattr(core, "_BUCKET_ROWS", 10)
+    (tmp_path / "wh").mkdir()
+    cat = SqlCatalog("t", uri=f"sqlite:///{tmp_path / 'cat.db'}",
+                     warehouse="file://" + str(tmp_path / "wh").replace("\\", "/"))
+    cat.create_namespace("ns")
+    n = 400
+    a = cat.create_table("ns.a", schema=pa.schema([("id", pa.int64()), ("v", pa.string())]))
+    a.append(pa.table({"id": pa.array(range(n), pa.int64()), "v": [f"x{i}" for i in range(n)]}))
+    b = cat.create_table("ns.b", schema=pa.schema([("id", pa.int64()), ("v", pa.string())]))
+    b.append(pa.table({"id": pa.array(range(1, n + 1), pa.int64()),
+                       "v": [f"x{i}" if i != 9 else "y" for i in range(1, n + 1)]}))
+    out = {}
+    for engine in ("sql", "bucket"):
+        with diff(IcebergSource(a), IcebergSource(b), key=["id"], engine=engine) as r:
+            out[engine] = _norm_json(r.to_json(show_values=True))
+            info = r.engine
+    assert out["sql"] == out["bucket"]
+    assert info["used"] == "bucket" and info["rows_compared"] == "differing buckets"
