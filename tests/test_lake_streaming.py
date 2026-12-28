@@ -408,6 +408,23 @@ def test_a_failed_second_check_is_unchecked_not_changed(tmp_path, monkeypatch):
     assert got["status"] == "unchecked" and "after the comparison" in got["left"]["why"]
 
 
+@pytest.mark.parametrize("where", ["dir", "glob"])
+def test_ns_timestamps_with_a_zone_are_read_from_every_file(tmp_path, where):
+    """These columns are read through pyarrow, not DuckDB. A file whose name starts with a dot
+    was left out under a glob, and its rows were missing from the comparison."""
+    d = tmp_path / "in"
+    d.mkdir()
+    for i, name in enumerate(("a.parquet", ".b.parquet")):
+        _parquet(d / name, {"id": [i], "t": pa.array([1001 + i], pa.timestamp("ns", tz="UTC"))})
+    path = str(d) if where == "dir" else str(d / "*.parquet")
+    con = duckdb.connect()
+    try:
+        want = con.execute("SELECT count(*) FROM read_parquet(?)", [path]).fetchall()
+    except Exception:
+        pytest.skip("this DuckDB does not read such a path")
+    assert want == [(2,)] and len(ParquetSource(path).to_relation(con).fetchall()) == 2
+
+
 class _Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass

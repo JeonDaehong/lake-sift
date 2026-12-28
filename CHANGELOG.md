@@ -154,6 +154,9 @@ Also changed in this release (behavior, not format):
   first, then the exact comparison of only the rows of the differing buckets. Same report,
   JSON and exit code as `--engine sql` (the default). Pairs the scan cannot fingerprint go to
   the SQL engine. The JSON has a new `"engine"` field saying which engine ran and why.
+- Parquet files with nanosecond timestamps with a time zone, given as a glob, left out files
+  whose name starts with a dot, so their rows were missing from the comparison without a
+  message. Every file DuckDB reads for the path is now read, and a directory works too.
 - Inputs are checked for changes made during the comparison, by `diff()` as well as the CLI.
   `DiffResult.check_inputs()` returns `unchanged`, `changed` or `unchecked` per side, and
   `--json` ends with an `"inputs"` field that says the same, so a reader of the JSON alone can

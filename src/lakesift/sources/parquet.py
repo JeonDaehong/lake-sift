@@ -24,7 +24,6 @@ are ever read or stored by lake-sift itself — they stay in the environment Duc
 
 from __future__ import annotations
 
-import glob
 import os
 import re
 from typing import TYPE_CHECKING, Sequence
@@ -235,7 +234,9 @@ class ParquetSource:
                 f"{self.path} has nanosecond timestamps with a time zone; they can only be "
                 "compared exactly from local files. Download the files first."
             )
-        files = sorted(glob.glob(self.path, recursive=True)) if glob.has_magic(self.path) else [self.path]
+        files = self._local_files()
+        if not files:
+            raise DiffError(f"cannot list the files of {self.path} to read them exactly.")
         dataset = ds.dataset(files, format="parquet")
         if list(dataset.schema.names) != list(con.from_query(
             "SELECT * FROM read_parquet(?)", params=[self.path]
