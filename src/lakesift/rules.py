@@ -29,6 +29,13 @@ How a column pair is compared:
 * ``REFUSE``: a key pair whose types differ in kind (text vs number). It is an error.
 
 ``--tolerance`` applies to scalar numeric pairs and ``--ignore-case`` to scalar text pairs.
+Under ``--tolerance`` two numbers are also equal when they are at most the tolerance apart,
+taking each value exactly as stored and the tolerance as the decimal it is written as. Two
+floats are subtracted as doubles (exact when they are within a factor 2 of each other). Exact
+only up to a limit: integers and decimals are subtracted in ``DECIMAL(38, s)``, an integer or
+decimal against a float in ``DECIMAL(37, s)``, ``s`` the larger scale (with the tolerance's for
+a float); a value that does not fit is within tolerance only when equal by the rules above.
+``NaN`` and infinities are never within tolerance of another value.
 
 :func:`equal` is a plain Python statement of the same rules, used by the tests to check both
 engines.

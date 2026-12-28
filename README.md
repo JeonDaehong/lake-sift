@@ -588,9 +588,13 @@ These hold for key columns, value columns, rows of repeated keys (`--allow-dupli
   are compared as text, and as keys they are refused.
 - `--tolerance` applies to scalar numeric columns. Integers and decimals are subtracted
   exactly, in `DECIMAL(38, s)` with the larger scale of the two; a value that does not fit
-  there is within tolerance only when exactly equal. When a float is involved the difference is a double, and an integer or decimal
-  that does not convert to a double and back unchanged is within tolerance only when exactly
-  equal. `NaN` and infinities
+  there is within tolerance only when exactly equal. An integer or decimal against a float is
+  within tolerance when the exact difference of the two stored values is at most the
+  tolerance, read as the decimal it is written as (`DECIMAL(38,18)` `123.45` is within `1e-6`
+  of the double `123.45`; `2^53 + 1` is within `1` of the double `2^53` but not within `0.5`).
+  Only exactly equal counts when the scale of the value or the tolerance is above 36, or a
+  value is `10^(37 - s)` or more, `s` the larger of the two scales. Two floats are subtracted
+  as doubles. `NaN` and infinities
   are never within tolerance of another value. `--tolerance` and `--ignore-case` do not
   apply inside LIST, STRUCT or MAP columns: those are always compared exactly.
 - Timestamps with a time zone and nanosecond precision are compared as UTC `TIMESTAMP_NS`
