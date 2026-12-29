@@ -665,8 +665,8 @@ The file side's checksum scan alone, at a 2 GB memory limit:
 | | 4 | 8.0 s | 2.0 s |
 
 The whole comparison ends when the slower side does, and that is usually the database. The same
-10M rows against a PostgreSQL 16 table with default settings on the same machine took 28.4 s
-with the Rust core and 29.0 s without it. (`c6id.4xlarge`, Ubuntu 24.04, DuckDB 2.0.1, generated
+10M rows against a PostgreSQL 16 table with default settings on the same machine took 8.5 s
+with the Rust core and 9.1 s without it, on 16 cores. (`c6id.4xlarge`, Ubuntu 24.04, DuckDB 2.0.1, generated
 data, 2026-12-29; median of 2 or 3 runs.)
 
 Inputs that change during the comparison *(main only)*. A local Parquet file is read by every
@@ -1157,6 +1157,26 @@ side is not at the same point in time as the database: rows written to PostgreSQ
 snapshot are not seen, and only the file side is checked for a change afterwards. stderr and
 the JSON's `"engine"` field say how many rows were read from each database, and when the
 snapshot was taken. `--engine sql` reads every row in one such transaction.
+
+10M equal rows of 6 columns in Parquet and in PostgreSQL 16, with the server on default settings
+and on the same machine as lake-sift (`c6id.4xlarge`, 2026-12-29):
+
+| Key | bucket scan (default) | `--engine sql` |
+|---|---|---|
+| `bigint` primary key | 8.5 s | 17.7 s |
+| `bigint`, no index | 9.8 to 10.4 s | 18.2 s |
+| `bigint` and `text`, no index | 17.7 s | 18.5 s |
+
+**Duplicate keys.** PostgreSQL looks for them in a second query of the same transaction, which
+sorts only the keys. When a unique index already guarantees that there are none, that query is
+left out, and the JSON's `"engine"` field says so (`"duplicate_key_check": {"right": "not needed:
+unique index orders_pkey"}`), as does stderr. This is done only for an ordinary table without
+partitions or inheritance children, and a valid unique index or constraint that is not partial,
+not deferrable and not on an expression, whose columns all belong to the key; and only if the key
+is compared as it is stored (not a `bigint` with a `DOUBLE`, and no float key). In every other
+case the query runs. NULL keys are always looked for. If an index is corrupt and the table does
+hold a key twice, a copy without the second row still shows as different, but a copy with the
+same two rows is reported as identical instead of as an error.
 
 **Types.** Every compared column is read as a type that holds each value exactly, and the
 [comparison rules](#comparison-rules) apply as for files:
