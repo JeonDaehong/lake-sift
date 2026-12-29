@@ -721,11 +721,17 @@ matching buckets, so keys that collide with a matched key, and (between two data
 where an offset starts, are not looked for there; every output says so in one line (`"notes"` in
 the JSON), and `--engine sql` finds them.
 
-Working them out reads the changed cells once more. On 5M rows (AWS EC2 `m6i.4xlarge`, 16 vCPU,
-Python 3.11, DuckDB 2.0.1, `--summary`, median of 3) it added 0.2 s with 15,000 changed cells, 1.8 s
-with 2.5M removed and added text keys, and 4.4 s (0.75 s to 5.1 s) with all 15M cells of three columns
-changed; peak memory grew by at most 230 MB. `--no-explain` (`diff(..., explain=False)`)
-leaves them out.
+Working them out reads every changed cell once more; none is skipped or sampled. On 5M rows (AWS
+EC2 `m7i.4xlarge`, 16 vCPU, local Parquet, median of 3, SQL engine):
+
+| Differences | Comparison (DuckDB 1.5.6 / 2.0.1) | Explanations |
+|---|---|---|
+| 15,000 cells in three columns | 1.3 s / 0.4 s | 0.1 s / 0.2 s |
+| all 15M cells of three columns (text, timestamp, `DECIMAL` against `DOUBLE`) | 1.1 s / 0.4 s | 1.2 s / 1.1 s |
+| all 5M text keys, some differing in case, some in trailing whitespace, some in both | 1.0 s / 0.4 s | 2.2 s / 2.3 s |
+
+Peak memory was at most 1 GB higher (in the last case). `--no-explain`
+(`diff(..., explain=False)`) leaves them out.
 
 ### Comparing a copy: renamed columns, JSON, CDC rows
 

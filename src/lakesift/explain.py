@@ -61,6 +61,9 @@ _QUARTER = 900 * _NS
 _ZONE_MAX = 14 * 3600 * _NS  # the largest UTC offset in use
 _MAX_SHIFTS = 3  # per column: a zone with daylight saving time gives two
 _CELLS = "__lsr_cells"
+_LENGTHS = "__lsr_lengths"
+_GROUPS = "__lsr_groups"
+_LIMIT = 10**36  # 10^18 in units of 10^-18
 _SPACE = "' ' || chr(9) || chr(10) || chr(13)"
 
 
@@ -238,76 +241,114 @@ def _enough(fits: int, of: int, least: int = 2) -> bool:
 
 
 def _text(run: _Run, i: int, col: str, n: int) -> list[Explanation]:
-    a, b = f"a{i}", f"b{i}"
-    space = f"({a} <> {b} AND {_rtrim(a)} = {_rtrim(b)})"
-    case = f"({a} <> {b} AND lower({a}) = lower({b}))"
-    both = (f"(lower({_rtrim(a)}) = lower({_rtrim(b)}) AND {_rtrim(a)} <> {_rtrim(b)} "
-            f"AND lower({a}) <> lower({b}))")
-    left_longer = f"length({a}) > length({b})"
-    s, s_left, s_right, c, cs, lnull, rnull = run.row(
-        f"SELECT count(*) FILTER (WHERE {space}), "
-        f"count(*) FILTER (WHERE {space} AND {left_longer}), "
-        f"count(*) FILTER (WHERE {space} AND length({a}) < length({b})), "
-        f"count(*) FILTER (WHERE {case}), count(*) FILTER (WHERE {both}), "
-        f"count(*) FILTER (WHERE {a} IS NULL AND {b} = ''), "
-        f"count(*) FILTER (WHERE {b} IS NULL AND {a} = '') FROM {_CELLS} WHERE d{i}")
+    """Every pattern in one pass over the cells, counted by the length a value may be cut to."""
+    # lower() keeps the number of characters, so only texts of one length can differ in case only.
+    fold = "(length(ra) = length(rb) AND ra <> rb AND lower(ra) = lower(rb))"
+    space = "(a <> b AND ra = rb)"
+    short = "CASE cut WHEN 'right' THEN b WHEN 'left' THEN a END"
     out = []
-    if s:
-        side = "left" if s_left == s else "right" if s_right == s else None
-        out.append(Explanation(TRAILING_SPACE, s, n, col, side))
-    if c:
-        out.append(Explanation(CASE, c, n, col))
-    if cs:
-        out.append(Explanation(CASE_AND_TRAILING_SPACE, cs, n, col))
-    for k, side in ((lnull, "left"), (rnull, "right")):
-        if k:
-            out.append(Explanation(NULL_VS_EMPTY, k, n, col, side))
-    for long, short, side in ((a, b, "right"), (b, a, "left")):
-        where = (f"d{i} AND {short} <> '' AND length({short}) < length({long}) "
-                 f"AND starts_with({long}, {short}) AND {_rtrim(long)} <> {_rtrim(short)}")
-        best = None
-        for fn, unit in (("length", "characters"), ("strlen", "bytes")):
-            got = run.rows(f"SELECT {fn}({short}) AS n, count(*) AS c FROM {_CELLS} WHERE {where} "
-                           "GROUP BY 1 ORDER BY c DESC, n DESC LIMIT 1")
-            if got and (best is None or got[0][1] > best[1]):
-                best = (int(got[0][0]), int(got[0][1]), unit)
-        if best and _enough(best[1], n):
-            out.append(Explanation(TRUNCATED_TEXT, best[1], n, col, side,
-                                   {"length": best[0], "unit": best[2]}))
+    try:
+        run.con.execute(
+            f"CREATE OR REPLACE TABLE {_LENGTHS} AS "
+            f"WITH x AS NOT MATERIALIZED (SELECT a{i} AS a, b{i} AS b, {_rtrim(f'a{i}')} AS ra, "
+            f"{_rtrim(f'b{i}')} AS rb FROM {_CELLS} WHERE d{i}), "
+            f"y AS NOT MATERIALIZED (SELECT a, b, {space} AS s, {fold} AS f, "
+            f"CASE WHEN a = b OR ra = rb THEN NULL WHEN b <> '' AND starts_with(a, b) THEN 'right' "
+            f"WHEN a <> '' AND starts_with(b, a) THEN 'left' END AS cut FROM x) "
+            f"SELECT cut, length({short}) AS characters, strlen({short}) AS bytes, count(*) AS c, "
+            f"count(*) FILTER (WHERE s) AS s, "
+            f"count(*) FILTER (WHERE s AND length(a) > length(b)) AS s_left, "
+            f"count(*) FILTER (WHERE s AND length(a) < length(b)) AS s_right, "
+            f"count(*) FILTER (WHERE f) AS f, "
+            f"count(*) FILTER (WHERE f AND lower(a) = lower(b)) AS f_case, "
+            f"count(*) FILTER (WHERE a IS NULL AND b = '') AS lnull, "
+            f"count(*) FILTER (WHERE b IS NULL AND a = '') AS rnull FROM y GROUP BY 1, 2, 3")
+        s, s_left, s_right, f, c, lnull, rnull = (int(v or 0) for v in run.row(
+            "SELECT sum(s), sum(s_left), sum(s_right), sum(f), sum(f_case), sum(lnull), sum(rnull) "
+            f"FROM {_LENGTHS}"))
+        if s:
+            side = "left" if s_left == s else "right" if s_right == s else None
+            out.append(Explanation(TRAILING_SPACE, s, n, col, side))
+        if c:
+            out.append(Explanation(CASE, c, n, col))
+        if f > c:
+            out.append(Explanation(CASE_AND_TRAILING_SPACE, f - c, n, col))
+        for k, side in ((lnull, "left"), (rnull, "right")):
+            if k:
+                out.append(Explanation(NULL_VS_EMPTY, k, n, col, side))
+        for side in ("right", "left"):
+            best = None
+            for unit in ("characters", "bytes"):
+                got = run.rows(f"SELECT {unit} AS n, sum(c) AS c FROM {_LENGTHS} WHERE cut = '{side}' "
+                               "GROUP BY 1 ORDER BY c DESC, n DESC LIMIT 1")
+                if got and (best is None or got[0][1] > best[1]):
+                    best = (int(got[0][0]), int(got[0][1]), unit)
+            if best and _enough(best[1], n):
+                out.append(Explanation(TRUNCATED_TEXT, best[1], n, col, side,
+                                       {"length": best[0], "unit": best[2]}))
+    finally:
+        run.con.execute(f"DROP TABLE IF EXISTS {_LENGTHS}")
     return out
+
+
+def _has_decimals(t: str) -> bool:
+    return rules.num_kind(t) == "float" or bool(rules.decimal_scale(t))
 
 
 def _numbers(run: _Run, i: int, col: str, n: int, lt: str, rt: str) -> list[Explanation]:
     """Values as whole numbers of 10^-18, from their printed digits (a float's shortest form).
-    Left out: 10^18 and above, and values with more than 18 decimal places."""
+    Left out: 10^18 and above, and values with more than 18 decimal places.
 
-    def dec(x: str, t: str) -> str:
-        d = f"TRY_CAST(CAST({x} AS VARCHAR) AS DECIMAL(36,18))"
-        return f"(CASE WHEN TRY_CAST(CAST({d} AS VARCHAR) AS {t}) = {x} THEN CAST({d} AS VARCHAR) END)"
+    The digits are read as a whole number, not cast to DECIMAL: DuckDB 1.5 needs a microsecond
+    for each such cast. The steps stay inlined: DuckDB 2.0 is several times slower at reading a
+    materialized one back."""
+    if not (_has_decimals(lt) or _has_decimals(rt)):
+        return []
+
+    def parts(x: str, t: str, s: str) -> str:
+        """The digits before an exponent, and the exponent."""
+        if rules.num_kind(t) != "float":
+            return f"CAST({x} AS VARCHAR) AS m{s}, 0 AS e{s}"
+        v = f"CAST({x} AS VARCHAR)"
+        return (f"split_part({v}, 'e', 1) AS m{s}, CASE WHEN contains({v}, 'e') THEN "
+                f"CAST(replace(split_part({v}, 'e', 2), '+', '') AS INTEGER) ELSE 0 END AS e{s}")
+
+    def trim(s: str) -> str:
+        return f"CASE WHEN contains(m{s}, '.') THEN rtrim(m{s}, '0') ELSE m{s} END AS m{s}, e{s}"
 
     def places(s: str) -> str:
-        return f"(18 - (length({s}) - length(rtrim({s}, '0'))))"
+        after = f"CASE WHEN contains(m{s}, '.') THEN strlen(m{s}) - strpos(m{s}, '.') ELSE 0 END"
+        return f"m{s}, {after} - e{s} AS z{s}"
 
     def whole(s: str) -> str:
-        return f"CAST(replace({s}, '.', '') AS HUGEINT)"
+        return (f"TRY_CAST(replace(m{s}, '.', '') || repeat('0', CAST(18 - z{s} AS INTEGER)) "
+                f"AS HUGEINT) AS w{s}, greatest(z{s}, 0) AS p{s}")
 
-    base = (f"SELECT ta, tb, {places('ta')} AS pa, {places('tb')} AS pb, {whole('ta')} AS wa, "
-            f"{whole('tb')} AS wb FROM (SELECT {dec(f'a{i}', lt)} AS ta, {dec(f'b{i}', rt)} AS tb "
-            f"FROM {_CELLS} WHERE d{i}) WHERE ta IS NOT NULL AND tb IS NOT NULL")
-    out = []
-    for p, q, w, v, side in (("pa", "pb", "wa", "wb", "right"), ("pb", "pa", "wb", "wa", "left")):
-        gap = f"abs({w} - {v})"
-        cut = f"(abs({v}) <= abs({w}) AND {gap} < unit)"
-        near = f"(2 * {gap} <= unit)"
-        c, r, k, s = run.row(
-            f"SELECT count(*) FILTER (WHERE {cut}), count(*) FILTER (WHERE {near}), "
-            f"count(*) FILTER (WHERE {cut} OR {near}), max({q}) FILTER (WHERE {cut} OR {near}) "
-            f"FROM (SELECT *, CAST('1' || repeat('0', CAST(18 - {q} AS INTEGER)) AS HUGEINT) AS unit "
-            f"FROM ({base}) WHERE {q} < {p})")
-        if k and _enough(k, n, 1):
-            out.append(Explanation(FEWER_DECIMALS, k, n, col, side,
-                                   {"decimals": int(s), "cut": c, "rounded": r}))
-    return out
+    # At 1 or more apart no pattern fits. This compares doubles, not the printed digits, so it
+    # leaves room: a FLOAT prints 7 to 9 digits and may be that far from them (123456792 prints
+    # as 123456790.0).
+    room = "1e-6" if "FLOAT" in (lt, rt) else "1e-14"
+    da, db = f"CAST(a{i} AS DOUBLE)", f"CAST(b{i} AS DOUBLE)"
+    close = (f"CASE WHEN abs({da}) < 1.1e18 AND abs({db}) < 1.1e18 "
+             f"THEN abs({da} - {db}) <= 2 + abs({da}) * {room} ELSE FALSE END")
+    cut, near = "(abs(v) <= abs(w) AND abs(w - v) < unit)", "(2 * abs(w - v) <= unit)"
+    got = run.rows(
+        f"WITH x1 AS NOT MATERIALIZED (SELECT {parts(f'a{i}', lt, 'a')}, {parts(f'b{i}', rt, 'b')} "
+        f"FROM {_CELLS} WHERE d{i} AND {close}), "
+        f"x2 AS NOT MATERIALIZED (SELECT {trim('a')}, {trim('b')} FROM x1), "
+        f"x3 AS NOT MATERIALIZED (SELECT {places('a')}, {places('b')} FROM x2), "
+        f"x4 AS NOT MATERIALIZED (SELECT {whole('a')}, {whole('b')} FROM x3 WHERE za <= 18 AND zb <= 18 "
+        f"AND za > -18 AND zb > -18 AND greatest(za, 0) <> greatest(zb, 0)), "
+        f"x5 AS NOT MATERIALIZED (SELECT pb < pa AS on_right, CASE WHEN pb < pa THEN wa ELSE wb END AS w, "
+        f"CASE WHEN pb < pa THEN wb ELSE wa END AS v, least(pa, pb) AS q, "
+        f"CAST('1' || repeat('0', CAST(18 - least(pa, pb) AS INTEGER)) AS HUGEINT) AS unit FROM x4 "
+        f"WHERE abs(wa) < {_LIMIT} AND abs(wb) < {_LIMIT}) "
+        f"SELECT on_right, count(*) FILTER (WHERE {cut}), count(*) FILTER (WHERE {near}), "
+        f"count(*) FILTER (WHERE {cut} OR {near}), max(q) FILTER (WHERE {cut} OR {near}) "
+        f"FROM x5 GROUP BY 1 ORDER BY 1 DESC")
+    return [Explanation(FEWER_DECIMALS, k, n, col, "right" if on_right else "left",
+                        {"decimals": int(s), "cut": c, "rounded": r})
+            for on_right, c, r, k, s in got if k and _enough(k, n, 1)]
 
 
 def _shifts(run: _Run, i: int, col: str, n: int, lt: str, rt: str, sides: Sides,
@@ -353,68 +394,96 @@ def _shifts(run: _Run, i: int, col: str, n: int, lt: str, rt: str, sides: Sides,
 def _keys(run: _Run, key: Sequence[str], text_keys: list[str], ltypes: dict[str, str],
           rtypes: dict[str, str], key_join: str, same: Callable[[str, str, str, str], str],
           unmatched: dict[str, int], sides: Sides, notes: list[str]) -> list[Explanation]:
+    """A key is *folded* without its case and trailing whitespace. Two keys that fold to the same
+    text differ from each other, so at least one of them is not its own folded form: a side where
+    every key is (``u`` nowhere true) has no such pair, and most joins need not run."""
     tables = {"left": ("__lsr_lk", "l", "r"), "right": ("__lsr_rk", "r", "l")}
-    cols = ", ".join(f"x.{_q(k)}" for k in key)
+    near = {"left": "__lsr_lc", "right": "__lsr_rc"}  # unmatched keys with a twin on the other side
     others = [k for k in key if k not in text_keys]
+    nf = range(len(text_keys))
 
-    def fold_space(x: str) -> str:
-        return _rtrim(x)
-
-    def fold_case(x: str) -> str:
-        return f"lower({x})"
-
-    def fold_both(x: str) -> str:
+    def folded(x: str) -> str:
         return f"lower({_rtrim(x)})"
+
+    def unfolded(x: str) -> str:
+        return "(" + " OR ".join(f"{folded(f'{x}.{_q(k)}')} <> {x}.{_q(k)}" for k in text_keys) + ")"
 
     out: list[Explanation] = []
     try:
-        for t, me, other in tables.values():
-            sel = ", ".join(f"{me}.{_q(k)}" for k in key)
-            run.con.execute(f"CREATE OR REPLACE TABLE {t} AS SELECT {sel} FROM {me} "
+        some = {}
+        for side, (t, me, other) in tables.items():
+            sel = [f"{me}.{_q(k)}" for k in key]
+            sel += [f"{folded(f'{me}.{_q(k)}')} AS __f{j}" for j, k in enumerate(text_keys)]
+            run.con.execute(f"CREATE OR REPLACE TABLE {t} AS SELECT {', '.join(sel)} FROM {me} "
                             f"ANTI JOIN {other} ON {key_join}")
-        if all(unmatched.values()):
-            for side, mine, its in (("left", "__lsr_lk", "__lsr_rk"), ("right", "__lsr_rk", "__lsr_lk")):
+            some[side], = run.row(f"SELECT count(*) FROM {t} WHERE "
+                                  + " OR ".join(f"__f{j} <> {_q(k)}" for j, k in enumerate(text_keys)))
+        if all(unmatched.values()) and any(some.values()):
+            def on(side: str, fold: Callable[[str], str] | None) -> str:
                 mt, it = (ltypes, rtypes) if side == "left" else (rtypes, ltypes)
+                eq = ([f"m.__f{j} = o.__f{j}" for j in nf] if fold is None else
+                      [f"{fold(f'm.{_q(k)}')} = {fold(f'o.{_q(k)}')}" for k in text_keys])
+                return " AND ".join(eq + [same(f"m.{_q(k)}", f"o.{_q(k)}", mt[k], it[k]) for k in others])
 
-                def exists(fold: Callable[[str], str]) -> str:
-                    on = [f"{fold(f'm.{_q(k)}')} = {fold(f'o.{_q(k)}')}" for k in text_keys]
-                    on += [same(f"m.{_q(k)}", f"o.{_q(k)}", mt[k], it[k]) for k in others]
-                    return f"SELECT m.rowid FROM {mine} m SEMI JOIN {its} o ON {' AND '.join(on)}"
-
-                s, c, b = run.row(
-                    f"SELECT count(*) FILTER (WHERE s), count(*) FILTER (WHERE c AND NOT s), "
-                    f"count(*) FILTER (WHERE b AND NOT s AND NOT c) FROM ("
-                    f"SELECT rowid IN ({exists(fold_space)}) AS s, rowid IN ({exists(fold_case)}) AS c, "
-                    f"rowid IN ({exists(fold_both)}) AS b FROM {mine})")
-                for kind, k in ((TRAILING_SPACE, s), (CASE, c), (CASE_AND_TRAILING_SPACE, b)):
+            for side, its in (("left", "__lsr_rk"), ("right", near["left"])):
+                run.con.execute(f"CREATE OR REPLACE TABLE {near[side]} AS SELECT m.* FROM "
+                                f"{tables[side][0]} m SEMI JOIN {its} o ON {on(side, None)}")
+            padded = " OR ".join(f"{_rtrim(_q(k))} <> {_q(k)}" for k in text_keys)
+            cased = " OR ".join(f"lower({_q(k)}) <> {_q(k)}" for k in text_keys)
+            facts = {side: run.row(f"SELECT count(*), count(*) FILTER (WHERE {padded}), "
+                                   f"count(*) FILTER (WHERE {cased}) FROM {t}") for side, t in near.items()}
+            any_padded, any_cased = (any(f[j] for f in facts.values()) for j in (1, 2))
+            for side, its in (("left", near["right"]), ("right", near["left"])):
+                mine, either = near[side], facts[side][0]
+                s = c = 0
+                if not any_cased:  # then whitespace is all the twins can differ in, and the reverse
+                    s = either
+                elif not any_padded:
+                    c = either
+                elif either:
+                    spaced = f"JOIN {its} o ON {on(side, _rtrim)}"
+                    s, = run.row(f"SELECT count(*) FROM {mine} m SEMI {spaced}")
+                if either > s + c:
+                    c, = run.row(f"SELECT count(*) FROM (SELECT m.* FROM {mine} m ANTI {spaced}) m "
+                                 f"SEMI JOIN {its} o ON {on(side, 'lower({})'.format)}")
+                for kind, k in ((TRAILING_SPACE, s), (CASE, c), (CASE_AND_TRAILING_SPACE, either - s - c)):
                     if k:
                         out.append(Explanation(kind, k, unmatched[side], None, side,
                                                {"key": list(text_keys)}))
-        for side, mine, view, read in (("left", "__lsr_lk", sides.left, "l_all"),
-                                       ("right", "__lsr_rk", sides.right, "r_all")):
+        for side, view, read in (("left", sides.left, "l_all"), ("right", sides.right, "r_all")):
+            mine = tables[side][0]
             if not unmatched[side]:
                 continue
             if view is None:
                 notes.append(f"keys on the {side} that differ only in case or trailing whitespace "
                              "were looked for only among the rows read from the database "
                              "(--engine sql reads them all)")
-            on = " AND ".join([f"{fold_both(f'x.{_q(k)}')} = {fold_both(f'm.{_q(k)}')}" for k in text_keys]
-                              + [f"x.{_q(k)} IS NOT DISTINCT FROM m.{_q(k)}" for k in others])
-            folded = [f"{fold_both(_q(k))} AS f{j}" for j, k in enumerate(text_keys)]
-            folded += [f"{_q(k)} AS o{j}" for j, k in enumerate(others)]
-            names = [f"f{j}" for j in range(len(text_keys))] + [f"o{j}" for j in range(len(others))]
-            back = [f"g.f{j} = {fold_both(f'm.{_q(k)}')}" for j, k in enumerate(text_keys)]
+            source = f"{view or read} x"
+            rows, loose = run.row(f"SELECT count(*), count(*) FILTER (WHERE {unfolded('x')}) FROM {source}")
+            if not loose:
+                continue
+            # First the groups of more than one row by a hash, which may put too many together,
+            # then their keys themselves.
+            xf = [folded(f"x.{_q(k)}") for k in text_keys]
+            h = f"hash({', '.join(xf + [f'x.{_q(k)}' for k in others])})"
+            mh = f"hash({', '.join([f'm.__f{j}' for j in nf] + [f'm.{_q(k)}' for k in others])})"
+            few = f" WHERE {h} IN (SELECT {mh} FROM {mine} m)" if unmatched[side] * 4 < rows else ""
+            run.con.execute(f"CREATE OR REPLACE TABLE {_GROUPS} AS SELECT {h} AS h FROM {source}{few} "
+                            f"GROUP BY 1 HAVING count(*) > 1 AND bool_or({unfolded('x')})")
+            names = [f"f{j}" for j in nf] + [f"o{j}" for j in range(len(others))]
+            each = [f"x.{_q(k)}" for k in text_keys] + [f"{e} AS f{j}" for j, e in enumerate(xf)]
+            each += [f"x.{_q(k)} AS o{j}" for j, k in enumerate(others)]
+            back = [f"g.f{j} = m.__f{j}" for j in nf]
             back += [f"g.o{j} IS NOT DISTINCT FROM m.{_q(k)}" for j, k in enumerate(others)]
             k, = run.row(
                 f"SELECT count(*) FROM {mine} m SEMI JOIN (SELECT {', '.join(names)} FROM "
-                f"(SELECT {', '.join(folded)} FROM (SELECT DISTINCT {cols} FROM {view or read} x "
-                f"SEMI JOIN {mine} m ON {on})) GROUP BY {', '.join(names)} HAVING count(*) > 1) g "
-                f"ON {' AND '.join(back)}")
+                f"(SELECT DISTINCT {', '.join(each)} FROM {source} WHERE {h} IN (SELECT h FROM {_GROUPS})) "
+                f"GROUP BY {', '.join(names)} HAVING count(*) > 1) g ON {' AND '.join(back)}")
             if k:
                 out.append(Explanation(KEY_COLLISION, k, unmatched[side], None, side,
                                        {"key": list(text_keys), "every_row_checked": view is not None}))
     finally:
-        for t, _, _ in tables.values():
+        for t in (*(t for t, _, _ in tables.values()), *near.values(), _GROUPS):
             run.con.execute(f"DROP TABLE IF EXISTS {t}")
     return out
 
