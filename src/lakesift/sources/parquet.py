@@ -114,6 +114,16 @@ class ParquetSource:
     def __init__(self, path: str | os.PathLike[str]):
         self.path = os.fspath(path)
 
+    def _scan(self) -> str:
+        """The files as a FROM item. The path is written into the SQL, since DuckDB 1.5 runs a
+        `from_query` with bound parameters at once and keeps every row in memory. In a DuckDB
+        string only the single quote is special."""
+        return f"read_parquet('{_esc(self.path)}')"
+
+    def _select(self, columns: Sequence[str] | None) -> str:
+        select = "*" if columns is None else ", ".join(_q(c) for c in columns)
+        return f"SELECT {select} FROM {self._scan()}"
+
     def lazy_relation(
         self,
         con: "duckdb.DuckDBPyConnection",
@@ -123,14 +133,12 @@ class ParquetSource:
         """The files as a relation that reads rows only when queried: enough for the schema,
         which needs the footers alone."""
         configure_remote_io(con, self.path)
-        # Inject the path via parameter binding (avoids SQL injection/quoting issues).
-        select = "*" if columns is None else ", ".join(_q(c) for c in columns)
-        rel = con.from_query(f"SELECT {select} FROM read_parquet(?)", params=[self.path])
+        rel = con.from_query(self._select(columns))
         self._refuse_truncated_time(con, rel)
         if any("WITH TIME ZONE" in str(t) for t in rel.types):
             exact = self._exact_relation(con, rel)
             if exact is not None:
-                rel = exact if columns is None else exact.project(select)
+                rel = exact if columns is None else exact.project(", ".join(_q(c) for c in columns))
         return rel
 
     def to_relation(
@@ -147,7 +155,9 @@ class ParquetSource:
             from lakesift.sources._stream import new_table_name
 
             name = new_table_name()
-            rel.create(name)
+            # Not rel.create(): in DuckDB 1.5 that stops every other Python thread while it
+            # asks the server about the files. (`rel` is this same query for a remote path.)
+            con.execute(f"CREATE TABLE {_q(name)} AS {self._select(columns)}")
             return con.table(name)
         return rel
 
@@ -255,9 +265,7 @@ class ParquetSource:
         if not files:
             raise DiffError(f"cannot list the files of {self.path} to read them exactly.")
         dataset = ds.dataset(files, format="parquet")
-        if list(dataset.schema.names) != list(con.from_query(
-            "SELECT * FROM read_parquet(?)", params=[self.path]
-        ).columns):
+        if list(dataset.schema.names) != list(con.from_query(f"SELECT * FROM {self._scan()}").columns):
             raise DiffError(
                 f"{self.path} has nanosecond timestamps with a time zone and partition "
                 "columns in its path; this combination cannot be compared exactly yet."
