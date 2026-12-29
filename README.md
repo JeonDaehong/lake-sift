@@ -583,6 +583,7 @@ lake-sift prod.parquet pr.parquet -k id || echo "data change detected!"
 Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 `--summary`, `--schema-only`, `--structural-only`, `--preview`, `--upstream/-u`,
 `--sql-dialect`, `--allow-duplicates`, `--tolerance/-t`, `--ignore-case/-i`,
+`--rename`, `--json-columns`, `--latest-by`, `--deleted-flag`, `--changed-after`,
 `--memory-limit`, `--engine`, `--explain/--no-explain`, `--sample/-n`, `--top`,
 `--show-values`, `--version`.
 
@@ -715,6 +716,64 @@ Python 3.11, DuckDB 2.0.1, `--summary`, median of 3) it added 0.2 s with 15,000 
 with 2.5M removed and added text keys, and 4.4 s (0.75 s to 5.1 s) with all 15M cells of three columns
 changed; peak memory grew by at most 230 MB. `--no-explain` (`diff(..., explain=False)`)
 leaves them out.
+
+### Comparing a copy: renamed columns, JSON, CDC rows
+
+*(main only)* Options for two tables that are meant to be the same but are not stored alike:
+
+```bash
+# The lake copy keeps every version of a row, with a log position and a deletion flag
+lake-sift postgres:sales.orders delta:s3://lake/cdc/orders -k order_id \
+  --latest-by commit_ts,lsn --deleted-flag is_deleted \
+  --changed-after updated_at=2026-01-31T09:00:00Z \
+  --rename cust_no=customer_id --json-columns attributes --exclude '_etl_*'
+```
+
+| Option | What it does |
+|---|---|
+| `--rename OLD=NEW` | The left side's `OLD` is compared with the right side's `NEW`. Repeatable, or comma-separated. Every other option, `--key` included, uses `NEW`. |
+| `--exclude 'PATTERN'` | `*`, `?` and `[...]` match column names (case-sensitive), never a key column. A column that has exactly that name is taken as itself. |
+| `--json-columns COLS` | Text columns that hold JSON. Two values are equal when only the order of object keys and the whitespace between tokens differ. Array order counts, and numbers and escapes are compared as written (`1` is not `1.0`). Text that is not JSON, or is nested deeper than 200, is compared as text. A PostgreSQL `json` or `jsonb` column can be compared this way. |
+| `--latest-by COLS` | Of the rows with the same key, only the one with the highest value is compared (integers, decimals, dates, timestamps; several columns are compared in order). |
+| `--deleted-flag COL` | Rows marked as deleted are left out: a boolean, an integer 0/1, or the text `true`/`false`. `NULL` is not deleted. Applied after `--latest-by`, so a key whose last version is a deletion is gone. |
+| `--changed-after COL=TIME` | Keys whose row on the **left** (the source) has a `COL` later than `TIME` are set aside on both sides, since the copy may not have them yet, and are listed apart when they differ. `TIME` is UTC unless it has an offset. A row deleted from the source leaves no time behind, so it still shows as added. |
+
+`--latest-by` and `--deleted-flag` apply to each side that has the column. When only one side
+has it, it is not counted as a schema change, and the report says so. Any other column that only
+one side has still is a schema change, also when `--exclude` names it.
+
+**What an option leaves out is always counted**, in the text, Markdown and JSON output, also
+when nothing else differs:
+
+```text
+= no differences in what was compared
+  left out or counted as equal by options:
+    --latest-by: 1,204 rows on the right replaced by a later one
+    --deleted-flag: 31 rows on the right marked as deleted
+    --json-columns: 88 differing cells counted as equal: attributes (88)
+```
+
+`--tolerance` and `--ignore-case` report the cells they count as equal the same way. For
+`--exclude` and `--columns` the columns are named; they are not read, so the differences in them
+are not known. The JSON has all of it under `"left_out"` (`option`, `what`, `count`, `text`, and
+the side or columns), and the set-aside keys that differ under `"changed_after"`.
+
+These are errors (exit 2), not a guess:
+
+- rows were left out and none remains on either side: nothing was compared, so it is not "equal";
+- `--latest-by` finds two rows of a key with the same highest value, or a `NULL` among several
+  rows of a key. Add a column that orders them, such as a log sequence number;
+- an option names a column that is missing, is in the key, or is taken by another option; a
+  pattern matches nothing; the flag holds another value. (A plain `--exclude` name that neither
+  side has is allowed, as before, and is reported.)
+- `--changed-after` with `--allow-duplicates`, or any of the new options with `--schema-only` or
+  `--preview`.
+
+Both engines give the same result. A PostgreSQL side whose rows or column names an option changes
+(`--rename` on the left, `--latest-by`, `--deleted-flag`, `--changed-after`) is read whole and
+compared by the SQL engine; stderr and the JSON's `"engine"` field say why. With
+`--allow-duplicates`, rows of a repeated key are compared exactly, without `--json-columns`,
+`--tolerance` or `--ignore-case`.
 
 ### Schema-only checks (pre-execution gate)
 

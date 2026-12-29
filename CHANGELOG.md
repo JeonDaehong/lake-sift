@@ -150,6 +150,17 @@ Also changed in this release (behavior, not format):
 
 ### Added
 
+- Options for comparing a table with a copy that is stored differently: `--rename OLD=NEW`,
+  patterns in `--exclude` (`'_etl_*'`), `--json-columns` (key order and whitespace do not count),
+  `--latest-by` and `--deleted-flag` for a CDC copy that keeps every version of a row, and
+  `--changed-after COLUMN=TIME`, which sets aside keys the source changed later and reports them
+  apart. Also as arguments of `diff()`. A tie in `--latest-by`, a missing or doubly used column,
+  and options that leave out every row are errors (exit 2).
+- Every output counts what options left out or counted as equal, also when nothing else differs;
+  the JSON has it under `"left_out"` and `"changed_after"`. This includes the existing
+  `--exclude`, `--columns`, `--tolerance` and `--ignore-case`: with them, an equal result now reads
+  "no differences in what was compared".
+- The JSON's `"engine"` field has the number of rows each side has when the bucket scan ran (`"rows"`).
 - Possible explanations of the differences, in every output and in the JSON (`"explanations"`):
   a constant time offset (and that it starts or ends somewhere), text cut to a length, values
   that differ only in trailing whitespace or case, lost decimals, `NULL` against an empty
