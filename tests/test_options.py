@@ -619,6 +619,30 @@ def test_canonical_json_against_the_json_module():
         assert canonical_json(a) == json.dumps(v, sort_keys=True, separators=(",", ":"))
 
 
+def test_the_fast_way_to_compare_json_agrees_with_the_strict_one():
+    """Small texts broken and changed at random, so that many pairs are nearly the same."""
+    rng = random.Random(2)
+    bits = ['"a"', '"b"', '"1"', "1", "1.0", "-0", "01", "1e5", "true", "null", "NaN", "{", "}", "[", "]", ":", ",",
+            " ", "\n", "\u00a0", "\t", '"\\u0061"', '"', "\x01"]
+    texts = ['{"a":1,"b":[1,"1"]}', '{"b":[1,"1"],"a":1}', '{"a":1,"a":2}', '{"a":2,"a":1}', '{"a":2}', "[1]", '["1"]',
+             "1", '"1"', "[]", "{}", "[true]", "[NaN]", "-0", "0", "1.0", "1.00", '{"\\u0061":1}', '{"a":1}', ""]
+    for _ in range(3000):
+        t = list(rng.choice(texts))
+        for _ in range(rng.randint(0, 3)):
+            t.insert(rng.randint(0, len(t)), rng.choice(bits))
+        texts.append("".join(t))
+    same = 0
+    for _ in range(60_000):
+        a, b = rng.choice(texts[:200]), rng.choice(texts)
+        if rng.random() < 0.7:  # the same text with one thing put in
+            at = rng.randint(0, len(a))
+            b = a[:at] + rng.choice([" ", "\n", *bits]) + a[at:]
+        want = canonical_json(a) is not None and canonical_json(a) == canonical_json(b)
+        assert same_json(a, b) is want, (a, b)
+        same += want and a != b
+    assert same > 100
+
+
 @pytest.mark.parametrize("text,utc", [
     ("2024-01-31", "2024-01-31T00:00:00Z"), ("2024-01-31 09:00", "2024-01-31T09:00:00Z"),
     ("2024-01-31T09:00:00Z", "2024-01-31T09:00:00Z"), ("2024-01-31T09:00:00+09:00", "2024-01-31T00:00:00Z"),
