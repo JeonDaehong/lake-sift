@@ -150,6 +150,12 @@ Also changed in this release (behavior, not format):
 
 ### Added
 
+- Possible explanations of the differences, in every output and in the JSON (`"explanations"`):
+  a constant time offset (and that it starts or ends somewhere), text cut to a length, values
+  that differ only in trailing whitespace or case, lost decimals, `NULL` against an empty
+  string, and keys that differ only in case or trailing whitespace. Each says how many of how
+  many cells or keys fit. They still count as differences: no count and no exit code changes.
+  Values stay hidden. `--no-explain` and `diff(explain=False)` leave them out.
 - `--engine bucket` (CLI) and `diff(engine="bucket")`: a bucket checksum scan of both sides
   first, then the exact comparison of only the rows of the differing buckets. Same report,
   JSON and exit code as `--engine sql` (the default). Pairs the scan cannot fingerprint go to
@@ -173,7 +179,8 @@ Also changed in this release (behavior, not format):
   tell. A local Parquet file is checked by size and modification time, a remote one (`s3://`,
   `https://`, ...) by size and last-modified time, to the second; an Iceberg or Delta source
   keeps the snapshot or version it loaded first, and PostgreSQL is read in one snapshot. The
-  CLI exits 2 on `changed`, also after the JSON is written, and names on stderr an input it
+  CLI exits 2 on `changed`, also after the JSON is written, and on `unchecked` for an input
+  that is read more than once (a local Parquet file); it names on stderr any other input it
   could not check. `diff()` does not raise: call `check_inputs()` after reading the result.
 - Iceberg and Delta tables are read batch by batch into DuckDB, which spills to disk past
   `--memory-limit`, instead of whole into Arrow memory. Iceberg data files are read one at a

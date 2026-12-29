@@ -23,6 +23,7 @@ import re
 
 from typing import TYPE_CHECKING
 
+from lakesift.explain import describe
 from lakesift.render._shared import (
     DEFAULT_MAX_ROWS,
     fmt_cell_change,
@@ -93,6 +94,11 @@ def render_preview_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _plain(text: str) -> str:
+    """Text whose shown values (the start of an offset) are not read as Markdown or HTML."""
+    return re.sub(r"([\\`*_<>\[\]@])", r"\\\1", text)
+
+
 def _sample(items, total: int, render, max_rows: int) -> list[str]:
     """Collect up to max_rows rendered lines, appending a '… +N more' marker."""
     return [
@@ -142,6 +148,17 @@ def render_markdown(
         lines += [f"**Top changed columns:** {parts}", ""]
 
     lines += _schema_bullets(result)
+
+    found = result.explanations
+    if found is not None and found.items:
+        lines += ["**Possible explanations** (still counted as differences)", ""]
+        lines += [
+            f"- {', '.join(f'`{c}`' for c in ([e.column] if e.column else e.detail['key']))}: "
+            f"{_plain(describe(e, show_values))}"
+            for e in found.items
+        ] + [""]
+    elif found is not None and found.status == "failed":
+        lines += [f"_No explanations: {found.why}_", ""]
 
     if summary_only:
         return "\n".join(lines).rstrip() + "\n"

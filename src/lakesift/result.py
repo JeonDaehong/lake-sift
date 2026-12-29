@@ -188,6 +188,7 @@ class DiffResult:
         resource: Any = None,
         engine: dict[str, Any] | None = None,
         input_check: Callable[[], dict[str, Any]] | None = None,
+        explain: Callable[[], Any] | None = None,
     ) -> None:
         self.key = list(key)
         self.schema_changes: list[SchemaChange] = list(schema_changes or [])
@@ -202,6 +203,21 @@ class DiffResult:
         # Which engine ran ("used"), which was asked for, and why they differ ("reason").
         self.engine: dict[str, Any] = dict(engine or {"requested": "sql", "used": "sql", "reason": None})
         self._input_check = input_check
+        self._explain = explain
+        self._explanations: Any = None
+
+    @property
+    def explanations(self) -> Any:
+        """Possible causes of the differences (`lakesift.explain.Explanations`), worked out on
+        first access; None when this result read no data. They change neither the counts nor
+        `is_empty()`."""
+        if self._explanations is None and self._explain is not None:
+            self._explanations = self._explain()
+        return self._explanations
+
+    def _explanations_obj(self, show_values: bool) -> dict[str, Any] | None:
+        found = self.explanations
+        return None if found is None else found.to_obj(show_values)
 
     def check_inputs(self) -> dict[str, Any] | None:
         """Whether an input changed while it was compared: ``{"status": "unchanged" |
@@ -276,6 +292,7 @@ class DiffResult:
             "summary": self.summary(),
             "schema_changes": [_schema_change_obj(c) for c in self.schema_changes],
             "changed_by_column": [_col_count_obj(t) for t in self.changed_by_column],
+            "explanations": self._explanations_obj(show_values),
             "added": [row(r) for r in self.added],
             "removed": [row(r) for r in self.removed],
             "changed_cells": [cell(c) for c in self.changed_cells],
@@ -318,6 +335,7 @@ class DiffResult:
         array(self.schema_changes, _schema_change_obj)
         stream.write(',"changed_by_column":')
         array(self.changed_by_column, _col_count_obj)
+        stream.write(',"explanations":' + dump(self._explanations_obj(show_values)))
         stream.write(',"added":')
         array(self.added, row)
         stream.write(',"removed":')

@@ -540,6 +540,21 @@ def _surplus_sql(
     )
 
 
+def _explainer(con, *, sides, **facts):
+    """What `DiffResult.explanations` calls: `lakesift.explain` on a cursor of its own. It
+    describes a finished comparison, so its failure is reported, not raised."""
+    from lakesift.explain import Explanations, explain
+
+    def run():
+        try:
+            return explain(con.cursor(), sides=sides, same=_same, **facts)
+        except duckdb.Error as e:
+            # the message could quote a value
+            return Explanations(status="failed", why=f"DuckDB raised {type(e).__name__}")
+
+    return run
+
+
 def _change_stats(
     con, key_join: str, compare_cols: list[str], preds: dict[str, str]
 ) -> tuple[int, int, list[tuple[str, int]]]:
@@ -859,6 +874,7 @@ def diff(
     ignore_case: bool = False,
     memory_limit: str | None = DEFAULT_MEMORY_LIMIT,
     engine: str = "auto",
+    explain: bool = True,
 ) -> DiffResult:
     """Compare `left` and `right` cell by cell, keyed on `key`.
 
@@ -869,6 +885,9 @@ def diff(
     by the SQL engine alone; `result.engine` says which engine ran and why. `"auto"` (the
     default) is `"bucket"` when a side is a database (`lakesift.sources.postgres`), so the scan
     runs inside the database and only the rows of differing buckets are read, else `"sql"`.
+
+    `explain=False` leaves out `result.explanations` (`lakesift.explain`), which reads the
+    changed cells once more when first asked for. It never changes what counts as different.
 
     The returned `DiffResult` owns a live DuckDB connection. Since it streams rows/cells
     to the end, use it as `with diff(...) as result:` or call `result.close()` to close
@@ -894,7 +913,7 @@ def diff(
         return _diff(left, right, key, exclude=exclude, columns=columns,
                      allow_duplicates=allow_duplicates, tolerance=tolerance,
                      ignore_case=ignore_case, memory_limit=memory_limit, engine=engine,
-                     databases=bool(databases))
+                     databases=bool(databases), explain=explain)
     finally:
         # Every row a comparison needs is in DuckDB by now; nothing stays open in a database.
         for src in databases:
@@ -902,7 +921,7 @@ def diff(
 
 
 def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ignore_case,
-          memory_limit, engine, databases: bool) -> DiffResult:
+          memory_limit, engine, databases: bool, explain: bool) -> DiffResult:
 
     exclude_set = set(exclude or [])
     columns_filter = set(columns) if columns else None
@@ -1076,6 +1095,22 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
                 ),
             )
 
+        from lakesift.explain import Explanations, Sides
+
+        def whole(view: str, src) -> str | None:
+            """The view with every row of a side; None when a database kept some of them."""
+            if not _is_database(src):
+                return f"{view}_src" if engine == "bucket" else f"{view}_all"
+            return None if engine_info.get("rows_compared") == "differing buckets" else f"{view}_all"
+
+        explainer = _explainer(
+            con, key=key, key_join=key_join, preds=preds, ltypes=lschema, rtypes=rschema,
+            changed_by_column=changed_by_column,
+            unmatched={"left": int(n_removed), "right": int(n_added)},
+            sides=Sides(whole("l", left), whole("r", right),
+                        "right" if _is_database(left) and not _is_database(right) else "left"),
+        ) if explain else lambda: Explanations(status="off")
+
         return DiffResult(
             key=key,
             schema_changes=schema_changes,
@@ -1094,6 +1129,7 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             resource=con,
             engine=engine_info,
             input_check=lambda: _check_inputs(stamps, {"left": left, "right": right}),
+            explain=explainer,
         )
     except BaseException:
         # Failure before returning the result -> we close the connection (on success DiffResult owns it).

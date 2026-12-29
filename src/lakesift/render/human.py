@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 from rich.console import Console
 from rich.markup import escape
 
+from lakesift.explain import describe
 from lakesift.render._shared import (
     DEFAULT_MAX_ROWS,
     fmt_cell_change,
@@ -124,6 +125,15 @@ def render_human(
         if rest > 0:
             parts += f", [dim]… +{rest} more[/dim]"
         console.print(f"  [dim]top changed columns:[/dim] {parts}")
+
+    found = result.explanations
+    if found is not None and found.items:
+        console.print("  [dim]possible explanations (still counted as differences):[/dim]")
+        for e in found.items:
+            where = f"{escape(e.column or ', '.join(e.detail['key']))}: "
+            console.print(f"    {where}{escape(describe(e, show_values))}")
+    elif found is not None and found.status == "failed":
+        console.print(f"  [dim]no explanations: {escape(found.why or '')}[/dim]")
 
     if summary_only:
         return

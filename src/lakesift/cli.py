@@ -247,6 +247,12 @@ def main(
         "Pairs the bucket engine cannot fingerprint go to the sql engine; the output says so. "
         "auto (default): bucket when a side is a database, else sql.",
     ),
+    explain: bool = typer.Option(
+        True, "--explain/--no-explain",
+        help="Name possible causes of the differences (a constant time offset, cut text, "
+        "trailing whitespace, case, lost decimals, NULL against an empty string) with how many "
+        "cells fit each. They still count as differences. Reads the changed cells once more.",
+    ),
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
     ),
@@ -306,6 +312,7 @@ def _main(
     ignore_case: bool,
     memory_limit: str,
     engine: str,
+    explain: bool,
     sample: Optional[int],
     show_values: bool,
     top: int,
@@ -366,6 +373,7 @@ def _main(
                 ignore_case=ignore_case,
                 memory_limit=None if memory_limit.strip().lower() == "none" else memory_limit,
                 engine=engine,
+                explain=explain,
             )
     except Exception as e:
         # DiffError is the expected case; any other exception (read failures, etc.) is
@@ -422,9 +430,14 @@ def _main(
     raise typer.Exit(code=0 if empty else 1)
 
 
+# How a source says it reads its rows when every query sees one version ("read" of
+# version_stamp); anything else may mix two versions when it changes unnoticed.
+_READ_ONCE = ("once", "in one transaction")
+
+
 def _report_inputs(err: Console, inputs: Optional[dict]) -> None:
-    """Stop with an error when an input changed during the comparison; say on stderr which
-    inputs could not be checked."""
+    """Stop with an error when an input changed during the comparison, or when one that is read
+    more than once could not be checked; say on stderr which other inputs could not be."""
     if not inputs:
         return
     if inputs["status"] == "changed":
@@ -433,6 +446,13 @@ def _report_inputs(err: Console, inputs: Optional[dict]) -> None:
             f"the {' and '.join(sides)} input changed while it was being compared; the result "
             "may mix two versions of it. Compare inputs that are not being written."
         )
+    for s in ("left", "right"):
+        if inputs[s].get("unchanged") is None and inputs[s].get("read") not in _READ_ONCE:
+            raise DiffError(
+                f"the {s} input is read more than once and could not be checked for changes "
+                f"during the comparison ({inputs[s].get('why')}); the result may mix two "
+                "versions of it."
+            )
     for s in ("left", "right"):
         if inputs[s].get("unchanged") is None:
             err.print(escape(f"note: the {s} input was not checked for changes during the "

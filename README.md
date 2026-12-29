@@ -583,7 +583,8 @@ lake-sift prod.parquet pr.parquet -k id || echo "data change detected!"
 Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 `--summary`, `--schema-only`, `--structural-only`, `--preview`, `--upstream/-u`,
 `--sql-dialect`, `--allow-duplicates`, `--tolerance/-t`, `--ignore-case/-i`,
-`--memory-limit`, `--engine`, `--sample/-n`, `--top`, `--show-values`, `--version`.
+`--memory-limit`, `--engine`, `--explain/--no-explain`, `--sample/-n`, `--top`,
+`--show-values`, `--version`.
 
 `--engine bucket` *(main only)* first checksums both sides in buckets of rows by key, in one
 scan each, and then compares exactly, as `--engine sql` does, only the rows of the
@@ -613,10 +614,12 @@ lake-sift records each input's version before reading and checks it again after 
 A changed input is an error (exit 2), also after `--json` has been written; the JSON ends with
 an `"inputs"` field (`"status": "unchanged" | "changed" | "unchecked"`, and per side how it was
 checked), so a reader of the JSON alone can tell. An input that could not be checked (a server
-that does not report size and time, a check that failed, a source without a version) is named on stderr and has
-`"unchecked"` in the JSON. The check of a remote file can miss a rewrite of the same size within
-the same second; since it is read once, the comparison still sees one version of it. In Python,
-`diff()` does not raise: call `result.check_inputs()` after reading the result.
+that does not report size and time, a check that failed) has `"unchecked"` in the JSON. If it
+is read by every query, the result may mix two versions of it, so that is an error too
+(exit 2); if it is read once, stderr names it and the exit code stays. The check of a remote
+file can miss a rewrite of the same size within the same second; since it is read once, the
+comparison still sees one version of it. In Python, `diff()` does not raise: call
+`result.check_inputs()` after reading the result.
 
 Values are masked by default in the report of every output mode *(main only)*: added and
 removed rows show their key, changed cells show key, column and `*** → ***` (a NULL stays
@@ -666,6 +669,48 @@ These hold for key columns, value columns, rows of repeated keys (`--allow-dupli
   the Julian/Gregorian gap of that date carries the note `possible Julian/Gregorian
   calendar shift`. It is still reported as changed, and a real change can match the gap
   by chance.
+
+### Possible explanations
+
+*(main only)* When cells or keys differ, the report names common causes they fit, and how many
+of how many cells fit each:
+
+```text
+  possible explanations (still counted as differences):
+    s: possible truncation to 5 characters on the right: 40 of 40 changed cells
+    t: possible time zone shift of +9h (right minus left): 30 of 30 changed cells, starting at a certain value (10 earlier rows on the left without it)
+```
+
+An explanation changes nothing: what it covers is still a difference and the exit code is still
+1. It is a possibility, not a finding: a real change can fit a pattern by chance, and one cell
+can fit two patterns. The counts are exact, and are the same with both engines.
+
+| Pattern | Named when |
+|---|---|
+| constant time offset | At least two changed cells (and a tenth of the column's) are apart by the same multiple of 15 minutes up to 14 hours, or by one day in a `DATE` column. Any other offset needs three cells and half of the changed ones. Up to three per column, since daylight saving time gives two. |
+| ... that starts or ends somewhere | At least 90% of the rows between the first and the last shifted value have the offset, and there are rows before or after them. |
+| cut text | One side is the beginning of the other, and at least two of the cut values (and a tenth of the column's changed cells) have the same length, in characters or in UTF-8 bytes. |
+| trailing whitespace, case, or both | The values are equal without them (spaces, tabs and line ends; `lower()`). |
+| lost decimals | One side has fewer decimal places and is the other one cut off or rounded there (at least a tenth of the changed cells). Up to 18 places and 18 digits before the point. |
+| `NULL` against an empty string | |
+| keys | A removed text key that equals an added one without case and trailing whitespace. And a warning when an added or removed key equals *another key of its own side* that way: a system that ignores case or padding keeps only one of the two rows. |
+
+Values stay hidden: a line holds counts, an offset, a length or a number of decimal places.
+Where an offset starts is a value of the column, so it prints only with `--show-values`.
+The line about `NULL` and an empty string does say that those cells are empty.
+
+The JSON has the same under `"explanations"`: `"items"` (`kind`, `column`, `side`, `fits`, `of`,
+details, `text`), `"notes"` and `"status"` (`done`, `off`, or `failed`, which leaves the
+comparison's result as it is). With `--engine bucket`, a PostgreSQL side keeps the rows of
+matching buckets, so keys that collide with a matched key, and (between two PostgreSQL tables)
+where an offset starts, are not looked for there; `"notes"` says so, and `--engine sql` finds
+them.
+
+Working them out reads the changed cells once more. On 5M rows (AWS EC2 `m6i.4xlarge`, 16 vCPU,
+Python 3.11, DuckDB 2.0.1, `--summary`, median of 3) it added 0.2 s with 15,000 changed cells, 1.8 s
+with 2.5M removed and added text keys, and 4.4 s (0.75 s to 5.1 s) with all 15M cells of three columns
+changed; peak memory grew by at most 230 MB. `--no-explain` (`diff(..., explain=False)`)
+leaves them out.
 
 ### Schema-only checks (pre-execution gate)
 

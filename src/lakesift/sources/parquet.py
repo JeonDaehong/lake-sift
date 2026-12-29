@@ -43,6 +43,12 @@ def _is_remote(path: str) -> bool:
     return path.startswith(_REMOTE_SCHEMES)
 
 
+def _is_local(path: str) -> bool:
+    """A plain path or file:// URL. Any other scheme (also one DuckDB reads through another
+    extension, such as az:// or hf://) is remote: it is copied into DuckDB once."""
+    return "://" not in path or path.startswith("file://")
+
+
 def configure_remote_io(con: "duckdb.DuckDBPyConnection", path: str) -> None:
     """Prepare `con` to read a remote `path`, if it is one (no-op for local paths).
 
@@ -134,7 +140,7 @@ class ParquetSource:
         columns: Sequence[str] | None = None,
     ) -> "duckdb.DuckDBPyRelation":
         rel = self.lazy_relation(con, columns=columns)
-        if _is_remote(self.path):
+        if not _is_local(self.path):
             # Read remote files once, into DuckDB's own storage (it spills beyond the memory
             # limit): every query of the comparison then sees the same bytes, and they are
             # downloaded once instead of once per query.
@@ -149,7 +155,7 @@ class ParquetSource:
         """The files this source names, each with its size and modification time, to tell
         whether one changed during the comparison. Local files are read by every query, so a
         change at any point would mix two versions; remote files are read once."""
-        if _is_remote(self.path):
+        if not _is_local(self.path):
             import duckdb
 
             con = duckdb.connect()
@@ -240,7 +246,7 @@ class ParquetSource:
         )[0]
         if not ns_utc:
             return None
-        if _is_remote(self.path):
+        if not _is_local(self.path):
             raise DiffError(
                 f"{self.path} has nanosecond timestamps with a time zone; they can only be "
                 "compared exactly from local files. Download the files first."
