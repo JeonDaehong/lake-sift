@@ -175,6 +175,26 @@ def test_databricks_inexact_types_are_refused(db_type):
     assert not c.exact and c.reason and "`c`" not in c.select
 
 
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+@pytest.mark.parametrize("ci", ["id", "v"])
+def test_databricks_text_under_another_collation_is_refused(ci, engine):
+    """As a key and as a value, also when both sides have the same type: such a column's functions
+    may take 'a' and 'A' for one text."""
+    cols = [(c, "string collate UTF8_LCASE" if c == ci else "string") for c in ("id", "v")]
+    conns = [FakeWarehouse(databricks_rules(cols)) for _ in "lr"]
+    with pytest.raises(DiffError, match=f"'{ci}'.*UTF8_LCASE"):
+        diff(*[_source("databricks", c) for c in conns], key=["id"], engine=engine)
+    assert not any(s.startswith("SELECT __b") for c in conns for s in c.statements)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_services_own_hash_functions_are_not_used(kind):
+    """Two tables of one service and the same types are still compared by md5 of the row text."""
+    assert DIALECTS[kind].supports_native is False
+    with pytest.raises(NotImplementedError):
+        DIALECTS[kind].native_hash([("a", "text", "VARCHAR")], 0)
+
+
 # -- every statement ------------------------------------------------------------------------------
 
 EVIL_TABLE = {"redshift": 'x"; DROP TABLE victim; --', "databricks": "x`; DROP TABLE victim; --"}

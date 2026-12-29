@@ -152,7 +152,7 @@ _SHIM = r"""
 CREATE SCHEMA IF NOT EXISTS rs_shim;
 CREATE OR REPLACE FUNCTION rs_shim.strtol(t text, base int) RETURNS bigint LANGUAGE plpgsql
   IMMUTABLE AS $f$ BEGIN
-    IF base <> 16 OR t !~ '^[0-9a-f]{1,15}$' THEN RAISE EXCEPTION 'strtol: %', t; END IF;
+    IF base <> 16 OR t COLLATE "C" !~ '^[0-9a-f]{1,15}$' THEN RAISE EXCEPTION 'strtol: %', t; END IF;
     RETURN ('x' || lpad(t, 16, '0'))::bit(64)::bigint; END $f$;
 CREATE OR REPLACE FUNCTION rs_shim.rs_us(a timestamp, b timestamp) RETURNS bigint LANGUAGE sql
   IMMUTABLE AS $f$ SELECT (extract(epoch FROM b) * 1000000 - extract(epoch FROM a) * 1000000)::bigint $f$;

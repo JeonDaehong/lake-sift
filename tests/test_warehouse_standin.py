@@ -28,9 +28,11 @@ LAKESIFT_WH_ORACLE_SEEDS (default 4) and LAKESIFT_WH_FP_EXAMPLES (default 4) set
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import os
 import random
 import re
+from decimal import Decimal
 
 import duckdb
 import pytest
@@ -39,6 +41,7 @@ from hypothesis import strategies as st
 
 import lakesift.core as core
 from lakesift import diff, rules
+from lakesift.engine import EngineOptions, bucket
 from lakesift.engine import normalize as n
 from lakesift.engine.dialects import DIALECTS, DuckDBDialect
 from lakesift.engine.warehouses import DatabricksSide, RedshiftSide
@@ -498,3 +501,109 @@ def test_a_write_during_the_read_is_not_seen_and_is_no_error(engine_at_hand, tmp
     assert json.loads(r.stdout)["inputs"]["status"] == "unchanged" and "not checked" not in r.stderr
     r = run()  # a new comparison sees the row
     assert r.exit_code == 1 and json.loads(r.stdout)["summary"]["removed"] == 1
+
+
+# -- the row hash: what the bucket sums must not hide -------------------------------------------------
+
+_ONE = 2**64 + 1  # both 64-bit halves are 1
+_D = Decimal
+HASHED = {  # values that all differ; 128-bit ones with equal halves, texts that a collation merges
+    "numeric(38,0)": [_D(v) for v in (0, 1, -1, _ONE, -_ONE, 2**64, 2**63)],
+    "numeric(38,2)": [_D(v) for v in ("0.00", "-0.01", "0.01", "1.00", "184467440737095516.17")],
+    "bigint": [0, -1, 1, 2**63 - 1, -(2**63)],
+    "double precision": [0.0, 1.0, -1.0, 5e-324, 0.1, 0.30000000000000004, float("inf")],
+    "text": ["", "a", "A", "a ", "N", "NULL", "'", "a','a", "\u00e9", "e\u0301"],
+    "bytea": [b"", b"\x00", b"\x00\x00", b"a", b"A"],
+    "boolean": [True, False],
+    "date": [dt.date(1970, 1, 1), dt.date(1969, 12, 31), dt.date(1, 1, 1)],
+    "timestamp without time zone": [dt.datetime(1970, 1, 1), dt.datetime(1970, 1, 1, 0, 0, 0, 1),
+                                    dt.datetime(1969, 12, 31, 23, 59, 59, 999999)],
+}
+
+
+@pytest.mark.parametrize("typ", HASHED)
+def test_the_row_hash_has_no_per_column_parts(engine_at_hand, typ):
+    """Rows (a, x), (b, y) that trade values become (a, y), (b, x): their hashes must not add up
+    (or XOR) to the same, and every two rows need different hashes."""
+    e, pool = engine_at_hand, HASHED[typ] + [None]
+    n_ = len(pool)
+    e.load("rh", ["id", "p", "q"], ["bigint", e.type(typ), e.type(typ)],
+           [[i * n_ + j, a, b] for i, a in enumerate(pool) for j, b in enumerate(pool)])
+    src = e.own_source("rh")
+    side = src.side()
+    try:
+        side.columns()
+        kp, cp, _, _ = bucket._plans(side, side, ["p"], ["q"], ())
+        sql = bucket._SideSQL(side, ["p"], kp, cp, left=True, strategy="portable",
+                              digest=bucket._digest_text(side, side, kp + cp))
+        text = f"SELECT id, {side.dialect.hex64('md5(' + sql.full_text + ')')} FROM {side.source_sql()}"
+        assert side.dialect.hex64("__rh") in sql.scan_sql(1, True)  # the scan hashes the same way
+        h = {int(i): int(v) for i, v in e.select(text)}
+    finally:
+        src.close()
+    assert len(h) == len(set(h.values())) == n_ * n_
+    for a, b in itertools.combinations(range(n_), 2):
+        for x, y in itertools.combinations(range(n_), 2):
+            r, s, t, u = (h[i * n_ + j] for i, j in ((a, x), (b, y), (a, y), (b, x)))
+            assert r + s != t + u and r ^ s ^ t ^ u != 0, (pool[a], pool[b], pool[x], pool[y])
+
+
+@pytest.mark.parametrize("typ", HASHED)
+def test_two_tables_of_the_same_types_in_one_bucket(engine_at_hand, typ):
+    """Both sides on one service with the same types: still the md5 of the exact row text, never
+    the service's own hash function. Everything is in one bucket, so nothing else can tell."""
+    e, pool, rng = engine_at_hand, HASHED[typ] + [None], random.Random(typ)
+    t = e.type(typ)
+    for kind in ("none", "cell", "swap rows", "swap columns"):
+        left = [[i, rng.randrange(len(pool)), rng.randrange(len(pool))] for i in range(6)]
+        left[0][1:], left[1][1:] = [0, 1], [1, 0]  # a swap always changes something
+        right = [list(r) for r in left]
+        if kind == "cell":
+            right[2][1] = (right[2][1] + 1) % len(pool)
+        elif kind == "swap rows":
+            right[0][2], right[1][2] = right[1][2], right[0][2]
+        elif kind == "swap columns":
+            right[0][1:] = right[0][:0:-1]
+        for name, rows in (("same_l", left), ("same_r", right)):
+            e.load(name, ["id", "v", "w"], ["bigint", t, t], [[i, pool[v], pool[w]] for i, v, w in rows])
+        a, b = e.own_source("same_l"), e.own_source("same_r")
+        try:
+            scan = bucket.scan_buckets(a.side(), b.side(), ["id"], options=EngineOptions(buckets=1))
+        finally:
+            a.close()
+            b.close()
+        assert scan.fingerprint == "portable"
+        assert bool(scan.differing) == (left != right) == (kind != "none"), kind
+
+
+@pytest.mark.parametrize("typ", ["numeric(38,0)", "text", "bytea"])
+def test_different_keys_are_not_duplicates(engine_at_hand, tmp_path, typ):
+    e, pool = engine_at_hand, HASHED[typ]
+    e.load("dk", ["k", "v"], [e.type(typ), "bigint"], [[v, i] for i, v in enumerate(pool)])
+    with diff(e.own_source("dk"), e.own_source("dk"), key=["k"], engine="bucket") as res:
+        assert res.is_empty() and res.engine["used"] == "bucket"
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+def test_a_collation_that_ignores_case_does_not_hide_a_change(engine_at_hand, tmp_path, monkeypatch, engine):
+    """The text is compared by its md5, so 'a' and 'A' differ whatever the column's collation says
+    (here PostgreSQL's; the stand-in for COLLATE() does nothing)."""
+    e = engine_at_hand
+    if e.name != "redshift":
+        pytest.skip("Delta Lake 4.0 stores no such column; its refusal is in the offline tests")
+    import psycopg
+
+    path = _parquet(tmp_path / "r.parquet", "SELECT * FROM (VALUES ('x', 'A'), ('X', 'same')) t(k, v)")
+    monkeypatch.setattr(core, "_BUCKET_ROWS", 1000)
+    monkeypatch.setattr(core, "_BUCKET_ALL_RATIO", 1.0)
+    try:
+        e.pg.execute("CREATE COLLATION IF NOT EXISTS public.lsr_wh_ci (provider = icu, "
+                     "locale = 'und-u-ks-level2', deterministic = false)")
+    except psycopg.Error as err:
+        pytest.skip(f"this server has no ICU collations: {err}")
+    ci = "text COLLATE public.lsr_wh_ci"
+    e.load("ci", ["k", "v"], [ci, ci], [["x", "a"], ["X", "same"]])
+    with diff(e.own_source("ci"), ParquetSource(path), key=["k"], engine=engine) as res:
+        assert [(c.key["k"], c.column) for c in res.changed_cells] == [("x", "v")]
+        assert res.summary()["added"] == res.summary()["removed"] == 0
+        assert res.engine["used"] == engine

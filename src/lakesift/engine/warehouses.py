@@ -324,6 +324,8 @@ class RedshiftSide(WarehouseSide):
     * Dynamic data masking is visible only to a superuser or a user with ``sys:secadmin``;
       others see no policy at all, so for them masked values cannot be told from real ones.
     * External tables are outside the snapshot, and a view can hide rows: both are refused.
+    * Text is hashed and compared as its MD5 under ``COLLATE(..., 'case_sensitive')``. That MD5
+      then sees the exact characters of a ``case_insensitive`` column is assumed, not confirmed.
     """
 
     product = "Redshift"
