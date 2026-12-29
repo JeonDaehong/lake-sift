@@ -27,6 +27,7 @@ from lakesift.explain import describe
 from lakesift.render._shared import (
     DEFAULT_MAX_ROWS,
     fmt_cell_change,
+    fmt_late,
     fmt_row,
     NULL_KEY_NOTE,
     preview_bounds,
@@ -107,6 +108,29 @@ def _sample(items, total: int, render, max_rows: int) -> list[str]:
     ]
 
 
+def _left_out(result: DiffResult, max_rows: int, summary_only: bool) -> list[str]:
+    """What the options left out, with the keys `--changed-after` set aside that differ."""
+    if not result.left_out:
+        return []
+    lines = ["**Left out or counted as equal by options**", ""]
+    lines += [f"- {_plain(i['text'])}" for i in result.left_out] + [""]
+    differing = sum(i["count"] for i in result.left_out if i["what"] == "differing_keys")
+    if summary_only or not differing:
+        return lines
+    return lines + _details(
+        "Keys set aside that differ", _sample(result.changed_after, differing, fmt_late, max_rows)
+    ) + [""]
+
+
+def _details(title: str, body: list[str]) -> list[str]:
+    """A folded code block. Data goes in a code fence so none of it is read as Markdown/HTML: in
+    a PR comment an "@name" cell would ping that user and a "</details>" cell would break the
+    report. The fence is longer than any backtick run in the data, so it cannot be closed early."""
+    longest = max((len(m) for line in body for m in re.findall(r"`+", line)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return [f"<details><summary>{title}</summary>", "", fence + "text", *body, fence, "", "</details>"]
+
+
 def render_markdown(
     result: DiffResult,
     *,
@@ -124,8 +148,12 @@ def render_markdown(
     lines: list[str] = [f"### {title}", ""]
 
     if result.is_empty():
-        lines.append("✅ **No differences** — the datasets are identical.")
-        return "\n".join(lines) + "\n"
+        if result.left_something_out():
+            lines.append("✅ **No differences** in what was compared.")
+        else:
+            lines.append("✅ **No differences** — the datasets are identical.")
+        lines += ["", *_left_out(result, max_rows, summary_only)]
+        return "\n".join(lines).rstrip() + "\n"
 
     s = result.summary()
     lines += [
@@ -159,6 +187,10 @@ def render_markdown(
         ] + [""]
     elif found is not None and found.status == "failed":
         lines += [f"_No explanations: {found.why}_", ""]
+    if found is not None and found.note:
+        lines += [f"Explanations not looked for: {_plain(found.note)}", ""]
+
+    lines += _left_out(result, max_rows, summary_only)
 
     if summary_only:
         return "\n".join(lines).rstrip() + "\n"
@@ -178,19 +210,8 @@ def render_markdown(
 
     body = removed + added + changed
     if body:
-        # Collapse the row detail so the summary table stays the headline. Data values go
-        # in a code fence so none of them is read as Markdown/HTML: in a PR comment an
-        # "@name" cell would ping that user and a "</details>" cell would break the report.
-        # The fence is longer than any backtick run in the data, so it cannot be closed early.
-        longest = max((len(m) for line in body for m in re.findall(r"`+", line)), default=0)
-        fence = "`" * max(3, longest + 1)
-        lines.append("<details><summary>Sample changes</summary>")
-        lines.append("")
-        lines.append(fence + "text")
-        lines += body
-        lines.append(fence)
-        lines.append("")
-        lines.append("</details>")
+        # Collapse the row detail so the summary table stays the headline.
+        lines += _details("Sample changes", body)
         if not show_values:
             lines.append("")
             lines.append("_Values other than the key are hidden (`***`)._")

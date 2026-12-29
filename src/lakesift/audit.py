@@ -154,6 +154,6 @@ def audit(table: "Table", key: Sequence[str], **diff_opts: Any) -> Audit:
 
     `key` is the primary key used to align rows (same meaning as `diff()`). Extra keyword
     arguments are forwarded verbatim to `diff()` — `exclude`, `columns`, `allow_duplicates`,
-    `tolerance`, `ignore_case`.
+    `tolerance`, `ignore_case` and the others.
     """
     return Audit(table, key, **diff_opts)

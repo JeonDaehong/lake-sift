@@ -189,6 +189,8 @@ class DiffResult:
         engine: dict[str, Any] | None = None,
         input_check: Callable[[], dict[str, Any]] | None = None,
         explain: Callable[[], Any] | None = None,
+        left_out: Sequence[dict[str, Any]] = (),
+        changed_after: _Rows = (),
     ) -> None:
         self.key = list(key)
         self.schema_changes: list[SchemaChange] = list(schema_changes or [])
@@ -205,6 +207,20 @@ class DiffResult:
         self._input_check = input_check
         self._explain = explain
         self._explanations: Any = None
+        # What each option left out or counted as equal: {"option", "what", "count", "text", ...}.
+        # One entry per option given, also when its count is 0.
+        self.left_out: list[dict[str, Any]] = list(left_out)
+        self._changed_after = changed_after
+
+    @property
+    def changed_after(self) -> Iterator[dict[str, Any]]:
+        """The keys `changed_after` set aside whose rows differ, as ``{"key": {...}, "status":
+        "changed" | "only_left" | "only_right"}``. They are not in the summary or `is_empty()`."""
+        return _fresh(self._changed_after)
+
+    def left_something_out(self) -> bool:
+        """Whether an option left out or counted as equal anything at all."""
+        return any(i["count"] for i in self.left_out if i["what"] != "renamed")
 
     @property
     def explanations(self) -> Any:
@@ -293,6 +309,8 @@ class DiffResult:
             "schema_changes": [_schema_change_obj(c) for c in self.schema_changes],
             "changed_by_column": [_col_count_obj(t) for t in self.changed_by_column],
             "explanations": self._explanations_obj(show_values),
+            "left_out": self.left_out,
+            "changed_after": list(self.changed_after),
             "added": [row(r) for r in self.added],
             "removed": [row(r) for r in self.removed],
             "changed_cells": [cell(c) for c in self.changed_cells],
@@ -336,6 +354,9 @@ class DiffResult:
         stream.write(',"changed_by_column":')
         array(self.changed_by_column, _col_count_obj)
         stream.write(',"explanations":' + dump(self._explanations_obj(show_values)))
+        stream.write(',"left_out":' + dump(self.left_out))
+        stream.write(',"changed_after":')
+        array(self.changed_after, lambda k: k)
         stream.write(',"added":')
         array(self.added, row)
         stream.write(',"removed":')

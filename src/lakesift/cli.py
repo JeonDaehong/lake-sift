@@ -61,6 +61,39 @@ def _split(value: Optional[str]) -> Optional[list[str]]:
     return [c.strip() for c in value.split(",") if c.strip()]
 
 
+def _columns(option: str, value: Optional[str]) -> Optional[list[str]]:
+    """A comma-separated column list. An empty one is an error, not "option not given": a CI
+    variable that was never set would otherwise turn the option off unnoticed."""
+    if value is None:
+        return None
+    names = _split(value)
+    if not names or (option == "--deleted-flag" and len(names) > 1):
+        raise DiffError(f"{option} needs {'one column' if option == '--deleted-flag' else 'a column'}, "
+                        f"got {value!r}")
+    return names
+
+
+def _pairs(option: str, values: Optional[list[str]]) -> Optional[list[tuple[str, str]]]:
+    """`OLD=NEW` entries, each possibly several separated by commas."""
+    out = []
+    for value in values or []:
+        for item in _split(value) or [""]:
+            old, sep, new = item.partition("=")
+            if not sep or not old.strip() or not new.strip():
+                raise DiffError(f"{option} must be OLD=NEW: {item!r}")
+            out.append((old.strip(), new.strip()))
+    return out or None
+
+
+def _changed_after(value: Optional[str]) -> Optional[tuple[str, str]]:
+    if value is None:
+        return None
+    col, sep, when = value.rpartition("=")
+    if not sep or not col.strip() or not when.strip():
+        raise DiffError(f"--changed-after must be COLUMN=TIME: {value!r}")
+    return col.strip(), when.strip()
+
+
 def _source(spec: str, *, upstreams: Optional[dict[str, str]] = None, dialect: str = "duckdb") -> Source:
     """Resolve an operand string into a Source.
 
@@ -220,7 +253,7 @@ def main(
         help="Compared (after) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>] · postgres:[<service>/][<schema>.]<table> · redshift:[<service>/][<schema>.]<table> · databricks:[<profile>/]<catalog>.<schema>.<table>[@<ver>]",
     ),
     key: Optional[str] = typer.Option(None, "--key", "-k", help="Row identity key (comma-separated)"),
-    exclude: Optional[str] = typer.Option(None, "--exclude", "-x", help="Columns to exclude from comparison"),
+    exclude: Optional[str] = typer.Option(None, "--exclude", "-x", help="Columns to exclude from comparison (comma-separated; * ? [..] are patterns)"),
     columns: Optional[str] = typer.Option(None, "--columns", "-c", help="Compare only these columns"),
     json_out: bool = typer.Option(False, "--json", help="Machine-readable JSON output"),
     markdown: bool = typer.Option(
@@ -282,6 +315,32 @@ def main(
         "trailing whitespace, case, lost decimals, NULL against an empty string) with how many "
         "cells fit each. They still count as differences. Reads the changed cells once more.",
     ),
+    rename: Optional[list[str]] = typer.Option(
+        None, "--rename",
+        help="OLD=NEW: the left side's column OLD is compared with the right side's NEW "
+        "(repeatable, or comma-separated). Every other option uses NEW.",
+    ),
+    json_columns: Optional[str] = typer.Option(
+        None, "--json-columns",
+        help="Text columns holding JSON: values that differ only in key order and whitespace "
+        "are equal (comma-separated)",
+    ),
+    latest_by: Optional[str] = typer.Option(
+        None, "--latest-by",
+        help="For a CDC copy: of the rows with the same key, compare only the one with the "
+        "highest value of these columns (comma-separated, e.g. commit time, log position). "
+        "Applies to each side that has them. A tie is an error.",
+    ),
+    deleted_flag: Optional[str] = typer.Option(
+        None, "--deleted-flag",
+        help="For a CDC copy: leave out rows marked as deleted in this column (boolean, 0/1, or "
+        "the text true/false), after --latest-by. Applies to each side that has it.",
+    ),
+    changed_after: Optional[str] = typer.Option(
+        None, "--changed-after",
+        help="COLUMN=TIME: set aside keys the left side (the source) changed after TIME, which "
+        "the copy may not have yet, and report them apart. UTC unless TIME has an offset.",
+    ),
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
     ),
@@ -342,6 +401,11 @@ def _main(
     memory_limit: str,
     engine: str,
     explain: bool,
+    rename: Optional[list[str]],
+    json_columns: Optional[str],
+    latest_by: Optional[str],
+    deleted_flag: Optional[str],
+    changed_after: Optional[str],
     sample: Optional[int],
     show_values: bool,
     top: int,
@@ -356,6 +420,14 @@ def _main(
         raise typer.Exit(code=2)
     if schema_only and preview:
         err.print("[red]error:[/red] --schema-only and --preview cannot be combined.")
+        raise typer.Exit(code=2)
+
+    given = [name for name, value in (
+        ("--rename", rename), ("--json-columns", json_columns), ("--latest-by", latest_by),
+        ("--deleted-flag", deleted_flag), ("--changed-after", changed_after)) if value is not None and value != []]
+    if given and (schema_only or preview):
+        err.print(f"[red]error:[/red] {', '.join(given)} cannot be combined with "
+                  f"{'--schema-only' if schema_only else '--preview'}.")
         raise typer.Exit(code=2)
 
     # --preview reads no data and owns no connection, so it renders and exits on its own.
@@ -403,6 +475,11 @@ def _main(
                 memory_limit=None if memory_limit.strip().lower() == "none" else memory_limit,
                 engine=engine,
                 explain=explain,
+                rename=_pairs("--rename", rename),
+                json_columns=_columns("--json-columns", json_columns),
+                latest_by=_columns("--latest-by", latest_by),
+                deleted_flag=None if deleted_flag is None else _columns("--deleted-flag", deleted_flag)[0],
+                changed_after=_changed_after(changed_after),
             )
     except Exception as e:
         # DiffError is the expected case; any other exception (read failures, etc.) is

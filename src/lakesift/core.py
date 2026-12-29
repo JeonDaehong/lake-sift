@@ -34,7 +34,7 @@ import re
 import tempfile
 from decimal import ROUND_FLOOR, Decimal
 from decimal import Context as DecimalContext
-from typing import TYPE_CHECKING, Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence
 
 import duckdb
 
@@ -556,31 +556,41 @@ def _explainer(con, *, sides, **facts):
 
 
 def _change_stats(
-    con, key_join: str, compare_cols: list[str], preds: dict[str, str]
-) -> tuple[int, int, list[tuple[str, int]]]:
-    """Compute (changed_rows, changed_cells, changed_by_column) over keys present on both sides.
+    con, key_join: str, compare_cols: list[str], preds: dict[str, str],
+    exact: dict[str, str] | None = None,
+) -> tuple[int, int, list[tuple[str, int]], dict[str, int]]:
+    """Compute (changed_rows, changed_cells, changed_by_column, evened) over keys present on
+    both sides. `exact` holds the predicate without any option for the columns an option such as
+    a tolerance applies to; `evened` is how many of their cells differ by it only.
 
     A single aggregate scan yields the changed-row count plus each column's changed-cell
     count; the per-column counts are summed for the total and sorted (desc, dropping zeros)
     for `changed_by_column`. Returns zeros when there are no comparable columns.
     """
     if not compare_cols:
-        return 0, 0, []
+        return 0, 0, [], {}
+    exact = exact or {}
     any_diff = " OR ".join(f"({preds[c]})" for c in compare_cols)
     # Pull each column's changed-cell count in the same scan (sum totals in Python).
     per_col = ", ".join(
         f"COALESCE(sum(({preds[c]})::INT), 0) AS col{i}" for i, c in enumerate(compare_cols)
     )
-    row = _first_row(
-        con, f"SELECT count(*) FILTER (WHERE {any_diff}) AS cr, {per_col} FROM l JOIN r ON {key_join}"
+    per_exact = "".join(
+        f", COALESCE(sum(({p})::INT), 0) AS exact{i}" for i, p in enumerate(exact.values())
     )
-    per_counts = [int(x) for x in row[1:]]
+    row = _first_row(
+        con, f"SELECT count(*) FILTER (WHERE {any_diff}) AS cr, {per_col}{per_exact} "
+             f"FROM l JOIN r ON {key_join}"
+    )
+    per_counts = [int(x) for x in row[1:1 + len(compare_cols)]]
+    by_col = dict(zip(compare_cols, per_counts))
+    evened = {c: int(n) - by_col[c] for c, n in zip(exact, row[1 + len(compare_cols):])}
     changed_by_column = sorted(
         ((c, n) for c, n in zip(compare_cols, per_counts) if n > 0),
         key=lambda t: t[1],
         reverse=True,
     )
-    return int(row[0]), sum(per_counts), changed_by_column
+    return int(row[0]), sum(per_counts), changed_by_column, evened
 
 
 def schema_diff(left: "Source", right: "Source", *, compare_types: bool = True) -> DiffResult:
@@ -697,6 +707,7 @@ def _bucket_prefilter(con, key: list[str], compare_cols: list[str], allow_duplic
         if scan.duplicate_keys[label]:
             raise DiffError(f"{label} has duplicate keys. Use --allow-duplicates to bypass.")
     stats = {"buckets": scan.buckets, "differing_buckets": len(scan.differing),
+             "rows": {"left": scan.rows_left, "right": scan.rows_right},
              "fingerprint": scan.fingerprint, "collision_bound": scan.collision_bound}
     if len(scan.differing) > _BUCKET_ALL_RATIO * max(1, scan.nonempty):
         # Most buckets differ: every row is compared (filtering would only add work).
@@ -749,9 +760,9 @@ def _db_info(sources: dict, shared: bool, rows: dict, passes: dict) -> dict:
     return out
 
 
-def _read_databases(con, left, right, proj) -> tuple[dict, Any, Any]:
-    """``--engine sql`` with a database side: every row, each side in one read-only snapshot
-    (shared when both sides are on the same server)."""
+def _read_databases(con, left, right, columns: dict) -> tuple[dict, Any, Any]:
+    """``--engine sql`` with a database side: every row of ``columns`` (per side; None: all),
+    each side in one read-only snapshot (shared when both sides are on the same server)."""
     sources = {"left": left, "right": right}
     db = {k: s for k, s in sources.items() if _is_database(s)}
     sides = [s.side() if _is_database(s) else _NoPass() for s in (left, right)]
@@ -763,7 +774,7 @@ def _read_databases(con, left, right, proj) -> tuple[dict, Any, Any]:
             passes[label] = side.pass_info()
             table = f"__lsr_{label}_db"
             total = src.count_rows()
-            rows[label] = src.fetch(con, table, proj)
+            rows[label] = src.fetch(con, table, columns[label])
             src.check_rows(rows[label], total)
             src.confirm()
             rels[label] = con.table(table)
@@ -832,6 +843,7 @@ def _bucket_databases(con, left, right, lrel, rrel, key: list[str], compare_cols
                 if scan.duplicate_keys[label]:
                     raise DiffError(f"{label} has duplicate keys. Use --allow-duplicates to bypass.")
             stats = {"buckets": scan.buckets, "differing_buckets": len(scan.differing),
+                     "rows": {"left": scan.rows_left, "right": scan.rows_right},
                      "fingerprint": scan.fingerprint, "collision_bound": scan.collision_bound}
             if len(scan.differing) <= _BUCKET_ALL_RATIO * max(1, scan.nonempty):
                 which = scan.differing
@@ -885,6 +897,11 @@ def diff(
     memory_limit: str | None = DEFAULT_MEMORY_LIMIT,
     engine: str = "auto",
     explain: bool = True,
+    rename: Mapping[str, str] | None = None,
+    json_columns: Sequence[str] | None = None,
+    deleted_flag: str | None = None,
+    latest_by: Sequence[str] | str | None = None,
+    changed_after: tuple[str, Any] | None = None,
 ) -> DiffResult:
     """Compare `left` and `right` cell by cell, keyed on `key`.
 
@@ -899,14 +916,23 @@ def diff(
     `explain=False` leaves out `result.explanations` (`lakesift.explain`), which reads the
     changed cells once more when first asked for. It never changes what counts as different.
 
+    `rename` maps names of the left side to the names on the right; every other option uses the
+    right side's name. `exclude` takes patterns (`"_etl_*"`). `json_columns` hold JSON text that is
+    equal when only key order and whitespace differ. `latest_by`, `deleted_flag` and
+    `changed_after=(column, time)` leave rows out (`lakesift.options`). `result.left_out` counts
+    what every one of these options left out or counted as equal.
+
     The returned `DiffResult` owns a live DuckDB connection. Since it streams rows/cells
     to the end, use it as `with diff(...) as result:` or call `result.close()` to close
     the connection.
 
     Raises:
         DiffError: comparison is impossible (missing/absent key, duplicate keys with
-            allow_duplicates=False, etc.).
+            allow_duplicates=False, an option that names a missing column, options that
+            leave out every row, etc.).
     """
+    from lakesift.options import Options
+
     key = list(key)
     if not key:
         # v0: no set-diff fallback. Stop with an explicit error.
@@ -916,6 +942,8 @@ def diff(
         raise DiffError(f"tolerance must be a finite number >= 0, got {tolerance!r}")
     if engine not in ENGINES:
         raise DiffError(f"engine must be one of {', '.join(ENGINES)}, got {engine!r}")
+    opts = Options.parse(rename=rename, json_columns=json_columns, deleted_flag=deleted_flag,
+                         latest_by=latest_by, changed_after=changed_after)
     databases = [s for s in (left, right) if _is_database(s)]
     if engine == "auto":
         engine = "bucket" if databases else "sql"
@@ -923,7 +951,7 @@ def diff(
         return _diff(left, right, key, exclude=exclude, columns=columns,
                      allow_duplicates=allow_duplicates, tolerance=tolerance,
                      ignore_case=ignore_case, memory_limit=memory_limit, engine=engine,
-                     databases=bool(databases), explain=explain)
+                     databases=bool(databases), explain=explain, opts=opts)
     finally:
         # Every row a comparison needs is in DuckDB by now; nothing stays open in a database.
         for src in databases:
@@ -931,19 +959,22 @@ def diff(
 
 
 def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ignore_case,
-          memory_limit, engine, databases: bool, explain: bool) -> DiffResult:
+          memory_limit, engine, databases: bool, explain: bool, opts) -> DiffResult:
+    from lakesift.options import Plan, expand_exclude
 
-    exclude_set = set(exclude or [])
     columns_filter = set(columns) if columns else None
     # Projection is only enabled when the user narrows the comparison (--columns/--exclude).
     # When enabled, only key + compared columns are pushed down to the scan, so unused
     # columns are never read. Side effect: added/removed rows then show only those columns
     # (schema-change detection is still based on the full schema).
-    projection_active = columns_filter is not None or bool(exclude_set)
+    projection_active = columns_filter is not None or bool(exclude)
 
     # Before anything is read: what each side's version is, to tell afterwards whether an
     # input changed during the comparison (DiffResult.check_inputs).
     stamps = {"left": _stamp(left), "right": _stamp(right)}
+    for src, names in ((left, opts.names_for_left(opts.json_columns)), (right, opts.json_columns)):
+        if _is_database(src):
+            src.read_json_as_text(names)
 
     con = connect(memory_limit)  # in-memory; on success DiffResult takes ownership.
     try:
@@ -957,6 +988,8 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             rrel = right.to_relation(con)
             lschema = _schema_of(lrel)
             rschema = _schema_of(rrel)
+        lschema = opts.rename_schema(lschema, rschema)  # from here on, the right side's names
+        exclude_set, unknown_excluded = expand_exclude(exclude, lschema, rschema, key)
 
         # --- key validation ---
         missing = [k for k in key if k not in lschema or k not in rschema]
@@ -1001,24 +1034,35 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
         ]
 
         # --- materialize relations + register views ---
+        plan = Plan(con, opts, key, compare_cols, lschema, rschema, allow_duplicates=allow_duplicates)
+        plan.note_columns(exclude, exclude_set, unknown_excluded, columns)
+        schema_changes = [c for c in schema_changes if c.column not in plan.one_sided]
+
         # When projection is active, scan only key + compared columns here (pushdown).
         # Otherwise we already materialized everything above.
         proj = key + compare_cols if projection_active else None  # compare_cols excludes key
         if projection_active or databases:
-            lrel = None if _is_database(left) else left.to_relation(con, columns=proj)
-            rrel = None if _is_database(right) else right.to_relation(con, columns=proj)
-        for src in (left, right):
+            lrel = None if _is_database(left) else left.to_relation(con, columns=plan.columns("left", proj))
+            rrel = None if _is_database(right) else right.to_relation(con, columns=plan.columns("right", proj))
+        for src, side in ((left, "left"), (right, "right")):
             if _is_database(src):
                 # A compared column must be read exactly; refuse before reading any row.
-                src.refuse_inexact(key + compare_cols)
+                src.refuse_inexact(plan.columns(side, key + compare_cols))
         engine_info: dict[str, Any] = {"requested": engine, "used": "sql", "reason": None}
+        every_row = plan.why_every_row({"left": _is_database(left), "right": _is_database(right)})
+        if engine == "bucket" and every_row:
+            engine = "sql"
+        if not databases or engine == "bucket":
+            lrel, rrel = plan.apply(lrel, rrel, proj)  # a database side is None and stays so
         if databases and engine == "bucket":
             engine_info, lrel, rrel = _bucket_databases(
                 con, left, right, lrel, rrel, key, compare_cols, proj, allow_duplicates)
         elif databases:
-            engine_info, dl, dr = _read_databases(con, left, right, proj)
-            lrel = dl if lrel is None else lrel
-            rrel = dr if rrel is None else rrel
+            requested = engine_info["requested"]
+            engine_info, dl, dr = _read_databases(
+                con, left, right, {s: plan.columns(s, proj) for s in ("left", "right")})
+            engine_info.update(requested=requested, reason=every_row if requested == "bucket" else None)
+            lrel, rrel = plan.apply(dl if lrel is None else lrel, dr if rrel is None else rrel, proj)
             lrel.create_view("l_all", replace=True)
             rrel.create_view("r_all", replace=True)
         elif engine == "bucket":
@@ -1028,6 +1072,14 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
         else:
             lrel.create_view("l_all", replace=True)
             rrel.create_view("r_all", replace=True)
+
+        def rows_left() -> tuple[int, int]:
+            scanned = engine_info.get("rows")
+            if scanned:
+                return scanned["left"], scanned["right"]
+            return tuple(_first_row(con, f"SELECT count(*) FROM {v}")[0] for v in ("l_all", "r_all"))
+
+        plan.refuse_empty(rows_left)
 
         # --- NULL key ---
         # A NULL key has no identity: pairing it with the other side's NULL-key row would
@@ -1057,6 +1109,8 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             _same(f"l.{_q(k)}", f"r.{_q(k)}", lschema[k], rschema[k]) for k in key
         )
 
+        json_equal = plan.even_json("r", "l", key_join)
+
         # Build the per-column diff predicate once, shared by counting/streaming (reflects tolerance/ignore_case).
         preds = {
             c: _diff_pred(
@@ -1069,9 +1123,27 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
         n_removed = _first_row(con, _anti_join("count(*)", "l", "r", key_join))[0]
         n_added = _first_row(con, _anti_join("count(*)", "r", "l", key_join))[0]
 
-        changed_rows, n_changed_cells, changed_by_column = _change_stats(
-            con, key_join, compare_cols, preds
+        # How many cells differ that an option counts as equal: the same count without it.
+        evens = {}
+        if tolerance is not None:
+            evens["tolerance"] = [
+                c for c in compare_cols if rules.tolerance_applies(lschema[c], rschema[c])]
+        if ignore_case:  # _diff_pred folds the case of any pair it compares as text
+            evens["ignore-case"] = [
+                c for c in compare_cols if rules.ignore_case_applies(lschema[c], rschema[c])
+                or rules.family(lschema[c]) != rules.family(rschema[c])]
+        exact = {
+            c: _diff_pred(c, lschema[c], tolerance=None, ignore_case=False, rtype=rschema[c])
+            for cols in evens.values() for c in cols
+        }
+        changed_rows, n_changed_cells, changed_by_column, evened = _change_stats(
+            con, key_join, compare_cols, preds, exact
         )
+        if opts.json_columns:
+            plan.note_equal("json-columns", json_equal)
+        for option, cols in evens.items():
+            plan.note_equal(option, [(c, evened.get(c, 0)) for c in cols])
+        late_keys = plan.late_keys(preds, key_join)
 
         lcols, rcols = list(lrel.columns), list(rrel.columns)
         removed_rows = _stream_dicts(
@@ -1140,6 +1212,8 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             engine=engine_info,
             input_check=lambda: _check_inputs(stamps, {"left": left, "right": right}),
             explain=explainer,
+            left_out=plan.items,
+            changed_after=late_keys,
         )
     except BaseException:
         # Failure before returning the result -> we close the connection (on success DiffResult owns it).

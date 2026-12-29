@@ -134,6 +134,7 @@ class PostgresSource(DatabaseSource):
 
     kind = "postgres"
     product = "PostgreSQL"
+    json_types = ("json", "jsonb")
     column_plan = staticmethod(column_plan)
 
     def __init__(self, table: str, *, schema: str = "public", service: str | None = None) -> None:

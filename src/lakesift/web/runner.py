@@ -113,6 +113,7 @@ def _diff_payload(result: Any, show_values: bool = False) -> tuple[str, dict, di
             | ({"note": c.note} if c.note else {})
             for c in _cap(result.changed_cells, _CELL_CAP)
         ],
+        "left_out": [i["text"] for i in result.left_out],
         "caps": {"rows": _ROW_CAP, "cells": _CELL_CAP},
     }
     status = "identical" if result.is_empty() else "differences"

@@ -465,6 +465,32 @@ def test_the_same_explanations(engine_at_hand, tmp_path, monkeypatch, seed, side
     te._check_both_engines(specs, types, left, right, sides)
 
 
+@pytest.mark.parametrize("sides", ["left", "right", "both"])
+@pytest.mark.parametrize("seed", range(max(8, SEEDS)))
+def test_options_follow_the_model(engine_at_hand, tmp_path, monkeypatch, seed, sides):
+    """The options that leave rows out (`lakesift.options`), as for files and PostgreSQL."""
+    import test_options as to
+
+    e = engine_at_hand
+    o, left, right, lt, rt, yes = to._tables(4000 + seed)
+    monkeypatch.setattr(core, "_BUCKET_ROWS", random.Random(seed).choice([1, 2, 5]))
+    monkeypatch.setattr(core, "_BUCKET_ALL_RATIO", 1.0)
+    pg = {**to.PG, "TIMESTAMP": "timestamp without time zone"}
+    specs, sources = [], {}
+    for name, rows, types in (("left", left, lt), ("right", right, rt)):
+        names = {"a": "a_old"} if name == "left" and o["rename"] else {}
+        if sides not in (name, "both"):
+            specs.append(to._parquet(tmp_path / f"{name}.parquet", to._sql(rows, types, names)))
+            continue
+        table = f"op_{name}"
+        e.load(table, [names.get(c, c) for c in types], [e.type(pg[t]) for t in types.values()],
+               [[r[c] for c in types] for r in rows])
+        sources[table] = lambda table=table: e.own_source(table)
+        specs.append(table)
+    _cli(monkeypatch, sources)
+    to._compare(specs, o, left, right, yes)
+
+
 @pytest.mark.parametrize("engine", ["bucket", "sql"])
 def test_a_write_during_the_read_is_not_seen_and_is_no_error(engine_at_hand, tmp_path, monkeypatch, engine):
     """Rows added after the first query: the snapshot or version compared is the earlier one, so

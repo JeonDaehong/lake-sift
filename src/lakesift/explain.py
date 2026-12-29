@@ -97,6 +97,11 @@ class Explanations:
     notes: tuple[str, ...] = ()
     why: str | None = None
 
+    @property
+    def note(self) -> str | None:
+        """What was not looked for, as one line."""
+        return "; ".join(self.notes) or None
+
     def to_obj(self, show_values: bool = False) -> dict[str, Any]:
         out: dict[str, Any] = {"status": self.status,
                                "items": [i.to_obj(show_values) for i in self.items],
@@ -327,7 +332,7 @@ def _shifts(run: _Run, i: int, col: str, n: int, lt: str, rt: str, sides: Sides,
         values: dict[str, Any] = {"start": None, "end": None}
         if view is None:
             note = (f"where an offset starts or ends in {col!r} was not looked for: the unchanged "
-                    "rows stayed in the database")
+                    "rows stayed in the database (--engine sql reads them)")
             if note not in notes:
                 notes.append(note)
         else:
@@ -391,7 +396,8 @@ def _keys(run: _Run, key: Sequence[str], text_keys: list[str], ltypes: dict[str,
                 continue
             if view is None:
                 notes.append(f"keys on the {side} that differ only in case or trailing whitespace "
-                             "were looked for only among the rows read from the database")
+                             "were looked for only among the rows read from the database "
+                             "(--engine sql reads them all)")
             on = " AND ".join([f"{fold_both(f'x.{_q(k)}')} = {fold_both(f'm.{_q(k)}')}" for k in text_keys]
                               + [f"x.{_q(k)} IS NOT DISTINCT FROM m.{_q(k)}" for k in others])
             folded = [f"{fold_both(_q(k))} AS f{j}" for j, k in enumerate(text_keys)]

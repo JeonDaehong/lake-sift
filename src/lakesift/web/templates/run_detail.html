@@ -128,7 +128,11 @@
     </div>
 
     {% if run.status == 'identical' %}
-      <div class="empty" style="margin-top:12px">The two sides are identical.</div>
+      <div class="empty" style="margin-top:12px">{{ 'No differences in what was compared.' if d.left_out else 'The two sides are identical.' }}</div>
+    {% endif %}
+    {% if d.left_out %}
+      <h2>Left out or counted as equal by options</h2>
+      <ul>{% for text in d.left_out %}<li>{{ text }}</li>{% endfor %}</ul>
     {% endif %}
 
     {% if d.schema_changes %}{{ schema_table(d.schema_changes) }}{% endif %}

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import decimal
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Sequence
 
 from lakesift.redact import redact_error
@@ -180,6 +180,7 @@ class DatabaseSource:
     product = "the database"  # name shown in messages
     is_database = True
     allows_views = True
+    json_types: tuple[str, ...] = ()  # column types whose text, as read, is JSON
     check_counts = False  # compare the rows read with count(*) and the scan's counts
 
     def __init__(self) -> None:
@@ -259,6 +260,16 @@ class DatabaseSource:
         """Column -> the DuckDB type it is read as; a type with no exact counterpart keeps
         its own type name (such a column can be shown, not compared)."""
         return {c.name: c.duck_type or c.db_type for c in self.column_reads()}
+
+    def read_json_as_text(self, columns: Sequence[str]) -> None:
+        """Read those of ``columns`` that have one of ``json_types`` as their text, for a
+        comparison that knows they hold JSON (``--json-columns``). Others stay as they are."""
+        if columns:
+            self._reads = [
+                replace(c, duck_type="VARCHAR", reason=None)
+                if c.name in columns and c.db_type in self.json_types else c
+                for c in self.column_reads()
+            ]
 
     # -- reading -------------------------------------------------------------------------
     def refuse_inexact(self, compared: Sequence[str]) -> None:
