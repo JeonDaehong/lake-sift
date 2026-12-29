@@ -373,8 +373,10 @@ class DiffResult:
     # --- resource lifetime ---
     def close(self) -> None:
         if self._resource is not None:
-            self._resource.close()
-            self._resource = None
+            from lakesift import _spill
+
+            con, self._resource = self._resource, None
+            _spill.close(con)
 
     def __enter__(self) -> "DiffResult":
         return self

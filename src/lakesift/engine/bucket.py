@@ -23,8 +23,6 @@ anything undetermined → ``unknown`` (2); only a fully verified match is ``same
 from __future__ import annotations
 
 import math
-import os
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -32,6 +30,8 @@ from typing import Any, Sequence
 
 import duckdb
 import pyarrow as pa
+
+from lakesift import _spill
 
 from . import normalize as n
 from .sides import Side
@@ -428,10 +428,10 @@ def _scan_both(lsql: _SideSQL, rsql: _SideSQL, buckets: int, distinct_keys: bool
 
 
 def _store() -> "duckdb.DuckDBPyConnection":
-    """Private DuckDB for T4; capped memory, spills to the temp directory."""
+    """Private DuckDB for T4; capped memory, spills to a directory of its own."""
     con = duckdb.connect()
     con.execute("SET memory_limit = '1GB'")
-    con.execute("SET temp_directory = ?", [os.path.join(tempfile.gettempdir(), "lake-sift-spill")])
+    _spill.attach(con)
     con.execute("SET preserve_insertion_order = false")
     return con
 
@@ -533,7 +533,7 @@ def _compare_rows(con, nkey: int, col_names: Sequence[str],
                 out.append(DiffItem("changed", tuple(row[:nkey]), int(row[nkey]), tuple(cells)))
         return out
     finally:
-        con.close()
+        _spill.close(con)
 
 
 def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[str] | None = None,
