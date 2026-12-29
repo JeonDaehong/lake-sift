@@ -652,7 +652,7 @@ def _bucket_prefilter(con, key: list[str], compare_cols: list[str], allow_duplic
 
 
 def _is_database(source: Any) -> bool:
-    """A source that compares inside a database (``lakesift.sources.postgres``)."""
+    """A source that compares inside a database (``lakesift.sources.database``)."""
     return bool(getattr(source, "is_database", False))
 
 
@@ -700,7 +700,10 @@ def _read_databases(con, left, right, proj) -> tuple[dict, Any, Any]:
             side = sides[0 if label == "left" else 1]
             passes[label] = side.pass_info()
             table = f"__lsr_{label}_db"
+            total = src.count_rows()
             rows[label] = src.fetch(con, table, proj)
+            src.check_rows(rows[label], total)
+            src.confirm()
             rels[label] = con.table(table)
     finally:
         for side in sides:
@@ -782,7 +785,14 @@ def _bucket_databases(con, left, right, lrel, rrel, key: list[str], compare_cols
                 where = f"({bsql}) IN ({', '.join(str(int(b)) for b in which)})"
             if _is_database(src):
                 table = f"__lsr_{label}_db"
+                total = src.count_rows()
+                if scan is not None:
+                    counts = scan.counts_left if label == "left" else scan.counts_right
+                    src.check_rows(sum(counts.values()), total)  # the scan saw every row
+                    total = sum(counts.get(b, 0) for b in (counts if which is None else which))
                 rows[label] = src.fetch(con, table, proj, where=where)
+                src.check_rows(rows[label], total)
+                src.confirm()
                 rels[label] = con.table(table)
                 con.execute(f"CREATE OR REPLACE VIEW {short}_all AS SELECT * FROM {_q(table)}")
             elif where is None:
@@ -820,7 +830,7 @@ def diff(
     the join holds those rows instead of a whole side. The result is the same. A pair the bucket
     scan cannot fingerprint by the rules (TIME, LIST, keys of different kinds, ...) is compared
     by the SQL engine alone; `result.engine` says which engine ran and why. `"auto"` (the
-    default) is `"bucket"` when a side is a database (`lakesift.sources.postgres`), so the scan
+    default) is `"bucket"` when a side is a database (PostgreSQL, Redshift, Databricks), so the scan
     runs inside the database and only the rows of differing buckets are read, else `"sql"`.
 
     The returned `DiffResult` owns a live DuckDB connection. Since it streams rows/cells
