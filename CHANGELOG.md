@@ -110,6 +110,9 @@ Also changed in this release (behavior, not format):
   they crashed. Each run now has a directory of its own in the system's temp directory, readable
   by its user only, and removes it when it ends, fails or is interrupted. `--memory-limit none`
   spills there too, no longer to `.tmp` in the current directory.
+- Used from `python -c`, a notebook or a prompt, a comparison of more than about two seconds could
+  print DuckDB's progress bar to stdout, in the middle of JSON written there. The `lake-sift`
+  command did not.
 - An Iceberg snapshot with equality delete files is an error (exit 2) that says so, instead of
   PyIceberg's raw message. PyIceberg cannot apply them, so its rows cannot be read exactly.
 - A `DECIMAL` compared with a `FLOAT` or `DOUBLE` went through DuckDB's casts between them,
