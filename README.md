@@ -703,8 +703,8 @@ The JSON has the same under `"explanations"`: `"items"` (`kind`, `column`, `side
 details, `text`), `"notes"` and `"status"` (`done`, `off`, or `failed`, which leaves the
 comparison's result as it is). With `--engine bucket`, a PostgreSQL side keeps the rows of
 matching buckets, so keys that collide with a matched key, and (between two PostgreSQL tables)
-where an offset starts, are not looked for there; `"notes"` says so, and `--engine sql` finds
-them.
+where an offset starts, are not looked for there; every output says so in one line (`"notes"` in
+the JSON), and `--engine sql` finds them.
 
 Working them out reads the changed cells once more. On 5M rows (AWS EC2 `m6i.4xlarge`, 16 vCPU,
 Python 3.11, DuckDB 2.0.1, `--summary`, median of 3) it added 0.2 s with 15,000 changed cells, 1.8 s

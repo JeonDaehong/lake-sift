@@ -568,3 +568,23 @@ def test_postgres_gives_the_same_explanations(server, tmp_path, monkeypatch, see
         else:
             assert bucket[k] == v, k
     assert set(bucket) <= set(sql)
+
+
+@pytest.mark.parametrize("args", [[], ["--markdown"], ["--json"], ["--markdown", "--summary"]])
+def test_what_was_not_looked_for_is_said_in_every_output(server, tmp_path, monkeypatch, args):
+    psycopg = pytest.importorskip("psycopg")
+    from engine_support import pg_env
+
+    for k, v in pg_env(server).items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(core, "_BUCKET_ROWS", 1)
+    with psycopg.connect(server, autocommit=True) as conn:
+        conn.execute("DROP TABLE IF EXISTS ex_note")
+        conn.execute("CREATE TABLE ex_note AS SELECT 'k' || i AS id, 1 AS v FROM generate_series(1, 50) i")
+        conn.execute("INSERT INTO ex_note VALUES ('K7', 1)")
+    rp = _parquet(tmp_path / "r.parquet", "SELECT 'k' || i AS id, 1 AS v FROM range(1, 51) t(i)")
+    said = "only among the rows read from the database"
+    code, out, _ = _run("postgres:ex_note", rp, "-k", "id", *args)
+    assert code == 1 and said in " ".join(out.split())
+    code, out, _ = _run("postgres:ex_note", rp, "-k", "id", *args, "--engine", "sql")
+    assert code == 1 and said not in " ".join(out.split()) and "warning" in out

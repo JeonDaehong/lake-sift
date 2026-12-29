@@ -159,6 +159,8 @@ def render_markdown(
         ] + [""]
     elif found is not None and found.status == "failed":
         lines += [f"_No explanations: {found.why}_", ""]
+    if found is not None and found.note:
+        lines += [f"Explanations not looked for: {_plain(found.note)}", ""]
 
     if summary_only:
         return "\n".join(lines).rstrip() + "\n"

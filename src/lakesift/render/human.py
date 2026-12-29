@@ -134,6 +134,8 @@ def render_human(
             console.print(f"    {where}{escape(describe(e, show_values))}")
     elif found is not None and found.status == "failed":
         console.print(f"  [dim]no explanations: {escape(found.why or '')}[/dim]")
+    if found is not None and found.note:
+        console.print(f"  [dim]explanations not looked for: {escape(found.note)}[/dim]")
 
     if summary_only:
         return
