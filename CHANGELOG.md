@@ -92,6 +92,11 @@ Also changed in this release (behavior, not format):
   which are not exact: `DECIMAL(20,18)` `0.100000000000000000` equalled the double `0.1` (whose
   value is `0.1000000000000000055…`), also under `--tolerance`, and with DuckDB 1.x
   `DECIMAL(10,9)` `0.100000000` equalled the `FLOAT` `0.1`. Both conversions now use exact digits.
+  (On `main` in between, a `DECIMAL` with no digits before the point, such as `DECIMAL(18,18)`,
+  was reported as different from the equal `DOUBLE`; fixed.)
+- A `TIMESTAMP WITH TIME ZONE` compared with an equal `TIMESTAMP_NS` was reported as changed with
+  DuckDB before 1.5.4, and so was an infinite `TIMESTAMP` against an equal `TIMESTAMP_NS` with
+  any version.
 - `--tolerance` between a `DECIMAL` or integer and a `FLOAT`/`DOUBLE` counted a value that does
   not convert to a double and back unchanged as within tolerance only when exactly equal, so
   `DECIMAL(38,18)` `62334734.7957` against its nearest double was reported different at any
@@ -178,8 +183,13 @@ Also changed in this release (behavior, not format):
   bucket that had swapped the values of the last column could keep the bucket's checksum (7 in
   10^9 random swaps). The same defect could report distinct 128-bit keys as duplicates (exit 2).
   Between two PostgreSQL tables, texts that a nondeterministic collation treats as equal
-  (`'a'` and `'A'`) counted as the same. If you ran `--engine bucket` from `main` on such data,
+  (`'a'` and `'A'`) counted as the same. With different timestamp or date types on the two
+  sides, an infinite timestamp counted as equal to `NULL` and to the other infinity (the exit
+  code was still 1, for the type change). If you ran `--engine bucket` from `main` on such data,
   run it again.
+  When column types differ between two files, the scan hashes typed values instead of an md5 of
+  their text (the JSON's `"fingerprint"` is then `"typed"`), and the duplicate key check runs in
+  parts when the keys do not fit in `--memory-limit`.
 - PostgreSQL tables and views as a source: `postgres:[<service>/][<schema>.]<table>`
   (`pip install "lake-sift[postgres]"`), against Parquet, Iceberg, Delta or another
   PostgreSQL table. The connection comes from the `PG*` environment variables, the service file

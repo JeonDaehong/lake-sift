@@ -35,6 +35,7 @@ import pyarrow as pa
 
 from . import normalize as n
 from .sides import Side
+from .typed_hash import pair_args
 
 SAME, DIFFERENT, UNKNOWN = "same", "different", "unknown"
 EXIT_CODES = {SAME: 0, DIFFERENT: 1, UNKNOWN: 2}
@@ -55,8 +56,9 @@ class EngineOptions:
     # key is checked for duplicates only in the rows fetched from differing buckets. That never
     # turns a difference into "same": the bucket sums compare the whole multiset of rows.
     verify_key_unique: bool = False
-    # "auto": native engine text + 64-bit hash when both sides are the same engine, else the
-    # portable md5 of the canonical text. "portable" forces the cross-engine form.
+    # "auto": the engine's own hash when both sides are the same engine with the same column
+    # types ("native"), or both are DuckDB with differing ones ("typed"); else the portable md5
+    # of the canonical text. "portable" forces the cross-engine form.
     fingerprint: str = "auto"
     recheck: bool | None = None  # None: recheck when either side is live
     recheck_delay: float = 0.0
@@ -166,7 +168,7 @@ def int_key_bucket(k: int, buckets: int) -> int:
 class _SideSQL:
     """The SQL one side runs, generated from the column plans.
 
-    Two fingerprint strategies for the T3 scan; both must map different rows to different
+    Three fingerprint strategies for the T3 scan; all must map different rows to different
     fingerprints (correctness) and should map equal rows to equal fingerprints (else only extra
     drill-down, never a wrong verdict, because T4 compares the portable canonical values exactly):
 
@@ -177,6 +179,8 @@ class _SideSQL:
       text in Postgres (shortest round-trip floats, so different doubles never print the same).
       2-4x cheaper; equal values printed with a different scale (``1.10`` vs ``1.1``) only cost a
       drill-down.
+    * ``typed`` (both sides DuckDB, some column types differ): DuckDB's hash of the values
+      brought to one common form per column pair (:func:`lakesift.engine.typed_hash.pair_args`).
 
     A single integer key (on both sides) is bucketed by a multiplicative mix mod B — no hashing.
     """
@@ -216,6 +220,21 @@ class _SideSQL:
         self.key_cols = [d.quote(k) for k in key]
         self.key_typed = typed(key_plans)
         self.all_typed = self.key_typed + typed(col_plans)
+        if strategy == "typed":
+            def args(plans):
+                return [a for p in plans for a in pair_args(d, p)[0 if left else 1]]
+
+            self.key_args = args(key_plans)
+            self.all_args = self.key_args + args(col_plans)
+
+    def _row_hash(self) -> str:
+        if self.strategy == "typed":
+            return self.d.row_hash(self.all_args, 0)
+        return self.d.native_hash(self.all_typed, 0)
+
+    def _key_id(self) -> str:
+        """Hash that tells this side's own keys apart (the duplicate check never looks across)."""
+        return self.d.native_hash(self.key_typed, 2)
 
     # canonical text of the fetched rows (compare() only)
     @property
@@ -237,17 +256,19 @@ class _SideSQL:
             return f"coalesce((({m} * {_MULT}) % {_P}) % {b}, 0)"
         if self.strategy == "native":
             return f"((({self.d.native_hash(self.key_typed, 1)}) % {b} + {b}) % {b})"
+        if self.strategy == "typed":
+            return f"({self.d.row_hash(self.key_args, 1)} % {b})"
         return f"({self.d.hex32('md5(' + self.key_text + ')', 1)} % {b})"
 
     def scan_sql(self, buckets: int, distinct_keys: bool) -> str:
         d, src = self.d, self.side.source_sql()
         nk = f"CASE WHEN {self.null_key} THEN 1 ELSE 0 END"
-        if self.strategy == "native":
+        if self.strategy in ("native", "typed"):
             # One reference to the hash and no optimization fence, so the engine can run this as
             # a parallel aggregate. sum() of 64-bit values is exact (numeric / HUGEINT).
             l1 = (f"SELECT {self.bucket_expr(buckets)} AS __b, "
-                  f"{d.native_hash(self.all_typed, 0)} AS __h, "
-                  f"{d.native_hash(self.key_typed, 2)} AS __kt, {nk} AS __nk FROM {src}")
+                  f"{self._row_hash()} AS __h, "
+                  f"{self._key_id()} AS __kt, {nk} AS __nk FROM {src}")
             dk = "count(DISTINCT __kt)" if distinct_keys else "count(*)"
             return (f"SELECT __b, count(*), sum(__h), 0, {dk}, sum(__nk) FROM ({l1}) l1 GROUP BY __b")
         # Portable: md5 of the canonical text, first 64 bits as a signed integer. Every canonical
@@ -258,6 +279,11 @@ class _SideSQL:
         l1 = f"SELECT __b, {d.hex64('__rh')} AS __h, __kt, __nk FROM ({l0}) l0"
         dk = "count(DISTINCT __kt)" if distinct_keys else "count(*)"
         return f"SELECT __b, count(*), sum(__h), 0, {dk}, sum(__nk) FROM ({l1}) l1 GROUP BY __b"
+
+    def duplicates_sql(self, part: int, parts: int) -> str:
+        """Rows beyond the first of their key, among the keys of one of ``parts`` parts."""
+        return (f"SELECT count(*) - count(DISTINCT __kt) FROM (SELECT {self._key_id()} AS __kt "
+                f"FROM {self.side.source_sql()}) k WHERE __kt % {int(parts)} = {int(part)}")
 
     def fetch_sql(self, buckets: int, which: Sequence[int] | None) -> str:
         """Canonical rows of the selected buckets; the bucket filter runs before canonicalizing."""
@@ -343,9 +369,62 @@ def _both(fn, left_arg, right_arg):
         return lf.result(), rf.result()
 
 
-def _scan(sql: _SideSQL, buckets: int, distinct_keys: bool) -> dict[int, tuple[int, int, int, int, int]]:
-    rows = sql.side.run(sql.scan_sql(buckets, distinct_keys), scan=True)
-    return {int(b): (int(c), int(h), int(l), int(dk), int(nk or 0)) for b, c, h, l, dk, nk in rows}
+def _strategy(opt: EngineOptions, left: Side, right: Side, plans: Sequence[n.ColumnPlan]) -> str:
+    """The fingerprint both sides compute (see :class:`_SideSQL`)."""
+    same_engine = left.dialect.name == right.dialect.name
+    # The native hash reads typed values, so it is used only when every compared column has
+    # the same type on both sides; a DuckDB hash() of TRUE equals that of the integer 1.
+    same_types = all(p.left_type == p.right_type for p in plans)
+    if opt.fingerprint == "native" and not (same_types and same_engine):
+        raise EngineError("the native fingerprint needs the same engine and the same column "
+                          "types on both sides; use the portable one")
+    if opt.fingerprint == "typed" and not (same_engine and left.dialect.supports_typed):
+        raise EngineError("the typed fingerprint needs DuckDB on both sides; use the portable one")
+    if opt.fingerprint != "auto":
+        return opt.fingerprint
+    if same_engine and left.dialect.supports_native and same_types:
+        return "native"
+    return "typed" if same_engine and left.dialect.supports_typed else "portable"
+
+
+# Memory count(DISTINCT) takes per key in DuckDB (measured: about 22 bytes; some room added).
+_KEY_BYTES = 32
+_MAX_KEY_PARTS = 64
+
+
+def _key_parts(rows: int, memory: int | None) -> int:
+    """In how many parts to check ``rows`` keys (both sides together) for duplicates.
+
+    One, inside the bucket scan, while the keys fit in ``memory``. Past it DuckDB spills them to
+    disk (100M rows a side at 2 GB: 25 s, of which the check is most) or fails; then each part
+    reads the key columns again and keeps only its share of the keys, half the memory at most."""
+    need = rows * _KEY_BYTES
+    if not memory or need <= memory:
+        return 1
+    return min(_MAX_KEY_PARTS, math.ceil(need / (memory / 2)))
+
+
+def _scan(sql: _SideSQL, buckets: int, distinct_keys: bool,
+          key_parts: int = 1) -> tuple[dict[int, tuple[int, int, int, int]], int]:
+    """Per bucket (rows, hash sum, 0, NULL keys), and the number of duplicate key rows (0 when
+    not asked for)."""
+    split = distinct_keys and key_parts > 1
+    rows = sql.side.run(sql.scan_sql(buckets, distinct_keys and not split), scan=True)
+    out = {int(b): (int(c), int(h), int(l), int(nk or 0)) for b, c, h, l, _, nk in rows}
+    if split:
+        dups = sum(int(sql.side.run(sql.duplicates_sql(i, key_parts), scan=True)[0][0])
+                   for i in range(key_parts))
+    else:
+        dups = sum(int(r[1]) - int(r[4]) for r in rows)
+    return out, dups
+
+
+def _scan_both(lsql: _SideSQL, rsql: _SideSQL, buckets: int, distinct_keys: bool, rows: int):
+    """Scan both sides at once. ``rows``: the larger side's estimated row count, 0 if unknown."""
+    parts = 1
+    if distinct_keys and "portable" not in (lsql.strategy, rsql.strategy):
+        parts = _key_parts(2 * rows, lsql.side.memory_limit())
+    return _both(_scan, (lsql, buckets, distinct_keys, parts), (rsql, buckets, distinct_keys, parts))
 
 
 def _store() -> "duckdb.DuckDBPyConnection":
@@ -473,21 +552,13 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
             raise EngineError(f"compare() does not read {s.dialect.name} tables; use lakesift.diff")
     t0 = time.time()
     key_plans, col_plans, only_left, only_right = _plans(left, right, key, columns, exclude)
-    strategy = opt.fingerprint
-    # The native hash reads typed values, so it is used only when every compared column has
-    # the same type on both sides; a DuckDB hash() of TRUE equals that of the integer 1.
-    same_types = all(p.left_type == p.right_type for p in key_plans + col_plans)
-    if strategy == "auto":
-        strategy = ("native" if left.dialect.name == right.dialect.name
-                    and left.dialect.supports_native and same_types else "portable")
-    elif strategy == "native" and not (same_types and left.dialect.name == right.dialect.name):
-        raise EngineError("the native fingerprint needs the same engine and the same column "
-                          "types on both sides; use the portable one")
+    strategy = _strategy(opt, left, right, key_plans + col_plans)
     digest = _digest_text(left, right, key_plans + col_plans)
     lsql = _SideSQL(left, key, key_plans, col_plans, left=True, strategy=strategy, digest=digest)
     rsql = _SideSQL(right, key, key_plans, col_plans, left=False, strategy=strategy, digest=digest)
     col_names = [p.name for p in col_plans]
 
+    est = 0
     if opt.buckets:
         nb = int(opt.buckets)
     else:
@@ -503,16 +574,15 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
     for s in (left, right):
         s.begin_pass()
     try:
-        lb, rb = _both(_scan, (lsql, nb, opt.verify_key_unique), (rsql, nb, opt.verify_key_unique))
+        (lb, ldup), (rb, rdup) = _scan_both(lsql, rsql, nb, opt.verify_key_unique, est)
         hook("scanned")
         rows_l = sum(v[0] for v in lb.values())
         rows_r = sum(v[0] for v in rb.values())
-        for name, b in (("left", lb), ("right", rb)):
-            nulls = sum(v[4] for v in b.values())
+        for name, b, dups in (("left", lb, ldup), ("right", rb, rdup)):
+            nulls = sum(v[3] for v in b.values())
             if nulls:
                 raise EngineError(f"{nulls} row(s) on the {name} side have a NULL key; "
                                   "a NULL key cannot be matched")
-            dups = sum(v[0] - v[3] for v in b.values())
             if dups and not opt.allow_duplicates:
                 raise EngineError(f"{dups} duplicate key row(s) on the {name} side; "
                                   "pass allow_duplicates for a multiset comparison")
@@ -646,17 +716,11 @@ def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
         raise EngineError("the bucket engine needs a key")
     t0 = time.time()
     key_plans, col_plans, _, _ = _plans(left, right, key, columns, exclude)
-    same_types = all(p.left_type == p.right_type for p in key_plans + col_plans)
-    strategy = opt.fingerprint
-    if strategy == "auto":
-        strategy = ("native" if left.dialect.name == right.dialect.name
-                    and left.dialect.supports_native and same_types else "portable")
-    elif strategy == "native" and not (same_types and left.dialect.name == right.dialect.name):
-        raise EngineError("the native fingerprint needs the same engine and the same column "
-                          "types on both sides; use the portable one")
+    strategy = _strategy(opt, left, right, key_plans + col_plans)
     digest = _digest_text(left, right, key_plans + col_plans)
     lsql = _SideSQL(left, key, key_plans, col_plans, left=True, strategy=strategy, digest=digest)
     rsql = _SideSQL(right, key, key_plans, col_plans, left=False, strategy=strategy, digest=digest)
+    est = 0
     if opt.buckets:
         nb = int(opt.buckets)
     else:
@@ -666,7 +730,7 @@ def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
         for s in (left, right):
             s.begin_pass()
     try:
-        lb, rb = _both(_scan, (lsql, nb, opt.verify_key_unique), (rsql, nb, opt.verify_key_unique))
+        (lb, ldup), (rb, rdup) = _scan_both(lsql, rsql, nb, opt.verify_key_unique, est)
     finally:
         if own_passes:
             for s in (left, right):
@@ -677,9 +741,8 @@ def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
         buckets=nb, nonempty=len(set(lb) | set(rb)), differing=differing,
         left_bucket_sql=lsql.bucket_expr(nb), right_bucket_sql=rsql.bucket_expr(nb),
         rows_left=sum(v[0] for v in lb.values()), rows_right=sum(v[0] for v in rb.values()),
-        null_keys={"left": sum(v[4] for v in lb.values()), "right": sum(v[4] for v in rb.values())},
-        duplicate_keys={"left": sum(v[0] - v[3] for v in lb.values()) if opt.verify_key_unique else 0,
-                        "right": sum(v[0] - v[3] for v in rb.values()) if opt.verify_key_unique else 0},
+        null_keys={"left": sum(v[3] for v in lb.values()), "right": sum(v[3] for v in rb.values())},
+        duplicate_keys={"left": ldup, "right": rdup},
         fingerprint=strategy, seconds=time.time() - t0,
         counts_left={b: v[0] for b, v in lb.items()}, counts_right={b: v[0] for b, v in rb.items()},
     )

@@ -238,8 +238,8 @@ def _try_cast(expr: str, src: str, dst: str) -> str:
 
     DuckDB 1.x raises, instead of returning NULL, when a timestamp outside the
     TIMESTAMP_NS range (years 1677-2262) is cast to TIMESTAMP_NS, so such values are kept
-    out first. The range check goes through a microsecond TIMESTAMP: in DuckDB 2.x,
-    functions such as epoch_us() on a TIMESTAMP_S or TIMESTAMP_MS convert to
+    out first (infinite ones convert). The range check goes through a microsecond TIMESTAMP:
+    in DuckDB 2.x, functions such as epoch_us() on a TIMESTAMP_S or TIMESTAMP_MS convert to
     TIMESTAMP_NS themselves and fail the same way."""
     ks, kd = _num_kind(src), _num_kind(dst)
     if ks in ("int64", "int128", "decimal") and kd == "float":
@@ -247,10 +247,17 @@ def _try_cast(expr: str, src: str, dst: str) -> str:
     if ks == "float" and kd in ("int64", "int128", "decimal"):
         return float_to_exact(expr, dst, _scale(dst))
     if dst.upper() == "TIMESTAMP_NS" and src.upper().startswith("TIMESTAMP"):
+        # Before 1.5.4 DuckDB has no cast from TIMESTAMPTZ to TIMESTAMP_NS; through TIMESTAMP it
+        # is the same instant, the session being in UTC.
+        us = f"CAST({expr} AS TIMESTAMP)"
+        whole = us if src.upper() == "TIMESTAMP WITH TIME ZONE" else expr
         return (
-            f"CASE WHEN CAST({expr} AS TIMESTAMP) BETWEEN TIMESTAMP '{_NS_FIRST_US}' "
-            f"AND TIMESTAMP '{_NS_LAST_US}' THEN TRY_CAST({expr} AS {dst}) END"
+            f"CASE WHEN {us} BETWEEN TIMESTAMP '{_NS_FIRST_US}' "
+            f"AND TIMESTAMP '{_NS_LAST_US}' OR NOT isfinite({us}) "
+            f"THEN TRY_CAST({whole} AS {dst}) END"
         )
+    if src.upper() == "TIMESTAMP_NS" and dst.upper() == "TIMESTAMP WITH TIME ZONE":
+        return f"TRY_CAST(CAST({expr} AS TIMESTAMP) AS {dst})"  # no direct cast there either
     return f"TRY_CAST({expr} AS {dst})"
 
 

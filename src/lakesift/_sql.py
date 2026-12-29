@@ -35,6 +35,8 @@ def quote_identifier(name: str) -> str:
 
 from decimal import ROUND_FLOOR, Context, Decimal  # noqa: E402
 
+from .rules import DECIMAL_TYPE  # noqa: E402
+
 
 def _digits(scale: int) -> int:
     return 2 * scale + 20
@@ -67,6 +69,16 @@ def _abs_below(x: str, scale: int, h: Decimal) -> str:
     return f"abs({x}) < CAST('{h:f}' AS DECIMAL(38,{scale}))"
 
 
+def decimal_text(expr: str, digits: int, scale: int) -> str:
+    """The text of a DECIMAL(digits, scale), all ``scale`` digits, as printf('%.Sf') prints it:
+    when no digit can stand before the point, DuckDB prints 0.10 as ".10"."""
+    t = f"CAST({expr} AS VARCHAR)"
+    if digits > scale:
+        return t
+    return (f"(CASE WHEN {t} LIKE '.%' THEN '0' || {t} "
+            f"WHEN {t} LIKE '-.%' THEN '-0' || substr({t}, 2) ELSE {t} END)")
+
+
 def exact_round_trips(expr: str, exact_type: str, scale: int, float_type: str,
                       nearest: str | None = None) -> str:
     """SQL boolean: the integer or decimal ``expr`` converts to its nearest ``float_type`` and
@@ -93,8 +105,10 @@ def exact_round_trips(expr: str, exact_type: str, scale: int, float_type: str,
     # Those use printf('%.Sf'), which rounds f's exact value correctly and so agrees with
     # rounding half away from zero except on an exact tie: f * 2^(S + 1) an odd integer
     # (exact in a double; above 2^53 every double is even). Off a tie it is one text compare
-    # (DuckDB prints a DECIMAL with all S digits, as printf does); a tie takes the slow exact
+    # (decimal_text() prints all S digits, as printf does); a tie takes the slow exact
     # conversion.
+    m = DECIMAL_TYPE.fullmatch(exact_type.upper())
+    shown = decimal_text(expr, int(m.group(1)) if m else 38, scale)
     whole = f"trunc({fd})"
     rest = f"({expr} - TRY_CAST(TRY_CAST({whole} AS HUGEINT) AS DECIMAL(38,{scale})))"
     g = f"(TRY_CAST(CAST({rest} AS VARCHAR) AS DOUBLE) - ({fd} - {whole}))"
@@ -104,7 +118,7 @@ def exact_round_trips(expr: str, exact_type: str, scale: int, float_type: str,
     tie = f"abs(({fd} * {float(2 ** (scale + 1))!r}) % 2) = 1"
     slow = f"{float_to_exact(fd, exact_type, scale)} = {expr}"
     return (f"COALESCE(CASE WHEN {fast} THEN TRUE WHEN {far} THEN FALSE WHEN {tie} THEN {slow} "
-            f"ELSE printf('%.{scale}f', {fd}) = {text} END, FALSE)")
+            f"ELSE printf('%.{scale}f', {fd}) = {shown} END, FALSE)")
 
 
 def exact_equals_float(x: str, exact_type: str, scale: int, f: str, float_type: str) -> str:

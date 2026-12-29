@@ -12,7 +12,7 @@ import re
 from typing import Sequence
 
 from lakesift import rules
-from lakesift._sql import exact_round_trips, exact_to_float
+from lakesift._sql import decimal_text, exact_round_trips, exact_to_float
 
 from . import normalize as n
 
@@ -57,6 +57,7 @@ class Dialect:
 
     # -- fingerprints: a 64-bit value split into two unsigned 32-bit halves ---------------------
     supports_native = False
+    supports_typed = False  # lakesift.engine.typed_hash has forms for this engine
 
     def hex64(self, hex_expr: str) -> str:  # pragma: no cover - abstract
         """The first 16 hex digits of ``hex_expr`` as a **signed** 64-bit integer (two's
@@ -160,15 +161,19 @@ class Dialect:
         """``text`` (an integer's text) times 10**zeros, appended as digits (no overflow)."""
         return f"(CASE WHEN {text} = '0' THEN '0' ELSE {text} || '{'0' * zeros}' END)"
 
+    def decimal_text(self, col: str, type_name: str = "") -> str:
+        """The plain text of a decimal, with a digit before the point."""
+        return self.to_text(col)
+
     # -- canonical text ----------------------------------------------------------------------
     def canon(self, col: str, family: str, mode: str, type_name: str = "") -> str:
         """SQL expression: canonical text of column expression ``col`` (NULL stays NULL).
 
         ``type_name`` is the rule type of ``col``; only the exact-as-float modes need it."""
         if mode == n.M_EXACT:
-            t = self.to_text(col)
             if family == n.INT:
-                return t
+                return self.to_text(col)
+            t = self.decimal_text(col, type_name)
             trimmed = f"(CASE WHEN strpos({t}, '.') > 0 THEN rtrim(rtrim({t}, '0'), '.') ELSE {t} END)"
             return f"(CASE WHEN {trimmed} = '-0' THEN '0' ELSE {trimmed} END)"
         if mode == n.M_FLOAT:
@@ -248,7 +253,20 @@ class DuckDBDialect(Dialect):
     def is_nan(self, x: str) -> str:
         return f"isnan({x})"
 
+    def canon(self, col: str, family: str, mode: str, type_name: str = "") -> str:
+        text = super().canon(col, family, mode, type_name)
+        if family in (n.DATE, n.TS, n.TSTZ, n.TS_NS):
+            # epoch_us() of an infinite timestamp is NULL and would read as a missing value
+            return f"(CASE WHEN isfinite({col}) THEN {text} ELSE {self.to_text(col)} END)"
+        return text
+
+    def decimal_text(self, col: str, type_name: str = "") -> str:
+        m = rules.DECIMAL_TYPE.fullmatch(type_name)
+        digits, scale = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        return decimal_text(col, digits, scale)
+
     supports_native = True
+    supports_typed = True
 
     def hex64(self, hex_expr: str) -> str:
         u = f"CAST(CAST(('0x' || substr({hex_expr}, 1, 16)) AS UBIGINT) AS HUGEINT)"
@@ -267,22 +285,27 @@ class DuckDBDialect(Dialect):
                      | {"BOOLEAN", "VARCHAR", "BLOB", "DATE", "TIMESTAMP", "TIMESTAMP_S",
                         "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMP WITH TIME ZONE"})
 
-    def _hash_arg(self, col: str, type_name: str) -> str:
+    def hash_arg(self, col: str, type_name: str) -> str:
+        """``col`` in a form that hash() gives different hashes for different values."""
         m = rules.DECIMAL_TYPE.fullmatch(type_name)
         if type_name in self._HASHED_AS_IS or (m and int(m.group(1)) <= 18):
             return col
         return self.to_text(col)
 
     def native_hash(self, cols: Sequence[tuple[str, str, str]], seed: int) -> str:
-        # hash() takes the typed values directly (64-bit UBIGINT). It may change between DuckDB
-        # versions: nothing is stored, and both sides are hashed in the same process.
+        return self.row_hash([self.hash_arg(c, t) for c, _, t in cols], seed)
+
+    @staticmethod
+    def row_hash(args: Sequence[str], seed: int) -> str:
+        """The 64-bit hash (UBIGINT) of SQL expressions that hash() can take as they are."""
+        # hash() may change between DuckDB versions: nothing is stored, and both sides are
+        # hashed in the same process.
         #
         # hash(a, b) is mix(hash(a)) XOR hash(b). Summed as is, two rows (k1, x), (k2, y) and
         # their swap (k1, y), (k2, x) have equal sums whenever the hashes of k1 and k2 agree in
         # the bits where those of x and y differ (measured: 7 of 10^9 swaps, against 2^-64). The
         # outer hash() mixes the whole 64-bit word, so the sum no longer sees that structure.
-        vals = ", ".join(self._hash_arg(c, t) for c, _, t in cols)
-        return f"hash(hash({vals}{', ' + str(int(seed)) if seed else ''}))"
+        return f"hash(hash({', '.join(args)}{', ' + str(int(seed)) if seed else ''}))"
 
     def pos_inf(self) -> str:
         return "CAST('inf' AS DOUBLE)"

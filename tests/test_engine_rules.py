@@ -47,6 +47,15 @@ CASES = [
     ("decimal-exact-digits-real", "DECIMAL(10,9)", "0.100000001", "FLOAT", "0.1", True, "cmp"),
     ("decimal-38-double", "DECIMAL(38,29)", "'0.12345678901234567890123456789'", "DOUBLE",
      "'0.12345678901234567890123456789'", False, "cmp"),
+    # DuckDB prints a DECIMAL without digits before the point as ".1"
+    ("decimal-5-5-scales", "DECIMAL(5,5)", "0.1", "DECIMAL(4,1)", "0.1", True, "cmp"),
+    ("decimal-5-5-negative", "DECIMAL(5,5)", "-0.1", "DECIMAL(4,1)", "-0.1", True, "cmp"),
+    ("decimal-5-5-zero-int", "DECIMAL(38,38)", "0", "INTEGER", "0", True, "cmp"),
+    ("decimal-18-18-double", "DECIMAL(18,18)", "0.857142857142857095", "DOUBLE",
+     "'0.857142857142857095'", True, "cmp"),
+    ("decimal-18-18-double-off", "DECIMAL(18,18)", "0.857142857142857094", "DOUBLE",
+     "'0.857142857142857095'", False, "cmp"),
+    ("decimal-9-9-real", "DECIMAL(9,9)", "0.100000001", "FLOAT", "0.1", True, "cmp"),
     ("ubigint-2^63+1-double", "UBIGINT", str(2**63 + 1), "DOUBLE", str(2**63), False, "cmp"),
     ("ubigint-max", "UBIGINT", str(2**64 - 1), "UBIGINT", str(2**64 - 1), True, "cmp"),
     ("ubigint-max-double", "UBIGINT", str(2**64 - 1), "DOUBLE", str(2**64), False, "cmp"),
@@ -67,6 +76,13 @@ CASES = [
     ("ts_s-ts", "TIMESTAMP_S", "'2024-01-01 09:00:00'", "TIMESTAMP", "'2024-01-01 09:00:00'", True, "cmp"),
     ("ts_s-ns-year-3000", "TIMESTAMP_S", "'3000-01-01'", "TIMESTAMP_NS", "'2000-01-01'", False, "cmp"),
     ("ts_ms-year-3000", "TIMESTAMP_MS", "'3000-01-01'", "TIMESTAMP", "'3000-01-01'", True, "cmp"),
+    ("ts-infinity-tz-null", "TIMESTAMP", "'infinity'", "TIMESTAMPTZ", "NULL", False, "cmp"),
+    ("ts-infinity-tz", "TIMESTAMP", "'infinity'", "TIMESTAMPTZ", "'infinity'", True, "cmp"),
+    ("ts-infinity-tz-minus", "TIMESTAMP", "'infinity'", "TIMESTAMPTZ", "'-infinity'", False, "cmp"),
+    ("ts-null-ns-infinity", "TIMESTAMP", "NULL", "TIMESTAMP_NS", "'infinity'", False, "cmp"),
+    ("ts-ns-infinity", "TIMESTAMP", "'infinity'", "TIMESTAMP_NS", "'infinity'", True, "cmp"),
+    ("date-ts-infinity", "DATE", "'infinity'", "TIMESTAMP", "'infinity'", True, "cmp"),
+    ("date-null-ts-infinity", "DATE", "NULL", "TIMESTAMP", "'infinity'", False, "cmp"),
     ("dates-1500", "DATE", "'1500-01-01'", "DATE", "'1500-01-10'", False, "cmp"),
     ("empty-vs-null", "VARCHAR", "''", "VARCHAR", "NULL", False, "cmp"),
     ("nfc-nfd", "VARCHAR", "'caf\u00e9'", "VARCHAR", "'cafe\u0301'", False, "cmp"),
@@ -170,7 +186,7 @@ def test_native_fingerprint_needs_identical_types():
     con.execute("CREATE TABLE r AS SELECT 1 AS id, CAST(25.0 AS DECIMAL(10,1)) AS v")
     res = compare(DuckDBSide(con, "l"), DuckDBSide(con, "r"), ["id"],
                   options=EngineOptions(recheck=False))
-    assert res.fingerprint == "portable" and res.verdict == "different"
+    assert res.fingerprint == "typed" and res.verdict == "different"
     with pytest.raises(EngineError):
         compare(DuckDBSide(con, "l"), DuckDBSide(con, "r"), ["id"],
                 options=EngineOptions(recheck=False, fingerprint="native"))
