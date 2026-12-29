@@ -574,6 +574,11 @@ def _report_engine(err: Console, info: Optional[dict]) -> None:
     if info.get("used") == "bucket":
         line += (f" ({info.get('differing_buckets')} of {info.get('buckets')} buckets differ; "
                  f"compared {info.get('rows_compared')})")
+        by = info.get("fingerprint_by") or {}
+        if "rust" in by.values() or info.get("rust_core"):
+            line += "; fingerprints: " + ", ".join(f"{side} by {who}" for side, who in by.items())
+        if info.get("rust_core"):
+            line += f"; Rust core {info['rust_core']}"
     if info.get("reason"):
         line += f" - {info['reason']}"
     err.print(escape(line))

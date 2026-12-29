@@ -713,9 +713,7 @@ def _bucket_prefilter(con, key: list[str], compare_cols: list[str], allow_duplic
             )
         if scan.duplicate_keys[label]:
             raise DiffError(f"{label} has duplicate keys. Use --allow-duplicates to bypass.")
-    stats = {"buckets": scan.buckets, "differing_buckets": len(scan.differing),
-             "rows": {"left": scan.rows_left, "right": scan.rows_right},
-             "fingerprint": scan.fingerprint, "collision_bound": scan.collision_bound}
+    stats = scan.report()
     if len(scan.differing) > _BUCKET_ALL_RATIO * max(1, scan.nonempty):
         # Most buckets differ: every row is compared (filtering would only add work).
         return {**all_rows(None, "bucket"), **stats, "rows_compared": "all rows"}
@@ -849,9 +847,7 @@ def _bucket_databases(con, left, right, lrel, rrel, key: list[str], compare_cols
                         f"{key}; a NULL key cannot identify a row. Filter or fill them first.")
                 if scan.duplicate_keys[label]:
                     raise DiffError(f"{label} has duplicate keys. Use --allow-duplicates to bypass.")
-            stats = {"buckets": scan.buckets, "differing_buckets": len(scan.differing),
-                     "rows": {"left": scan.rows_left, "right": scan.rows_right},
-                     "fingerprint": scan.fingerprint, "collision_bound": scan.collision_bound}
+            stats = scan.report()
             if len(scan.differing) <= _BUCKET_ALL_RATIO * max(1, scan.nonempty):
                 which = scan.differing
         rels = {}
