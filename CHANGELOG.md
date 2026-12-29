@@ -176,6 +176,9 @@ Also changed in this release (behavior, not format):
   sides, an infinite timestamp counted as equal to `NULL` and to the other infinity (the exit
   code was still 1, for the type change). If you ran `--engine bucket` from `main` on such data,
   run it again.
+  When column types differ between two files, the scan hashes typed values instead of an md5 of
+  their text (the JSON's `"fingerprint"` is then `"typed"`), and the duplicate key check runs in
+  parts when the keys do not fit in `--memory-limit`.
 - PostgreSQL tables and views as a source: `postgres:[<service>/][<schema>.]<table>`
   (`pip install "lake-sift[postgres]"`), against Parquet, Iceberg, Delta or another
   PostgreSQL table. The connection comes from the `PG*` environment variables, the service file

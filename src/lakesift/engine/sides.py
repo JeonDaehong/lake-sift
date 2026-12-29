@@ -62,6 +62,10 @@ class Side:
     def estimate_rows(self) -> int:
         raise NotImplementedError
 
+    def memory_limit(self) -> int | None:
+        """Bytes the engine may use for a query, None when it does not say."""
+        return None
+
     def begin_pass(self) -> None:
         raise NotImplementedError
 
@@ -141,6 +145,17 @@ class DuckDBSide(Side):
             return int(cur.execute(f"SELECT count(*) FROM {self._from}").fetchone()[0])
         finally:
             cur.close()
+
+    def memory_limit(self) -> int | None:
+        cur = self._con.cursor()
+        try:
+            text = str(cur.execute("SELECT current_setting('memory_limit')").fetchone()[0])
+        finally:
+            cur.close()
+        m = re.fullmatch(r"([0-9.]+) (bytes|[KMGTP]iB)", text)  # as DuckDB prints it: "1.8 GiB"
+        if m is None:
+            return None
+        return int(float(m.group(1)) * 1024 ** ("bKMGTP".index(m.group(2)[0])))
 
     def begin_pass(self) -> None:
         self._cur = self._con.cursor()

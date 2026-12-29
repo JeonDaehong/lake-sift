@@ -186,7 +186,7 @@ def test_native_fingerprint_needs_identical_types():
     con.execute("CREATE TABLE r AS SELECT 1 AS id, CAST(25.0 AS DECIMAL(10,1)) AS v")
     res = compare(DuckDBSide(con, "l"), DuckDBSide(con, "r"), ["id"],
                   options=EngineOptions(recheck=False))
-    assert res.fingerprint == "portable" and res.verdict == "different"
+    assert res.fingerprint == "typed" and res.verdict == "different"
     with pytest.raises(EngineError):
         compare(DuckDBSide(con, "l"), DuckDBSide(con, "r"), ["id"],
                 options=EngineOptions(recheck=False, fingerprint="native"))

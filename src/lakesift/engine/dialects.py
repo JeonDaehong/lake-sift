@@ -57,6 +57,7 @@ class Dialect:
 
     # -- fingerprints: a 64-bit value split into two unsigned 32-bit halves ---------------------
     supports_native = False
+    supports_typed = False  # lakesift.engine.typed_hash has forms for this engine
 
     def hex64(self, hex_expr: str) -> str:  # pragma: no cover - abstract
         """The first 16 hex digits of ``hex_expr`` as a **signed** 64-bit integer (two's
@@ -265,6 +266,7 @@ class DuckDBDialect(Dialect):
         return decimal_text(col, digits, scale)
 
     supports_native = True
+    supports_typed = True
 
     def hex64(self, hex_expr: str) -> str:
         u = f"CAST(CAST(('0x' || substr({hex_expr}, 1, 16)) AS UBIGINT) AS HUGEINT)"
@@ -283,22 +285,27 @@ class DuckDBDialect(Dialect):
                      | {"BOOLEAN", "VARCHAR", "BLOB", "DATE", "TIMESTAMP", "TIMESTAMP_S",
                         "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMP WITH TIME ZONE"})
 
-    def _hash_arg(self, col: str, type_name: str) -> str:
+    def hash_arg(self, col: str, type_name: str) -> str:
+        """``col`` in a form that hash() gives different hashes for different values."""
         m = rules.DECIMAL_TYPE.fullmatch(type_name)
         if type_name in self._HASHED_AS_IS or (m and int(m.group(1)) <= 18):
             return col
         return self.to_text(col)
 
     def native_hash(self, cols: Sequence[tuple[str, str, str]], seed: int) -> str:
-        # hash() takes the typed values directly (64-bit UBIGINT). It may change between DuckDB
-        # versions: nothing is stored, and both sides are hashed in the same process.
+        return self.row_hash([self.hash_arg(c, t) for c, _, t in cols], seed)
+
+    @staticmethod
+    def row_hash(args: Sequence[str], seed: int) -> str:
+        """The 64-bit hash (UBIGINT) of SQL expressions that hash() can take as they are."""
+        # hash() may change between DuckDB versions: nothing is stored, and both sides are
+        # hashed in the same process.
         #
         # hash(a, b) is mix(hash(a)) XOR hash(b). Summed as is, two rows (k1, x), (k2, y) and
         # their swap (k1, y), (k2, x) have equal sums whenever the hashes of k1 and k2 agree in
         # the bits where those of x and y differ (measured: 7 of 10^9 swaps, against 2^-64). The
         # outer hash() mixes the whole 64-bit word, so the sum no longer sees that structure.
-        vals = ", ".join(self._hash_arg(c, t) for c, _, t in cols)
-        return f"hash(hash({vals}{', ' + str(int(seed)) if seed else ''}))"
+        return f"hash(hash({', '.join(args)}{', ' + str(int(seed)) if seed else ''}))"
 
     def pos_inf(self) -> str:
         return "CAST('inf' AS DOUBLE)"
