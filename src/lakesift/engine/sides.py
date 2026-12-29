@@ -46,6 +46,7 @@ class Side:
     dialect: Dialect
     label: str
     snapshot: bool
+    supports_compare = True  # engine.compare() may fetch rows here (lakesift.diff always may)
     live: bool  # may change while we compare (a database table); triggers recheck by default
 
     def __init__(self) -> None:
@@ -65,6 +66,14 @@ class Side:
         raise NotImplementedError
 
     def end_pass(self) -> None:
+        raise NotImplementedError
+
+    def confirm(self) -> None:
+        """After the last read of a pass: SideError when what the reads relied on no longer
+        holds. Nothing to do where a transaction and a lock guarantee it."""
+
+    def count_rows(self) -> int:
+        """``count(*)`` of the table in the current pass."""
         raise NotImplementedError
 
     def run(self, sql: str, params: Sequence[Any] = (), *, scan: bool) -> list[tuple]:
@@ -185,8 +194,11 @@ class WriteRefused(SideError):
     """A statement that is not a plain read was about to be sent to a database."""
 
 
-def _unquoted_words(sql: str) -> list[str]:
+def _unquoted_words(sql: str, escapes: str = "") -> list[str]:
     """The words of ``sql`` outside string literals and quoted identifiers, upper-cased.
+
+    ``escapes`` names the quote characters inside which the server reads a backslash as an
+    escape; one there is refused (generated SQL has none), since it would move the end of the quote.
 
     Raises WriteRefused for a statement separator, a comment, a dollar sign or an unterminated
     quote outside quotes: generated SQL has none, so one can only come from a bug or an injected name."""
@@ -204,6 +216,8 @@ def _unquoted_words(sql: str) -> list[str]:
                     j += 2
                     continue
                 break
+            if c in escapes and "\\" in sql[i:j]:
+                raise WriteRefused("refused a statement with a backslash inside quotes")
             i = j + 1
             continue
         if c == ";":
@@ -228,18 +242,19 @@ _LOCK_SHARE = re.compile(rf"LOCK TABLE {_QIDENT}(?:\.{_QIDENT})?(?:, {_QIDENT}(?
                          r"IN ACCESS SHARE MODE")
 
 
-def check_read_only(sql: str) -> str:
+def check_read_only(sql: str, extra: Sequence[str] = (), escapes: str = "") -> str:
     """``sql`` unchanged when it is a read lake-sift may send; WriteRefused otherwise.
 
     The one exception to "starts with a read word" is ``LOCK TABLE <quoted names> IN ACCESS
     SHARE MODE``, the weakest lock, which only keeps TRUNCATE and ALTER TABLE out while lake-sift
     reads. The message names the offending word only, never the statement (it may hold a table
-    name the user did not want in a log)."""
+    name the user did not want in a log). ``extra`` adds first words that only read on one
+    server (``DESCRIBE``, ``EXPLAIN``); ``escapes`` is as in :func:`_unquoted_words`."""
     if _LOCK_SHARE.fullmatch(sql):
         _unquoted_words(sql)  # still no separator, comment or stray quote
         return sql
-    words = _unquoted_words(sql)
-    if not words or words[0] not in _READ_STATEMENTS:
+    words = _unquoted_words(sql, escapes)
+    if not words or words[0] not in (*_READ_STATEMENTS, *extra):
         raise WriteRefused(f"refused to send a statement starting with {words[0] if words else 'nothing'}")
     bad = sorted(set(words) & _WRITE_WORDS)
     if bad:
