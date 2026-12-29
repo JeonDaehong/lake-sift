@@ -20,9 +20,12 @@ hand-written queries. See exactly which rows and cells differ.**
 
 `lake-sift` compares two datasets row by row and cell by cell, on one machine, with no
 Spark, no warehouse and no framework. Today it reads **Parquet files, Iceberg snapshots
-and Delta versions**, in any mix, and **PostgreSQL tables** *(main only)*. It prints the rows that exist on one side only, and for
-rows that exist on both, every cell that changed with its old and new value. The exit
-code (`0` same, `1` differs, `2` could not compare) makes it a CI gate.
+and Delta versions**, in any mix, and **PostgreSQL tables** *(main only)*. Redshift and
+Databricks tables can be read too *(main only)*, but that part is written from the vendors'
+documentation and [not yet verified against the real services](#redshift-and-databricks-tables).
+It prints the rows that exist on one side only, and for rows that exist on both, every cell
+that changed with its old and new value. The exit code (`0` same, `1` differs, `2` could not
+compare) makes it a CI gate.
 
 > **This README follows `main`.** The latest release on PyPI is 0.6.0. Parts marked
 > *(main only)* and everything in the [unreleased section of the CHANGELOG](https://github.com/JeonDaehong/lake-sift/blob/main/CHANGELOG.md)
@@ -290,8 +293,9 @@ network in the way.
 Use something else, or wait for the [Roadmap](#roadmap), when:
 
 - **Either side is a database other than PostgreSQL.** lake-sift reads PostgreSQL tables
-  *(main only)*, but has no MySQL, Redshift, Databricks SQL or Snowflake connector. Today you
-  would export those to Parquet first.
+  *(main only)*. Its Redshift and Databricks sources *(main only)* have **not been verified against
+  the real services yet**. There is no MySQL or Snowflake connector; export those to Parquet
+  first.
 - **Tables are very large Iceberg or Delta tables.** The selected columns of the whole
   table are loaded into memory through Arrow. Hundreds of millions of rows will run out
   of memory before anything else. Parquet is scanned lazily, but memory still grows with
@@ -328,8 +332,9 @@ Next (planned for 0.7):
 
 Later:
 
-- **Redshift and Databricks.** SQL generation and conformance tests come first. They will
-  be called supported only after those tests pass against real accounts.
+- **Redshift and Databricks, verified.** The sources exist on `main`, but no test has run
+  against the real services. They will be called supported only after the tests pass against
+  real accounts.
 - Streaming reads for large Iceberg and Delta tables, metadata skipping for Delta, and a
   native core where measurements show it pays off.
 
@@ -514,6 +519,8 @@ pip install "lake-sift[iceberg]"  # with the Iceberg source (PyIceberg)
 pip install "lake-sift[delta]"    # with the Delta source (delta-rs)
 pip install "lake-sift[sql]"      # with SQL output-schema prediction (SQLGlot)
 pip install "lake-sift[postgres]" # with the PostgreSQL source (psycopg), main only
+pip install "lake-sift[redshift]" # with the Redshift source (redshift-connector), main only
+pip install "lake-sift[databricks]" # with the Databricks source (databricks-sql-connector), main only
 pip install "lake-sift[web]"      # with the web UI (FastAPI + uvicorn)
 ```
 
@@ -533,7 +540,7 @@ cd lake-sift
 pip install -e ".[dev]"
 ```
 
-Requires Python 3.10+. The Iceberg, Delta, PostgreSQL and SQL-prediction sources are optional
+Requires Python 3.10+. The Iceberg, Delta, PostgreSQL, Redshift, Databricks and SQL-prediction sources are optional
 extras — Parquet diffing needs no extra dependencies.
 
 ## Usage
@@ -568,7 +575,8 @@ and why (`used`, `requested`, `reason`, and for the bucket engine the bucket cou
 stderr prints the same in one line. With either engine, a local Parquet file whose size or
 modification time changes during the run makes it an error (exit 2). The default,
 `--engine auto` *(main only)*, is `bucket` when a side is a database
-([PostgreSQL tables](#postgresql-tables)) and `sql` otherwise.
+([PostgreSQL](#postgresql-tables), [Redshift and Databricks](#redshift-and-databricks-tables))
+and `sql` otherwise.
 
 Values are masked by default in the report of every output mode *(main only)*: added and
 removed rows show their key, changed cells show key, column and `*** → ***` (a NULL stays
@@ -949,6 +957,81 @@ read databases.
 
 PostgreSQL against Parquet, Iceberg, Delta and PostgreSQL is tested on random synthetic tables
 against the comparison rules, on PostgreSQL 14, 16 and 17.
+
+</details>
+
+### Redshift and Databricks tables
+
+> **Not yet verified against the real services.** This part of lake-sift was written from the
+> official documentation of Amazon Redshift and Databricks. No test has connected to either
+> service. Its SQL is tested on stand-ins: PostgreSQL with substitute functions for Redshift, a
+> local Apache Spark with Delta Lake for Databricks. Try it on a table whose answer you know
+> before you rely on it, and please report what you see.
+
+<details>
+<summary>Show details</summary>
+
+*(main only)* Either operand may be a table in Redshift or a Delta table in Databricks:
+
+```bash
+# Redshift against the Delta table it was migrated to
+export REDSHIFT_HOST=... REDSHIFT_DATABASE=shop REDSHIFT_USER=checker REDSHIFT_PASSWORD=...
+lake-sift redshift:sales.orders "delta:s3://lake/sales/orders" -k order_id
+
+# A Databricks table (Unity Catalog) at version 12 against its Redshift source
+export DATABRICKS_SERVER_HOSTNAME=... DATABRICKS_HTTP_PATH=/sql/1.0/warehouses/... DATABRICKS_TOKEN=...
+lake-sift redshift:sales.orders databricks:main.sales.orders@12 -k order_id
+```
+
+| | Redshift | Databricks |
+|---|---|---|
+| operand | `redshift:[<service>/][<schema>.]<table>` | `databricks:[<profile>/]<catalog>.<schema>.<table>[@<version>]` |
+| extra | `lake-sift[redshift]` | `lake-sift[databricks]` |
+| connection | `REDSHIFT_HOST`, `REDSHIFT_PORT` (5439), `REDSHIFT_DATABASE`, `REDSHIFT_USER`, `REDSHIFT_PASSWORD`, `REDSHIFT_SSLMODE` (`verify-full` or `verify-ca`); or a service of `pg_service.conf` | `DATABRICKS_SERVER_HOSTNAME`, `DATABRICKS_HTTP_PATH`, `DATABRICKS_TOKEN`; or a profile of `.databrickscfg` with `host`, `token` and `http_path` or `warehouse_id` |
+| compute | a cluster or Serverless workgroup, by user and password | a SQL warehouse, by access token |
+| tables | ordinary local tables | managed and external Delta tables in Unity Catalog |
+| one point in time | one `READ ONLY` transaction (its snapshot) | one Delta version, named in every query; the newest at the start unless `@<version>` is given |
+
+A connection string as an operand is refused, and no password or token is printed. lake-sift
+sends only statements that read (`SELECT`, `SET`, `SHOW`, `EXPLAIN`, `DESCRIBE`, and `BEGIN READ
+ONLY` / `ROLLBACK` on Redshift). As with PostgreSQL, the service computes the bucket checksums
+and only the rows of differing buckets are read. Two warehouse tables are each read at their own
+point in time, never a shared one.
+
+**What is refused (exit 2).** A comparison that could say "same" without having seen every row and
+every value is an error instead:
+
+- **Hidden rows and masked values.** Redshift: a table whose plan shows row-level security for this
+  user, or with any dynamic data masking policy attached. Redshift shows masking policies only to
+  a superuser or a user with the role `sys:secadmin`, so **any other user is refused**.
+  Databricks: a table with a row filter, a column mask, or an inherited policy of either kind.
+  Listing the policies needs `READ METADATA` or `MANAGE` on the table, or owning it.
+- **Views**, materialized views, external and shared tables, shallow clones: they can hide rows or
+  lie outside the snapshot.
+- **A table that changes underneath.** Redshift: the first query of the transaction reads the table,
+  and lake-sift checks that it then holds the lock that keeps `TRUNCATE`, `DROP` and `ALTER` out.
+  Databricks: the table must be the same one at the end as at the start.
+- **A result cut short.** The rows read must equal the counts of the bucket scan, and those the
+  table's `count(*)`.
+- **A service that prints values differently than documented.** Before comparing, lake-sift has the
+  service print known values (numbers, dates, text, hashes) and checks each one.
+- **Session settings that did not hold**: UTC, no result cache (Redshift), ANSI mode (Databricks),
+  text compared exactly rather than ignoring case.
+
+One gap is known on Redshift: a `TRUNCATE` that commits in the instant between the snapshot and the
+lock makes the table look empty. That shows as removed or added rows, not as "same", unless the
+other side is empty too.
+
+**Types.** Integers, `DECIMAL(p,s)`, `REAL`/`FLOAT`, `DOUBLE`, `BOOLEAN`, text, `DATE`, timestamps
+with and without time zone, and binary (Redshift `VARBYTE` up to 32,767 bytes) are read exactly;
+Redshift `TIME` is compared by reading every row. Redshift `CHAR(n)` is read without its padding;
+trailing spaces of `VARCHAR` count. Other types (`SUPER`, `ARRAY`, `MAP`, `STRUCT`, `VARIANT`,
+`INTERVAL`, geometry, a string with a collation other than `UTF8_BINARY`, Redshift `VARCHAR`
+longer than 65,535 bytes) are refused by name; leave them out with `--exclude`. A decimal against
+a float is compared by reading every row.
+
+**Memory.** The Redshift driver holds a whole result in memory. When most buckets differ, or with
+`--engine sql`, that is every row of the table.
 
 </details>
 
