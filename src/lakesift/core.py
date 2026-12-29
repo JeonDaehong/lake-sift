@@ -75,6 +75,9 @@ def connect(memory_limit: str | None = DEFAULT_MEMORY_LIMIT) -> "duckdb.DuckDBPy
     con = duckdb.connect()
     # GLOBAL so the cursors DiffResult opens for streaming inherit it too.
     con.execute("SET GLOBAL TimeZone = 'UTC'")
+    # In `python -c`, a notebook or a prompt DuckDB draws one on stdout, in the middle of a report
+    # written there. Cursors never have it.
+    con.execute("SET enable_progress_bar = false")
     if memory_limit is not None:
         try:
             con.execute("SET GLOBAL memory_limit = ?", [str(memory_limit)])
