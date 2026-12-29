@@ -43,13 +43,14 @@ from lakesift.sources.sql import SqlSchemaSource
 
 app = typer.Typer(
     add_completion=False,
-    help="Diff two datasets at the cell level (Parquet · Iceberg · Delta).",
+    help="Diff two datasets at the cell level (Parquet · Iceberg · Delta · PostgreSQL).",
     epilog="Run `lake-sift web` to launch the web UI (needs `pip install lake-sift[web]`).",
 )
 
 _ICEBERG_PREFIX = "iceberg:"
 _DELTA_PREFIX = "delta:"
 _SQL_PREFIX = "sql:"
+_POSTGRES_PREFIX = "postgres:"
 
 
 def _split(value: Optional[str]) -> Optional[list[str]]:
@@ -67,8 +68,12 @@ def _source(spec: str, *, upstreams: Optional[dict[str, str]] = None, dialect: s
     - `delta:<path-or-uri>[@<version>]` -> DeltaSource (local path or a URI such as s3://)
     - `sql:<path-to-.sql-file>` -> SqlSchemaSource (predicted output schema; needs
       `--upstream NAME=SOURCE` for each table the query reads; --schema-only only)
+    - `postgres:[<service>/][<schema>.]<table>` -> PostgresSource (connection from the
+      PG* environment variables, pg_service.conf and .pgpass; never from the operand)
     - anything else -> ParquetSource (file path or glob)
     """
+    if spec.startswith(_POSTGRES_PREFIX):
+        return _postgres_source(spec[len(_POSTGRES_PREFIX):])
     if spec.startswith(_ICEBERG_PREFIX):
         return _iceberg_source(spec[len(_ICEBERG_PREFIX):])
     if spec.startswith(_DELTA_PREFIX):
@@ -76,6 +81,15 @@ def _source(spec: str, *, upstreams: Optional[dict[str, str]] = None, dialect: s
     if spec.startswith(_SQL_PREFIX):
         return _sql_source(spec[len(_SQL_PREFIX):], upstreams or {}, dialect)
     return ParquetSource(spec)
+
+
+def _postgres_source(rest: str) -> Source:
+    from lakesift.sources.postgres import PostgresSource, PostgresSpecError
+
+    try:
+        return PostgresSource.from_spec(rest)
+    except PostgresSpecError as e:
+        raise DiffError(f"PostgreSQL source format: postgres:[<service>/][<schema>.]<table> ({e})")
 
 
 def _parse_upstreams(items: Optional[list[str]]) -> dict[str, str]:
@@ -170,11 +184,11 @@ def _version_callback(value: bool) -> None:
 def main(
     left: str = typer.Argument(
         ...,
-        help="Base (before) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>]",
+        help="Base (before) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>] · postgres:[<service>/][<schema>.]<table>",
     ),
     right: str = typer.Argument(
         ...,
-        help="Compared (after) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>]",
+        help="Compared (after) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>] · postgres:[<service>/][<schema>.]<table>",
     ),
     key: Optional[str] = typer.Option(None, "--key", "-k", help="Row identity key (comma-separated)"),
     exclude: Optional[str] = typer.Option(None, "--exclude", "-x", help="Columns to exclude from comparison"),
@@ -226,11 +240,12 @@ def main(
         "directory. 'none' = DuckDB default (80%% of RAM)",
     ),
     engine: str = typer.Option(
-        "sql", "--engine",
+        "auto", "--engine",
         help="sql: compare every row in DuckDB. bucket: checksum both sides by key bucket first "
         "and compare only the rows of differing buckets (same result; the join holds only "
-        "those rows). Pairs the bucket engine cannot fingerprint go to the sql engine; the "
-        "output says so.",
+        "those rows; a database computes the checksums itself and sends only those rows). "
+        "Pairs the bucket engine cannot fingerprint go to the sql engine; the output says so. "
+        "auto (default): bucket when a side is a database, else sql.",
     ),
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
@@ -253,7 +268,7 @@ def main(
         help="Show the version and exit.",
     ),
 ) -> None:
-    """Diff two datasets at the cell level (Parquet, Iceberg, Delta).
+    """Diff two datasets at the cell level (Parquet, Iceberg, Delta, PostgreSQL).
 
     For a reproducible diff, pin an immutable point in time on each side: a Parquet
     file, an Iceberg snapshot id (@1042), or a Delta version (@12). A moving Iceberg
@@ -427,7 +442,7 @@ def _report_inputs(err: Console, inputs: Optional[dict]) -> None:
 def _report_engine(err: Console, info: Optional[dict]) -> None:
     """Say on stderr which engine compared, when it was asked for or replaced (stdout stays
     the report; `--json` carries the same in its "engine" field)."""
-    if not info or info.get("requested") == "sql":
+    if not info or (info.get("requested") == "sql" and not info.get("database")):
         return
     line = f"engine: {info['used']}"
     if info.get("used") == "bucket":
@@ -436,6 +451,15 @@ def _report_engine(err: Console, info: Optional[dict]) -> None:
     if info.get("reason"):
         line += f" - {info['reason']}"
     err.print(escape(line))
+    db = info.get("database") or {}
+    for label in ("left", "right"):
+        if label in db:
+            d = db[label]
+            snap = d.get("snapshot") or {}
+            err.print(escape(f"{label}: read {d.get('rows_read', 0)} row(s) from {d.get('source')} "
+                             f"in one {snap.get('isolation', '?')} read-only transaction"
+                             + (" (snapshot shared by both sides)" if db.get("shared_snapshot")
+                                else "")))
 
 
 def _tolerate_console_encoding() -> None:

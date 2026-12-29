@@ -154,6 +154,16 @@ Also changed in this release (behavior, not format):
   first, then the exact comparison of only the rows of the differing buckets. Same report,
   JSON and exit code as `--engine sql` (the default). Pairs the scan cannot fingerprint go to
   the SQL engine. The JSON has a new `"engine"` field saying which engine ran and why.
+- PostgreSQL tables and views as a source: `postgres:[<service>/][<schema>.]<table>`
+  (`pip install "lake-sift[postgres]"`), against Parquet, Iceberg, Delta or another
+  PostgreSQL table. The connection comes from the `PG*` environment variables, the service file
+  and the password file, never from the command line. Sessions and transactions are read-only;
+  each side is read in one `REPEATABLE READ` snapshot, shared by two tables on one server. The
+  bucket scan runs inside PostgreSQL and only the rows of differing buckets are read. Columns
+  with no exact type (`numeric` without precision and scale, `json`, arrays, `interval`, ...)
+  are refused by name (exit 2) unless excluded.
+- `--engine auto` is the new default: `bucket` when a side is a database, else `sql` (so
+  commands on files run as before).
 - Parquet files with nanosecond timestamps with a time zone, given as a glob, left out files
   whose name starts with a dot, so their rows were missing from the comparison without a
   message. Every file DuckDB reads for the path is now read, and a directory works too.
@@ -162,9 +172,9 @@ Also changed in this release (behavior, not format):
   `--json` ends with an `"inputs"` field that says the same, so a reader of the JSON alone can
   tell. A local Parquet file is checked by size and modification time, a remote one (`s3://`,
   `https://`, ...) by size and last-modified time, to the second; an Iceberg or Delta source
-  keeps the snapshot or version it loaded first. The CLI exits 2 on `changed`, also after the
-  JSON is written, and names on stderr an input it could not check. `diff()` does not raise:
-  call `check_inputs()` after reading the result.
+  keeps the snapshot or version it loaded first, and PostgreSQL is read in one snapshot. The
+  CLI exits 2 on `changed`, also after the JSON is written, and names on stderr an input it
+  could not check. `diff()` does not raise: call `check_inputs()` after reading the result.
 - Iceberg and Delta tables are read batch by batch into DuckDB, which spills to disk past
   `--memory-limit`, instead of whole into Arrow memory. Iceberg data files are read one at a
   time, each with its delete files applied. Each source is read once, so one snapshot or

@@ -591,10 +591,13 @@ class BucketScan:
 
 def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
                  columns: Sequence[str] | None = None, exclude: Sequence[str] = (),
-                 options: EngineOptions | None = None) -> BucketScan:
+                 options: EngineOptions | None = None, own_passes: bool = True) -> BucketScan:
     """Run only the bucket scan (no fetch, no recheck). ``EngineError`` when a column pair cannot
     be fingerprinted by the rules; NULL and duplicate keys are counted, not raised (duplicates only
-    when ``options.verify_key_unique``)."""
+    when ``options.verify_key_unique``).
+
+    With ``own_passes=False`` the caller has begun a pass on both sides and ends it, so it can
+    read the differing buckets in the same snapshot as the scan."""
     opt = options or EngineOptions()
     key = list(key)
     if not key:
@@ -616,13 +619,15 @@ def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
     else:
         est = max(left.estimate_rows(), right.estimate_rows())
         nb = max(1, min(opt.max_buckets, math.ceil(est / max(1, opt.bucket_rows))))
-    for s in (left, right):
-        s.begin_pass()
+    if own_passes:
+        for s in (left, right):
+            s.begin_pass()
     try:
         lb, rb = _both(_scan, (lsql, nb, opt.verify_key_unique), (rsql, nb, opt.verify_key_unique))
     finally:
-        for s in (left, right):
-            s.end_pass()
+        if own_passes:
+            for s in (left, right):
+                s.end_pass()
     differing = sorted(b for b in set(lb) | set(rb)
                        if lb.get(b, (0, 0, 0))[:3] != rb.get(b, (0, 0, 0))[:3])
     return BucketScan(

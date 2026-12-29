@@ -23,6 +23,7 @@ from lakesift.sources.base import DataFileStats
 from lakesift.sources.delta import DeltaSource
 from lakesift.sources.iceberg import IcebergSource
 from lakesift.sources.parquet import ParquetSource
+from lakesift.sources.postgres import PostgresSource
 from lakesift.sources.sql import SqlSchemaSource
 
 __all__ = [
@@ -39,6 +40,7 @@ __all__ = [
     "ParquetSource",
     "IcebergSource",
     "DeltaSource",
+    "PostgresSource",
     "SqlSchemaSource",
 ]
 __version__ = "0.6.1"
