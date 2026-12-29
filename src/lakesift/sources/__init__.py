@@ -17,7 +17,8 @@ from lakesift.sources.base import Source
 from lakesift.sources.delta import DeltaSource
 from lakesift.sources.iceberg import IcebergSource
 from lakesift.sources.parquet import ParquetSource
+from lakesift.sources.postgres import PostgresSource
 
 # Note: importing the adapter classes does not import their optional backends
-# (pyiceberg/deltalake) — those are imported lazily on first use.
-__all__ = ["Source", "ParquetSource", "IcebergSource", "DeltaSource"]
+# (pyiceberg/deltalake/psycopg) — those are imported lazily on first use.
+__all__ = ["Source", "ParquetSource", "IcebergSource", "DeltaSource", "PostgresSource"]

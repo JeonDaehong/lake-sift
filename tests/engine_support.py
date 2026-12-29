@@ -11,7 +11,16 @@ from lakesift.engine import normalize as n
 
 
 def start_postgres():
-    """An embedded Postgres (pgserver) URI, or skip the test when it is not available."""
+    """An embedded Postgres (pgserver) URI, or skip the test when it is not available.
+
+    LAKESIFT_TEST_PG_URI names another server instead (e.g. another PostgreSQL version); the
+    tests create and drop their own tables in it, so give each test run its own database."""
+    import os
+
+    uri = os.environ.get("LAKESIFT_TEST_PG_URI")
+    if uri:
+        pytest.importorskip("psycopg")
+        return None, uri
     pgserver = pytest.importorskip("pgserver")
     pytest.importorskip("psycopg")
     srv = pgserver.get_server(tempfile.mkdtemp(prefix="lakesift-pg-"), cleanup_mode="stop")
@@ -64,3 +73,13 @@ def engine_sets(result, col_names):
     changed = {d.key: tuple((pos[c], a, b) for c, a, b in d.detail)
                for d in result.diffs if d.kind == "changed"}
     return removed, added, changed
+
+
+def pg_env(uri: str) -> dict[str, str]:
+    """The libpq environment variables that reach the server behind ``uri`` (no password: the
+    test server trusts local connections)."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    d = conninfo_to_dict(uri)
+    names = {"host": "PGHOST", "port": "PGPORT", "dbname": "PGDATABASE", "user": "PGUSER"}
+    return {env: str(d[k]) for k, env in names.items() if d.get(k)}

@@ -20,7 +20,7 @@ hand-written queries. See exactly which rows and cells differ.**
 
 `lake-sift` compares two datasets row by row and cell by cell, on one machine, with no
 Spark, no warehouse and no framework. Today it reads **Parquet files, Iceberg snapshots
-and Delta versions**, in any mix. It prints the rows that exist on one side only, and for
+and Delta versions**, in any mix, and **PostgreSQL tables** *(main only)*. It prints the rows that exist on one side only, and for
 rows that exist on both, every cell that changed with its old and new value. The exit
 code (`0` same, `1` differs, `2` could not compare) makes it a CI gate.
 
@@ -289,8 +289,9 @@ network in the way.
 
 Use something else, or wait for the [Roadmap](#roadmap), when:
 
-- **Either side is a database.** lake-sift has no PostgreSQL, MySQL, Redshift, Databricks
-  SQL or Snowflake connector. Today you would export to Parquet first.
+- **Either side is a database other than PostgreSQL.** lake-sift reads PostgreSQL tables
+  *(main only)*, but has no MySQL, Redshift, Databricks SQL or Snowflake connector. Today you
+  would export those to Parquet first.
 - **Tables are very large Iceberg or Delta tables.** The selected columns of the whole
   table are loaded into memory through Arrow. Hundreds of millions of rows will run out
   of memory before anything else. Parquet is scanned lazily, but memory still grows with
@@ -315,11 +316,8 @@ Use something else, or wait for the [Roadmap](#roadmap), when:
 
 Next (planned for 0.7):
 
-- **PostgreSQL as a source** (read-only, snapshot-pinned), compared with Parquet, Iceberg,
-  Delta or another PostgreSQL table.
-- **The new engine for PostgreSQL and other databases.** The bucket scan is in the CLI as
-  `--engine bucket` *(main only)* for Parquet, Iceberg and Delta; reading a database through
-  it, and choosing the engine automatically, are still to come.
+- **More PostgreSQL types.** `numeric` without a declared precision and scale, `interval`,
+  arrays, `json`/`jsonb` and enums are refused today (see [PostgreSQL tables](#postgresql-tables)).
 - **Migration runs**: a schema or a list of tables in one command, automatic table and
   column pairing, key guessing that is verified before use, cheap checks first (schema,
   row count, aggregates) then row level, concurrency and cost limits, rerun only the
@@ -515,6 +513,7 @@ pip install lake-sift             # Parquet diffing (no extra deps)
 pip install "lake-sift[iceberg]"  # with the Iceberg source (PyIceberg)
 pip install "lake-sift[delta]"    # with the Delta source (delta-rs)
 pip install "lake-sift[sql]"      # with SQL output-schema prediction (SQLGlot)
+pip install "lake-sift[postgres]" # with the PostgreSQL source (psycopg), main only
 pip install "lake-sift[web]"      # with the web UI (FastAPI + uvicorn)
 ```
 
@@ -534,7 +533,7 @@ cd lake-sift
 pip install -e ".[dev]"
 ```
 
-Requires Python 3.10+. The Iceberg, Delta, and SQL-prediction sources are optional
+Requires Python 3.10+. The Iceberg, Delta, PostgreSQL and SQL-prediction sources are optional
 extras — Parquet diffing needs no extra dependencies.
 
 ## Usage
@@ -558,7 +557,7 @@ Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 `--memory-limit`, `--engine`, `--sample/-n`, `--top`, `--show-values`, `--version`.
 
 `--engine bucket` *(main only)* first checksums both sides in buckets of rows by key, in one
-scan each, and then compares exactly, as the default `--engine sql` does, only the rows of the
+scan each, and then compares exactly, as `--engine sql` does, only the rows of the
 buckets whose checksums differ; when more than 30% of the buckets differ it compares every
 row. The report, the JSON and the exit code are the same as with `--engine sql` (tests compare
 the two on random tables). Two equal checksums can hide a difference only by a 64-bit
@@ -567,7 +566,9 @@ comparison rules below (`TIME`, `INTERVAL`, LIST, STRUCT and MAP columns, pairs 
 text) are compared by the SQL engine alone. The JSON's `"engine"` field says which engine ran
 and why (`used`, `requested`, `reason`, and for the bucket engine the bucket counts), and
 stderr prints the same in one line. With either engine, a local Parquet file whose size or
-modification time changes during the run makes it an error (exit 2).
+modification time changes during the run makes it an error (exit 2). The default,
+`--engine auto` *(main only)*, is `bucket` when a side is a database
+([PostgreSQL tables](#postgresql-tables)) and `sql` otherwise.
 
 Values are masked by default in the report of every output mode *(main only)*: added and
 removed rows show their key, changed cells show key, column and `*** → ***` (a NULL stays
@@ -863,6 +864,91 @@ lake-sift "iceberg:prod/sales.orders@main" "iceberg:prod/sales.orders@staging" -
 Requires the `iceberg` extra (`pip install "lake-sift[iceberg]"`). For finer
 control (branch/tag `ref`, row filters, field projection, an already-loaded table) use
 `IcebergSource` from the Python API.
+
+</details>
+
+### PostgreSQL tables
+
+<details>
+<summary>Show details</summary>
+
+*(main only)* Either operand may be a PostgreSQL table or view:
+`postgres:[<service>/][<schema>.]<table>`. The schema defaults to `public`. As in SQL, a bare
+name is folded to lower case and a double-quoted one is kept as written
+(`'postgres:sales."OrderLines"'`).
+
+```bash
+# Is the table migrated to the lakehouse the same as the one in PostgreSQL?
+export PGHOST=db.internal PGDATABASE=shop PGUSER=reader   # password: ~/.pgpass or PGPASSWORD
+lake-sift postgres:sales.orders "delta:s3://lake/sales/orders" -k order_id
+
+# Two servers: name each by its entry in pg_service.conf
+lake-sift postgres:old/sales.orders postgres:new/sales.orders -k order_id
+```
+
+Requires the `postgres` extra (`pip install "lake-sift[postgres]"`) and PostgreSQL 14 or newer
+with UTF8 encoding.
+
+**Connection.** Only libpq's own places are read: the `PG*` environment variables (`PGHOST`,
+`PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`, ...), the service file
+(`pg_service.conf`, named by `<service>/`) and the password file (`.pgpass`). An operand that
+looks like a connection string or URL is refused, so a password never has to be typed on a
+command line, and none is printed in errors or written to the report.
+
+**Read-only.** The session is set to read-only, every query runs in a `READ ONLY`
+transaction, and lake-sift refuses before sending any statement that is not a single `SELECT`,
+`SET`, `BEGIN`, `ROLLBACK` or `SHOW` (or a `LOCK TABLE ... IN ACCESS SHARE MODE`, see below).
+The user needs only `SELECT` on the table (and `USAGE` on its schema). Table and column names
+are always quoted. Row-level security is turned off for the session (`row_security = off`), so a
+table or view whose policy would hide rows from the user is an error (exit 2) instead of a
+comparison of only the visible rows; connect as the table owner or a role with `BYPASSRLS`.
+The session settings the comparison depends on are set again inside each transaction and read
+back, so a connection pooler that drops them makes the run fail instead of compare wrongly.
+
+**What is read.** With the default engine the bucket scan runs inside PostgreSQL: it computes
+one checksum per bucket of rows, and only the rows of the buckets whose checksums differ are
+read into lake-sift and compared exactly. If more than 30% of the buckets differ, every row is
+read. The scan and the read run in one `REPEATABLE READ READ ONLY` transaction, so they see
+one snapshot; two tables on the same server share one snapshot. The table is locked in
+`ACCESS SHARE` mode before the snapshot is taken, the weakest lock, so a `TRUNCATE` or a
+table-rewriting `ALTER TABLE`, which would make it look empty to the snapshot, waits until the
+comparison ends (and the comparison waits at most 60 s for one already running). The columns
+are read from the catalog before the transaction and checked again inside it; if they changed,
+the run is an error (exit 2). PostgreSQL cannot lock a materialized view or a foreign table this
+way, so naming one is an error (exit 2). A view that reads one is compared, but only the ordinary
+tables under the view are locked, and row-level security on the server behind a foreign table is
+not seen: rows it hides are not compared. A Parquet, Iceberg or Delta
+side is not at the same point in time as the database: rows written to PostgreSQL after the
+snapshot are not seen, and nothing is re-checked. stderr and the JSON's `"engine"` field say how
+many rows were read from each database, and when the snapshot was taken. `--engine sql` reads
+every row in one such transaction.
+
+**Types.** Every compared column is read as a type that holds each value exactly, and the
+[comparison rules](#comparison-rules) apply as for files:
+
+| PostgreSQL | compared as |
+|---|---|
+| `smallint`, `integer`, `bigint` | `SMALLINT`, `INTEGER`, `BIGINT` |
+| `numeric(p,s)`, p ≤ 38 | `DECIMAL(p,s)` |
+| `real`, `double precision` | `FLOAT`, `DOUBLE` |
+| `boolean` | `BOOLEAN` |
+| `text`, `varchar(n)`, `character(n)` | `VARCHAR` (`character(n)` without its trailing spaces, as PostgreSQL compares it) |
+| `date` | `DATE` |
+| `timestamp`, `timestamptz` | `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE` (microseconds, UTC) |
+| `time` | `TIME` (every row is read: the bucket scan has no `TIME` checksum) |
+| `uuid`, `bytea` | `UUID`, `BLOB` |
+
+Any other type in a compared column is refused (exit 2) with the column and the reason:
+`numeric` without precision and scale or with more than 38 digits, `interval`, `money`,
+`json`/`jsonb`, arrays, enums, `timetz`, geometric and network types. Leave such a column out
+with `--exclude`, or compare a view that casts it. A value the type cannot hold
+(`NaN` in a `numeric`, `infinity` in a `date` or `timestamp`) is an error (exit 2); dates and
+timestamps before the common era are compared. Pairs the bucket scan cannot checksum by the rules (a `numeric` against a
+float, `time`) are compared by reading every row, and the report says so. `--preview` does not
+read databases.
+
+PostgreSQL against Parquet, Iceberg, Delta and PostgreSQL is tested on random synthetic tables
+against the comparison rules, on PostgreSQL 14, 16 and 17.
 
 </details>
 
