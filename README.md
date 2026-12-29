@@ -597,10 +597,14 @@ Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 scan each, and then compares exactly, as `--engine sql` does, only the rows of the
 buckets whose checksums differ; when more than 30% of the buckets differ it compares every
 row. The report, the JSON and the exit code are the same as with `--engine sql` (tests compare
-the two on random tables). Two equal checksums can hide a difference only by a 64-bit
-collision; the JSON gives the bound. Column pairs the bucket scan cannot fingerprint by the
-comparison rules below (`TIME`, `INTERVAL`, LIST, STRUCT and MAP columns, pairs compared as
-text) are compared by the SQL engine alone. The JSON's `"engine"` field says which engine ran
+the two on random tables). Equal checksums hide a difference only when 64-bit row hashes
+collide. For hashes that behave as random that is at most 2^-63 per matching bucket, and the
+JSON's `collision_bound` is this times the number of matching buckets. It is an estimate for
+ordinary data, not a guarantee against data built to collide: the hashes (DuckDB's `hash()`,
+PostgreSQL's `hashtextextended()`, the first half of an md5) are not used as cryptographic
+ones. `--engine sql` compares every value and has no such case. Column pairs the bucket scan
+cannot fingerprint by the comparison rules below (`TIME`, `INTERVAL`, LIST, STRUCT and MAP
+columns, pairs compared as text) are compared by the SQL engine alone. The JSON's `"engine"` field says which engine ran
 and why (`used`, `requested`, `reason`, and for the bucket engine the bucket counts), and
 stderr prints the same in one line. The default, `--engine auto` *(main only)*, is `bucket`
 when a side is a database ([PostgreSQL](#postgresql-tables),
