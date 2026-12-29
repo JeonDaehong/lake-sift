@@ -791,3 +791,57 @@ def test_a_relation_that_cannot_be_locked_is_refused(pg, tmp_path, engine):
     rp = _parquet(tmp_path / "r.parquet", "SELECT CAST(i AS INTEGER) AS id FROM range(1, 11) t(i)")
     code, out, err = _run(["postgres:mv", rp, "-k", "id", "--engine", engine])
     assert code == 2 and "cannot lock" in " ".join(err.split()), (out, err)
+
+
+# -- inputs that change during the comparison -----------------------------------------------------
+
+
+@pytest.mark.parametrize("engine", ["sql", "bucket"])
+def test_a_database_input_counts_as_checked(pg, tmp_path, engine):
+    """Its rows come from one snapshot, so it is not reported as "unchecked"."""
+    _big(pg, n=200)
+    rp = _parquet(tmp_path / "r.parquet", "SELECT CAST(i AS INTEGER) AS id, CAST(i * 2 AS INTEGER) AS v, "
+                  "md5(CAST(i AS VARCHAR)) AS s FROM range(1, 201) t(i)")
+    code, out, err = _run(["postgres:big", rp, "-k", "id", "--json", "--engine", engine])
+    assert code == 0, (out, err)
+    inputs = json.loads(out)["inputs"]
+    assert inputs["status"] == "unchanged" and inputs["left"]["kind"] == "postgres"
+    assert "not checked" not in err
+
+
+@pytest.mark.parametrize("engine", ["sql", "bucket"])
+def test_a_file_rewritten_while_the_database_is_read_is_exit_2(pg, tmp_path, monkeypatch, engine):
+    _big(pg, n=2000)
+    sql = ("SELECT CAST(i AS INTEGER) AS id, CAST(CASE WHEN i = 7 THEN 0 ELSE i * 2 END AS INTEGER) "
+           "AS v, md5(CAST(i AS VARCHAR)) AS s FROM range(1, {}) t(i)")
+    rp = _parquet(tmp_path / "r.parquet", sql.format(2001))
+    real_fetch = PostgresSource.fetch
+
+    def fetch(self, *a, **kw):
+        _parquet(tmp_path / "r.parquet", sql.format(1501))
+        return real_fetch(self, *a, **kw)
+
+    monkeypatch.setattr(PostgresSource, "fetch", fetch)
+    code, out, err = _run(["postgres:big", rp, "-k", "id", "--json", "--engine", engine])
+    assert code == 2, (out, err)
+    inputs = json.loads(out)["inputs"]
+    assert inputs["status"] == "changed"
+    assert inputs["left"]["unchanged"] is True and inputs["right"]["unchanged"] is False
+
+
+def test_postgres_against_a_streamed_delta_table(pg, tmp_path):
+    """The bucket scan and the read of its differing buckets use the one Delta version loaded."""
+    deltalake = pytest.importorskip("deltalake")
+    _big(pg, n=2000)
+    rows = duckdb.sql("SELECT CAST(i AS INTEGER) AS id, CAST(CASE WHEN i = 7 THEN 0 ELSE i * 2 END "
+                      "AS INTEGER) AS v, md5(CAST(i AS VARCHAR)) AS s FROM range(1, 2001) t(i)")
+    path = str(tmp_path / "t")
+    table = rows.to_arrow_table()
+    deltalake.write_deltalake(path, table)
+    deltalake.write_deltalake(path, table.slice(0, 5), mode="overwrite")
+    code, out, err = _run(["postgres:big", f"delta:{path}@0", "-k", "id", "--json", "--show-values"])
+    assert code == 1, (out, err)
+    j = json.loads(out)
+    assert [(c["key"]["id"], c["old"], c["new"]) for c in j["changed_cells"]] == [(7, 14, 0)]
+    assert j["summary"]["added"] == j["summary"]["removed"] == 0
+    assert j["inputs"]["status"] == "unchanged"

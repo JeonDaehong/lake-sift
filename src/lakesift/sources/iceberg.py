@@ -15,10 +15,11 @@
 
 """Iceberg source adapter (v0.3) — reads a snapshot via PyIceberg.
 
-The core/renderers are unchanged. Takes a PyIceberg `Table`, scans it -> Arrow -> hands
-it to DuckDB as a relation. The scan currently materializes the whole table into Arrow
-(allowed for a single-node tool) — narrow large tables ahead of time with
-`row_filter`/`selected_fields`. The diff output itself is still streamed.
+The core/renderers are unchanged. Takes a PyIceberg `Table` and reads its snapshot with
+PyIceberg's own scan (position deletes, schema evolution and partition values applied there),
+one Arrow batch at a time, into a DuckDB table (`lakesift.sources._stream`): the table is not
+held whole in Python memory, and DuckDB spills beyond its memory limit. PyIceberg refuses
+equality deletes; such a snapshot is an error.
 
 pyiceberg is an optional dependency: `pip install "lake-sift[iceberg]"`.
 """
@@ -30,11 +31,39 @@ from typing import TYPE_CHECKING, Any, Sequence
 from lakesift.core import DiffError
 from lakesift.sources._deps import require
 from lakesift.sources._exact import exact_table
+from lakesift.sources._stream import load_reader
 from lakesift.sources.base import DataFileStats
 
 if TYPE_CHECKING:
     import duckdb
     from pyiceberg.table import Table
+
+
+def _file_by_file(scan: Any) -> Any:
+    """A reader that reads the scan's data files one after another, each with its own delete
+    files applied. PyIceberg's `to_arrow_batch_reader` reads every file at once in a thread
+    pool and keeps each whole, so it holds about the whole table in memory; this holds one
+    file. Planning happens here, so an equality delete file raises as it does there.
+
+    Returns None when this PyIceberg does not have the pieces used here."""
+    try:
+        import pyarrow as pa
+        from pyiceberg.io.pyarrow import ArrowScan, schema_to_pyarrow
+
+        projected = scan.projection()
+        target = schema_to_pyarrow(projected)
+        arrow_scan = ArrowScan(scan.table_metadata, scan.io, projected, scan.row_filter,
+                               scan.case_sensitive, scan.limit)
+        to_batches = arrow_scan.to_record_batches
+    except (ImportError, AttributeError, TypeError):
+        return None
+    tasks = list(scan.plan_files())
+
+    def batches():
+        for task in tasks:
+            yield from to_batches([task])
+
+    return pa.RecordBatchReader.from_batches(target, batches()).cast(target)
 
 
 class IcebergSource:
@@ -195,7 +224,27 @@ class IcebergSource:
         require("pyiceberg", "iceberg")
         # Use the projection passed by the core if any; otherwise the fields set at construction.
         fields = tuple(columns) if columns is not None else self.selected_fields
-        return con.from_arrow(exact_table(self._scan(fields).to_arrow()))
+        scan = self._scan(fields)
+        try:
+            reader = _file_by_file(scan)
+            if reader is None and hasattr(scan, "to_arrow_batch_reader"):
+                reader = scan.to_arrow_batch_reader()
+            if reader is not None:
+                return load_reader(con, reader)
+            return con.from_arrow(exact_table(scan.to_arrow()))  # PyIceberg before 0.7
+        except (NotImplementedError, ValueError) as e:
+            if "equality delete" in str(e).lower():
+                raise DiffError(
+                    "this Iceberg snapshot has equality delete files, which PyIceberg cannot "
+                    "apply; its rows cannot be read exactly. Compact the table first."
+                ) from None
+            raise
+
+    def version_stamp(self) -> dict:
+        """What pins the rows this source reads: the snapshot of the loaded table metadata."""
+        snap = self._resolved_snapshot()
+        return {"kind": "iceberg", "snapshot_id": getattr(snap, "snapshot_id", None),
+                "read": "once", "checked_by": "snapshot id of the loaded metadata"}
 
     def data_files(self) -> list[DataFileStats]:
         """Describe the scanned snapshot's data files from the manifests — no data read.

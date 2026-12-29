@@ -24,7 +24,6 @@ are ever read or stored by lake-sift itself — they stay in the environment Duc
 
 from __future__ import annotations
 
-import glob
 import os
 import re
 from typing import TYPE_CHECKING, Sequence
@@ -42,6 +41,12 @@ _S3_SCHEMES = ("s3://", "s3a://", "gs://", "gcs://", "r2://")
 
 def _is_remote(path: str) -> bool:
     return path.startswith(_REMOTE_SCHEMES)
+
+
+def _is_local(path: str) -> bool:
+    """A plain path or file:// URL. Any other scheme (also one DuckDB reads through another
+    extension, such as az:// or hf://) is remote: it is copied into DuckDB once."""
+    return "://" not in path or path.startswith("file://")
 
 
 def configure_remote_io(con: "duckdb.DuckDBPyConnection", path: str) -> None:
@@ -109,23 +114,90 @@ class ParquetSource:
     def __init__(self, path: str | os.PathLike[str]):
         self.path = os.fspath(path)
 
+    def lazy_relation(
+        self,
+        con: "duckdb.DuckDBPyConnection",
+        *,
+        columns: Sequence[str] | None = None,
+    ) -> "duckdb.DuckDBPyRelation":
+        """The files as a relation that reads rows only when queried: enough for the schema,
+        which needs the footers alone."""
+        configure_remote_io(con, self.path)
+        # Inject the path via parameter binding (avoids SQL injection/quoting issues).
+        select = "*" if columns is None else ", ".join(_q(c) for c in columns)
+        rel = con.from_query(f"SELECT {select} FROM read_parquet(?)", params=[self.path])
+        self._refuse_truncated_time(con, rel)
+        if any("WITH TIME ZONE" in str(t) for t in rel.types):
+            exact = self._exact_relation(con, rel)
+            if exact is not None:
+                rel = exact if columns is None else exact.project(select)
+        return rel
+
     def to_relation(
         self,
         con: "duckdb.DuckDBPyConnection",
         *,
         columns: Sequence[str] | None = None,
     ) -> "duckdb.DuckDBPyRelation":
-        configure_remote_io(con, self.path)
-        # Inject the path via parameter binding (avoids SQL injection/quoting issues).
-        select = "*" if columns is None else ", ".join(_q(c) for c in columns)
-        rel = con.from_query(f"SELECT {select} FROM read_parquet(?)", params=[self.path])
-        self._refuse_truncated_time(con, rel)
-        if not any("WITH TIME ZONE" in str(t) for t in rel.types):
-            return rel
-        exact = self._exact_relation(con, rel)
-        if exact is None:
-            return rel
-        return exact if columns is None else exact.project(select)
+        rel = self.lazy_relation(con, columns=columns)
+        if not _is_local(self.path):
+            # Read remote files once, into DuckDB's own storage (it spills beyond the memory
+            # limit): every query of the comparison then sees the same bytes, and they are
+            # downloaded once instead of once per query.
+            from lakesift.sources._stream import new_table_name
+
+            name = new_table_name()
+            rel.create(name)
+            return con.table(name)
+        return rel
+
+    def version_stamp(self) -> dict:
+        """The files this source names, each with its size and modification time, to tell
+        whether one changed during the comparison. Local files are read by every query, so a
+        change at any point would mix two versions; remote files are read once."""
+        if not _is_local(self.path):
+            import duckdb
+
+            con = duckdb.connect()
+            try:
+                configure_remote_io(con, self.path)
+                rows = con.execute(
+                    "SELECT filename, size, CAST(last_modified AS VARCHAR) FROM read_blob(?) "
+                    "ORDER BY filename", [self.path]
+                ).fetchall()
+            except Exception as e:
+                return {"kind": "parquet", "read": "once", "checked_by": None,
+                        "why": f"cannot read the files' size and modification time ({type(e).__name__})"}
+            finally:
+                con.close()
+            return {"kind": "parquet", "read": "once",
+                    "checked_by": "size and last-modified time (whole seconds)",
+                    "files": [[f, int(n), m] for f, n, m in rows]}
+        out = []
+        for f in self._local_files():
+            try:
+                st = os.stat(f)
+                out.append([f, st.st_size, st.st_mtime_ns])
+            except OSError:
+                out.append([f, None, None])
+        return {"kind": "parquet", "read": "per query",
+                "checked_by": "size and modification time", "files": out}
+
+    def _local_files(self) -> list[str]:
+        """The local files `read_parquet` reads for this path, as DuckDB lists them: Python's
+        glob skips names that start with a dot, and a directory's own time does not move when a
+        file in it is rewritten. Empty when they cannot be listed."""
+        import duckdb
+
+        sql = ("SELECT file_name FROM parquet_file_metadata(?)" if os.path.isdir(self.path)
+               else "SELECT file FROM glob(?)")
+        con = duckdb.connect()
+        try:
+            return sorted(r[0] for r in con.execute(sql, [self.path]).fetchall())
+        except Exception:
+            return []
+        finally:
+            con.close()
 
     def _refuse_truncated_time(
         self, con: "duckdb.DuckDBPyConnection", rel: "duckdb.DuckDBPyRelation"
@@ -174,12 +246,14 @@ class ParquetSource:
         )[0]
         if not ns_utc:
             return None
-        if _is_remote(self.path):
+        if not _is_local(self.path):
             raise DiffError(
                 f"{self.path} has nanosecond timestamps with a time zone; they can only be "
                 "compared exactly from local files. Download the files first."
             )
-        files = sorted(glob.glob(self.path, recursive=True)) if glob.has_magic(self.path) else [self.path]
+        files = self._local_files()
+        if not files:
+            raise DiffError(f"cannot list the files of {self.path} to read them exactly.")
         dataset = ds.dataset(files, format="parquet")
         if list(dataset.schema.names) != list(con.from_query(
             "SELECT * FROM read_parquet(?)", params=[self.path]

@@ -53,7 +53,6 @@ _SQL_PREFIX = "sql:"
 _POSTGRES_PREFIX = "postgres:"
 _REDSHIFT_PREFIX = "redshift:"
 _DATABRICKS_PREFIX = "databricks:"
-_DATABASE_PREFIXES = (_POSTGRES_PREFIX, _REDSHIFT_PREFIX, _DATABRICKS_PREFIX)
 
 
 def _split(value: Optional[str]) -> Optional[list[str]]:
@@ -277,6 +276,12 @@ def main(
         "Pairs the bucket engine cannot fingerprint go to the sql engine; the output says so. "
         "auto (default): bucket when a side is a database, else sql.",
     ),
+    explain: bool = typer.Option(
+        True, "--explain/--no-explain",
+        help="Name possible causes of the differences (a constant time offset, cut text, "
+        "trailing whitespace, case, lost decimals, NULL against an empty string) with how many "
+        "cells fit each. They still count as differences. Reads the changed cells once more.",
+    ),
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
     ),
@@ -336,6 +341,7 @@ def _main(
     ignore_case: bool,
     memory_limit: str,
     engine: str,
+    explain: bool,
     sample: Optional[int],
     show_values: bool,
     top: int,
@@ -375,7 +381,6 @@ def _main(
         # 0 only when the sides are provably identical; otherwise they *may* differ.
         raise typer.Exit(code=0 if p.is_empty() else 1)
 
-    stamps = None if schema_only else _input_stamps((left, right))
     try:
         upstreams = _parse_upstreams(upstream)
         if schema_only:
@@ -397,6 +402,7 @@ def _main(
                 ignore_case=ignore_case,
                 memory_limit=None if memory_limit.strip().lower() == "none" else memory_limit,
                 engine=engine,
+                explain=explain,
             )
     except Exception as e:
         # DiffError is the expected case; any other exception (read failures, etc.) is
@@ -414,9 +420,11 @@ def _main(
     # (1) — a CI gate must not mistake a broken run for a diff.
     try:
         with result:
+            inputs = None
             if json_out:
-                # Stream rows/cells one at a time (bypassing rich buffering/coloring).
-                result.write_json(sys.stdout, show_values=show_values)
+                # Stream rows/cells one at a time (bypassing rich buffering/coloring). The
+                # input check is the JSON's last field, taken after every row was written.
+                inputs = result.write_json(sys.stdout, show_values=show_values)
                 sys.stdout.write("\n")
             elif markdown:
                 sys.stdout.write(
@@ -438,11 +446,9 @@ def _main(
                     **row_cap,
                 )
             empty = result.is_empty()
-        if stamps is not None and _input_stamps((left, right)) != stamps:
-            raise DiffError(
-                "an input file changed while it was being compared; the result above mixes "
-                "two versions of it. Compare files that are not being written."
-            )
+            if not json_out:
+                inputs = result.check_inputs()
+        _report_inputs(err, inputs)
     except Exception as e:
         err.print(
                 "[red]error:[/red] failed while writing results (output is incomplete): "
@@ -453,27 +459,33 @@ def _main(
     raise typer.Exit(code=0 if empty else 1)
 
 
-def _input_stamps(specs) -> Optional[dict]:
-    """Size and modification time of every local Parquet file the operands name (a glob is
-    expanded), so a file rewritten during the comparison can be caught. Both engines read a
-    source more than once; a change between the reads would mix two versions."""
-    import glob as _glob
-    import os as _os
+# How a source says it reads its rows when every query sees one version ("read" of
+# version_stamp); anything else may mix two versions when it changes unnoticed.
+_READ_ONCE = ("once", "in one transaction")
 
-    out: dict = {}
-    for spec in specs:
-        if spec.startswith((_ICEBERG_PREFIX, _DELTA_PREFIX, _SQL_PREFIX) + _DATABASE_PREFIXES) \
-                or "://" in spec:
-            continue
-        paths = sorted(_glob.glob(spec)) if _glob.has_magic(spec) else [spec]
-        out[spec] = []
-        for p in paths:
-            try:
-                st = _os.stat(p)
-                out[spec].append((p, st.st_size, st.st_mtime_ns))
-            except OSError:
-                out[spec].append((p, None, None))
-    return out
+
+def _report_inputs(err: Console, inputs: Optional[dict]) -> None:
+    """Stop with an error when an input changed during the comparison, or when one that is read
+    more than once could not be checked; say on stderr which other inputs could not be."""
+    if not inputs:
+        return
+    if inputs["status"] == "changed":
+        sides = [s for s in ("left", "right") if inputs[s].get("unchanged") is False]
+        raise DiffError(
+            f"the {' and '.join(sides)} input changed while it was being compared; the result "
+            "may mix two versions of it. Compare inputs that are not being written."
+        )
+    for s in ("left", "right"):
+        if inputs[s].get("unchanged") is None and inputs[s].get("read") not in _READ_ONCE:
+            raise DiffError(
+                f"the {s} input is read more than once and could not be checked for changes "
+                f"during the comparison ({inputs[s].get('why')}); the result may mix two "
+                "versions of it."
+            )
+    for s in ("left", "right"):
+        if inputs[s].get("unchanged") is None:
+            err.print(escape(f"note: the {s} input was not checked for changes during the "
+                             f"comparison: {inputs[s].get('why')}"))
 
 
 def _report_engine(err: Console, info: Optional[dict]) -> None:

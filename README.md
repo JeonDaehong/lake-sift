@@ -249,8 +249,10 @@ yet**, so its new engine has an empty slot until it is measured on the same setu
   just to move 2.26 GB, calculated, not measured). reladiff moves almost nothing when
   tables match but re-scans them at every step, and downloads everything when differences
   are scattered.
-- **Where lake-sift loses today.** 3.8 GB peak memory for 10M rows of Parquet, and
-  Iceberg/Delta tables are loaded whole into memory. See [What it is bad at](#what-it-is-bad-at).
+- **Where lake-sift loses today.** 3.8 GB peak memory for 10M rows of Parquet. In 0.6,
+  Iceberg/Delta tables are loaded whole into memory (on main they are streamed, see
+  [Large Iceberg and Delta tables](#large-iceberg-and-delta-tables-main-only)). See
+  [What it is bad at](#what-it-is-bad-at).
 - **Correctness probes** on the same setup: reladiff reported 4 known-different cases as
   equal (key separator collision, `NULL` vs the text `'<null>'`, `DECIMAL` scale, timestamp
   precision), rounded away a 5.5e-17 float difference by design, and failed with an error
@@ -288,6 +290,32 @@ network in the way.
   [`local-measurements.json`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/data/local-measurements.json);
   [`make_cards.py`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/make_cards.py) draws the cards and this chart from that file only.
 
+### Large Iceberg and Delta tables *(main only)*
+
+0.6 reads an Iceberg or Delta table whole into Arrow memory before comparing. Main reads it in
+batches into DuckDB, which spills to disk past `--memory-limit`: Iceberg one data file at a
+time with its delete files applied, Delta through delta-rs. Peak memory then follows the limit
+instead of the table; the price is time.
+
+| 20M rows per side, 6 columns (peak memory · time) | 0.6 way, limit 2 GB | main, limit 2 GB | 0.6 way, limit 500 MB | main, limit 500 MB |
+|---|---|---|---|---|
+| Iceberg v2, same snapshot | 4,744 MB · 2.3 s | 3,162 MB · 4.0 s | 3,355 MB · 4.0 s | 1,412 MB · 5.4 s |
+| Iceberg v2, 1% deleted (position delete files) | 5,570 MB · 4.5 s | 3,190 MB · 6.6 s | 4,061 MB · 6.1 s | 1,318 MB · 8.0 s |
+| Iceberg v3, 1% deleted (deletion vectors) | 5,527 MB · 4.5 s | 3,144 MB · 6.8 s | 4,003 MB · 6.2 s | 1,333 MB · 8.1 s |
+| Delta, same version | 5,027 MB · 2.4 s | 3,385 MB · 4.0 s | 3,592 MB · 4.1 s | 1,586 MB · 5.2 s |
+| Delta, 1% deleted (files rewritten) | 4,913 MB · 2.4 s | 3,324 MB · 4.0 s | 3,445 MB · 4.0 s | 1,540 MB · 5.1 s |
+| Delta, 1% deleted (deletion vectors) | error (exit 2) | 3,076 MB · 4.6 s | error (exit 2) | 1,281 MB · 6.0 s |
+
+- **Setup.** AWS EC2 `m7i.4xlarge` (16 vCPU, 64 GB), Ubuntu 24.04, Python 3.11, DuckDB 2.0.1,
+  PyArrow 27.0.0, PyIceberg 0.12.0, deltalake 1.7.0, 2026-12-28. Tables written by Spark 3.5
+  (Iceberg 1.9.2, Delta 3.3.2), generated: `id` BIGINT key, INT, DOUBLE, VARCHAR,
+  DECIMAL(10,2), VARCHAR; 8 data files. The left side is the table before the delete, the
+  right side the same snapshot or the one after it. `diff()` with counts, median of 3 fresh
+  processes; peak memory is the process's maximum resident set size. "0.6 way" is the code
+  before this change, at commit `92a8658`.
+- **What it says.** Memory above the limit is about 1 GB of Python, Arrow and library
+  overhead. The extra time is the copy into DuckDB and reading files one at a time.
+
 ## What it is bad at
 
 Use something else, or wait for the [Roadmap](#roadmap), when:
@@ -296,11 +324,13 @@ Use something else, or wait for the [Roadmap](#roadmap), when:
   *(main only)*. Its Redshift and Databricks sources *(main only)* have **not been verified against
   the real services yet**. There is no MySQL or Snowflake connector; export those to Parquet
   first.
-- **Tables are very large Iceberg or Delta tables.** The selected columns of the whole
-  table are loaded into memory through Arrow. Hundreds of millions of rows will run out
-  of memory before anything else. Parquet is scanned lazily, but memory still grows with
-  rows: 1.9 GB peak for 10M rows × 5 columns on the PC above, and 3.8 GB for
-  10M rows × 7 columns in the PostgreSQL-export benchmark.
+- **Tables are very large.** In 0.6 the selected columns of an Iceberg or Delta table are
+  loaded whole into memory through Arrow, and hundreds of millions of rows will run out of
+  memory. On main *(main only)* they are read in batches into DuckDB, which spills to disk
+  past `--memory-limit`; at the same limit the run takes about 1.3 to 1.7 times as long
+  ([measured](#large-iceberg-and-delta-tables-main-only)). Parquet is scanned lazily, but
+  memory still grows with rows: 1.9 GB peak for 10M rows × 5 columns on the PC above, and
+  3.8 GB for 10M rows × 7 columns in the PostgreSQL-export benchmark.
 - **You need to check a whole schema.** One command compares one pair of tables. There is
   no table list, automatic pairing, key guessing or "rerun only the failures" yet.
 - **The data is still changing.** Pin immutable versions (a file, an Iceberg snapshot id,
@@ -335,8 +365,7 @@ Later:
 - **Redshift and Databricks, verified.** The sources exist on `main`, but no test has run
   against the real services. They will be called supported only after the tests pass against
   real accounts.
-- Streaming reads for large Iceberg and Delta tables, metadata skipping for Delta, and a
-  native core where measurements show it pays off.
+- Metadata skipping for Delta, and a native core where measurements show it pays off.
 
 ## Features
 
@@ -561,7 +590,8 @@ lake-sift prod.parquet pr.parquet -k id || echo "data change detected!"
 Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 `--summary`, `--schema-only`, `--structural-only`, `--preview`, `--upstream/-u`,
 `--sql-dialect`, `--allow-duplicates`, `--tolerance/-t`, `--ignore-case/-i`,
-`--memory-limit`, `--engine`, `--sample/-n`, `--top`, `--show-values`, `--version`.
+`--memory-limit`, `--engine`, `--explain/--no-explain`, `--sample/-n`, `--top`,
+`--show-values`, `--version`.
 
 `--engine bucket` *(main only)* first checksums both sides in buckets of rows by key, in one
 scan each, and then compares exactly, as `--engine sql` does, only the rows of the
@@ -572,11 +602,32 @@ collision; the JSON gives the bound. Column pairs the bucket scan cannot fingerp
 comparison rules below (`TIME`, `INTERVAL`, LIST, STRUCT and MAP columns, pairs compared as
 text) are compared by the SQL engine alone. The JSON's `"engine"` field says which engine ran
 and why (`used`, `requested`, `reason`, and for the bucket engine the bucket counts), and
-stderr prints the same in one line. With either engine, a local Parquet file whose size or
-modification time changes during the run makes it an error (exit 2). The default,
-`--engine auto` *(main only)*, is `bucket` when a side is a database
-([PostgreSQL](#postgresql-tables), [Redshift and Databricks](#redshift-and-databricks-tables))
-and `sql` otherwise.
+stderr prints the same in one line. The default, `--engine auto` *(main only)*, is `bucket`
+when a side is a database ([PostgreSQL](#postgresql-tables),
+[Redshift and Databricks](#redshift-and-databricks-tables)) and `sql` otherwise.
+
+Inputs that change during the comparison *(main only)*. A local Parquet file is read by every
+query of the comparison, so a write in between could mix two versions of it (and with
+`--engine bucket`, the checksums and the rows compared could come from different versions).
+lake-sift records each input's version before reading and checks it again after the report:
+
+| Input | Read | Checked by |
+|---|---|---|
+| local Parquet (file, glob, directory) | by every query | size and modification time of each file DuckDB reads |
+| remote Parquet (`s3://`, `https://`, ...) | once, into DuckDB | size and last-modified time of each file, to the second; an ETag is not read |
+| Iceberg | once | the snapshot id of the loaded metadata |
+| Delta | once | the table version loaded first |
+| PostgreSQL | in one transaction | its one `REPEATABLE READ` snapshot: later writes are not seen |
+
+A changed input is an error (exit 2), also after `--json` has been written; the JSON ends with
+an `"inputs"` field (`"status": "unchanged" | "changed" | "unchecked"`, and per side how it was
+checked), so a reader of the JSON alone can tell. An input that could not be checked (a server
+that does not report size and time, a check that failed) has `"unchecked"` in the JSON. If it
+is read by every query, the result may mix two versions of it, so that is an error too
+(exit 2); if it is read once, stderr names it and the exit code stays. The check of a remote
+file can miss a rewrite of the same size within the same second; since it is read once, the
+comparison still sees one version of it. In Python, `diff()` does not raise: call
+`result.check_inputs()` after reading the result.
 
 Values are masked by default in the report of every output mode *(main only)*: added and
 removed rows show their key, changed cells show key, column and `*** → ***` (a NULL stays
@@ -626,6 +677,48 @@ These hold for key columns, value columns, rows of repeated keys (`--allow-dupli
   the Julian/Gregorian gap of that date carries the note `possible Julian/Gregorian
   calendar shift`. It is still reported as changed, and a real change can match the gap
   by chance.
+
+### Possible explanations
+
+*(main only)* When cells or keys differ, the report names common causes they fit, and how many
+of how many cells fit each:
+
+```text
+  possible explanations (still counted as differences):
+    s: possible truncation to 5 characters on the right: 40 of 40 changed cells
+    t: possible time zone shift of +9h (right minus left): 30 of 30 changed cells, starting at a certain value (10 earlier rows on the left without it)
+```
+
+An explanation changes nothing: what it covers is still a difference and the exit code is still
+1. It is a possibility, not a finding: a real change can fit a pattern by chance, and one cell
+can fit two patterns. The counts are exact, and are the same with both engines.
+
+| Pattern | Named when |
+|---|---|
+| constant time offset | At least two changed cells (and a tenth of the column's) are apart by the same multiple of 15 minutes up to 14 hours, or by one day in a `DATE` column. Any other offset needs three cells and half of the changed ones. Up to three per column, since daylight saving time gives two. |
+| ... that starts or ends somewhere | At least 90% of the rows between the first and the last shifted value have the offset, and there are rows before or after them. |
+| cut text | One side is the beginning of the other, and at least two of the cut values (and a tenth of the column's changed cells) have the same length, in characters or in UTF-8 bytes. |
+| trailing whitespace, case, or both | The values are equal without them (spaces, tabs and line ends; `lower()`). |
+| lost decimals | One side has fewer decimal places and is the other one cut off or rounded there (at least a tenth of the changed cells). Up to 18 places and 18 digits before the point. |
+| `NULL` against an empty string | |
+| keys | A removed text key that equals an added one without case and trailing whitespace. And a warning when an added or removed key equals *another key of its own side* that way: a system that ignores case or padding keeps only one of the two rows. |
+
+Values stay hidden: a line holds counts, an offset, a length or a number of decimal places.
+Where an offset starts is a value of the column, so it prints only with `--show-values`.
+The line about `NULL` and an empty string does say that those cells are empty.
+
+The JSON has the same under `"explanations"`: `"items"` (`kind`, `column`, `side`, `fits`, `of`,
+details, `text`), `"notes"` and `"status"` (`done`, `off`, or `failed`, which leaves the
+comparison's result as it is). With `--engine bucket`, a PostgreSQL side keeps the rows of
+matching buckets, so keys that collide with a matched key, and (between two PostgreSQL tables)
+where an offset starts, are not looked for there; `"notes"` says so, and `--engine sql` finds
+them.
+
+Working them out reads the changed cells once more. On 5M rows (AWS EC2 `m6i.4xlarge`, 16 vCPU,
+Python 3.11, DuckDB 2.0.1, `--summary`, median of 3) it added 0.2 s with 15,000 changed cells, 1.8 s
+with 2.5M removed and added text keys, and 4.4 s (0.75 s to 5.1 s) with all 15M cells of three columns
+changed; peak memory grew by at most 230 MB. `--no-explain` (`diff(..., explain=False)`)
+leaves them out.
 
 ### Schema-only checks (pre-execution gate)
 
@@ -873,6 +966,11 @@ Requires the `iceberg` extra (`pip install "lake-sift[iceberg]"`). For finer
 control (branch/tag `ref`, row filters, field projection, an already-loaded table) use
 `IcebergSource` from the Python API.
 
+*(main only)* Position delete files and deletion vectors are applied while reading. A snapshot
+with equality delete files is an error (exit 2): PyIceberg cannot apply them, so compact the
+table first. The table metadata is loaded once, so a commit made during the comparison is not
+seen.
+
 </details>
 
 ### PostgreSQL tables
@@ -927,9 +1025,9 @@ way, so naming one is an error (exit 2). A view that reads one is compared, but 
 tables under the view are locked, and row-level security on the server behind a foreign table is
 not seen: rows it hides are not compared. A Parquet, Iceberg or Delta
 side is not at the same point in time as the database: rows written to PostgreSQL after the
-snapshot are not seen, and nothing is re-checked. stderr and the JSON's `"engine"` field say how
-many rows were read from each database, and when the snapshot was taken. `--engine sql` reads
-every row in one such transaction.
+snapshot are not seen, and only the file side is checked for a change afterwards. stderr and
+the JSON's `"engine"` field say how many rows were read from each database, and when the
+snapshot was taken. `--engine sql` reads every row in one such transaction.
 
 **Types.** Every compared column is read as a type that holds each value exactly, and the
 [comparison rules](#comparison-rules) apply as for files:
@@ -1056,6 +1154,12 @@ lake-sift export.parquet "delta:s3://lake/sales" -k order_id
 Requires the `delta` extra (`pip install "lake-sift[delta]"`). For finer control
 (column projection, predicate filters, storage credentials, an already-loaded
 table) use `DeltaSource` from the Python API.
+
+*(main only)* A table with deletion vectors or column mapping is read through delta-rs's query
+engine, which applies them; `filters` are not supported for such a table (exit 2). A reader
+feature delta-rs cannot read, such as type widening in deltalake 1.7, is an error (exit 2).
+The version is fixed when the table is first loaded, so a commit made during the comparison is
+not seen.
 
 </details>
 

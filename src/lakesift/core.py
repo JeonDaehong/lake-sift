@@ -111,10 +111,10 @@ def _probe_schema(con, source: "Source") -> dict[str, str]:
     """Get the source's column name -> type without reading data (when possible).
 
     If the source provides `arrow_schema()`, derive DuckDB types from an empty Arrow
-    table (Iceberg/Delta: metadata only, no full scan). Otherwise read from the
-    `to_relation` relation (Parquet is lazy, so only the footer is read — cheap). Either
-    way the type strings are unified to DuckDB's representation, so left/right comparison
-    stays consistent.
+    table (Iceberg/Delta: metadata only, no full scan). Parquet gives a lazy relation, so
+    only the footer is read (`to_relation` would copy a remote file whole). Otherwise read
+    from the `to_relation` relation. Either way the type strings are unified to DuckDB's
+    representation, so left/right comparison stays consistent.
     """
     duckdb_schema = getattr(source, "duckdb_schema", None)
     if duckdb_schema is not None:  # a database: its catalog, no rows read
@@ -122,6 +122,9 @@ def _probe_schema(con, source: "Source") -> dict[str, str]:
     arrow_schema = getattr(source, "arrow_schema", None)
     if arrow_schema is not None:
         return _schema_of_arrow(con, arrow_schema())
+    lazy_relation = getattr(source, "lazy_relation", None)
+    if lazy_relation is not None:
+        return _schema_of(lazy_relation(con))
     return _schema_of(source.to_relation(con))
 
 
@@ -537,6 +540,21 @@ def _surplus_sql(
     )
 
 
+def _explainer(con, *, sides, **facts):
+    """What `DiffResult.explanations` calls: `lakesift.explain` on a cursor of its own. It
+    describes a finished comparison, so its failure is reported, not raised."""
+    from lakesift.explain import Explanations, explain
+
+    def run():
+        try:
+            return explain(con.cursor(), sides=sides, same=_same, **facts)
+        except duckdb.Error as e:
+            # the message could quote a value
+            return Explanations(status="failed", why=f"DuckDB raised {type(e).__name__}")
+
+    return run
+
+
 def _change_stats(
     con, key_join: str, compare_cols: list[str], preds: dict[str, str]
 ) -> tuple[int, int, list[tuple[str, int]]]:
@@ -597,6 +615,50 @@ def schema_diff(left: "Source", right: "Source", *, compare_types: bool = True) 
 
 
 ENGINES = ("auto", "sql", "bucket")
+
+
+def _stamp(src: "Source") -> dict:
+    """The source's version (`version_stamp()`), or why it has none to check."""
+    fn = getattr(src, "version_stamp", None)
+    if fn is None:
+        return {"kind": type(src).__name__, "checked_by": None,
+                "why": "this source gives no version to check"}
+    try:
+        return fn()
+    except Exception as e:
+        return {"kind": type(src).__name__, "checked_by": None,
+                "why": f"cannot read its version ({type(e).__name__})"}
+
+
+def _check_inputs(before: dict, sources: dict) -> dict:
+    """Compare each side's version now with the one taken before the comparison.
+
+    ``status``: "changed" when a side's version moved (the result may mix two versions; an
+    error), "unchecked" when a side could not be checked, else "unchanged". Each side says how
+    it was checked (``checked_by``) and whether it was read once or by every query."""
+    out: dict[str, Any] = {}
+    for side, src in sources.items():
+        b = before[side]
+        info = {k: v for k, v in b.items() if k != "files"}
+        files = b.get("files")
+        if b.get("checked_by") is not None and files is not None and (
+            not files or any(None in f for f in files)
+        ):
+            info.update(checked_by=None, why="cannot read the size and time of its files")
+        if info.get("checked_by") is None:
+            info["unchanged"] = None
+        else:
+            now = _stamp(src)
+            if now.get("checked_by") is None:  # not known to have changed, only not checked
+                info.update(checked_by=None, why=f"after the comparison: {now.get('why')}")
+                info["unchanged"] = None
+            else:
+                info["unchanged"] = now == b
+        out[side] = info
+    states = [out[s]["unchanged"] for s in out]
+    status = "changed" if False in states else "unchecked" if None in states else "unchanged"
+    return {"status": status, **out}
+
 
 # Above this share of differing buckets every row is compared anyway (a scattered change
 # touches nearly every bucket, and filtering by bucket then only adds work).
@@ -822,6 +884,7 @@ def diff(
     ignore_case: bool = False,
     memory_limit: str | None = DEFAULT_MEMORY_LIMIT,
     engine: str = "auto",
+    explain: bool = True,
 ) -> DiffResult:
     """Compare `left` and `right` cell by cell, keyed on `key`.
 
@@ -832,6 +895,9 @@ def diff(
     by the SQL engine alone; `result.engine` says which engine ran and why. `"auto"` (the
     default) is `"bucket"` when a side is a database (PostgreSQL, Redshift, Databricks), so the scan
     runs inside the database and only the rows of differing buckets are read, else `"sql"`.
+
+    `explain=False` leaves out `result.explanations` (`lakesift.explain`), which reads the
+    changed cells once more when first asked for. It never changes what counts as different.
 
     The returned `DiffResult` owns a live DuckDB connection. Since it streams rows/cells
     to the end, use it as `with diff(...) as result:` or call `result.close()` to close
@@ -857,7 +923,7 @@ def diff(
         return _diff(left, right, key, exclude=exclude, columns=columns,
                      allow_duplicates=allow_duplicates, tolerance=tolerance,
                      ignore_case=ignore_case, memory_limit=memory_limit, engine=engine,
-                     databases=bool(databases))
+                     databases=bool(databases), explain=explain)
     finally:
         # Every row a comparison needs is in DuckDB by now; nothing stays open in a database.
         for src in databases:
@@ -865,7 +931,7 @@ def diff(
 
 
 def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ignore_case,
-          memory_limit, engine, databases: bool) -> DiffResult:
+          memory_limit, engine, databases: bool, explain: bool) -> DiffResult:
 
     exclude_set = set(exclude or [])
     columns_filter = set(columns) if columns else None
@@ -874,6 +940,10 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
     # columns are never read. Side effect: added/removed rows then show only those columns
     # (schema-change detection is still based on the full schema).
     projection_active = columns_filter is not None or bool(exclude_set)
+
+    # Before anything is read: what each side's version is, to tell afterwards whether an
+    # input changed during the comparison (DiffResult.check_inputs).
+    stamps = {"left": _stamp(left), "right": _stamp(right)}
 
     con = connect(memory_limit)  # in-memory; on success DiffResult takes ownership.
     try:
@@ -1035,6 +1105,22 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
                 ),
             )
 
+        from lakesift.explain import Explanations, Sides
+
+        def whole(view: str, src) -> str | None:
+            """The view with every row of a side; None when a database kept some of them."""
+            if not _is_database(src):
+                return f"{view}_src" if engine == "bucket" else f"{view}_all"
+            return None if engine_info.get("rows_compared") == "differing buckets" else f"{view}_all"
+
+        explainer = _explainer(
+            con, key=key, key_join=key_join, preds=preds, ltypes=lschema, rtypes=rschema,
+            changed_by_column=changed_by_column,
+            unmatched={"left": int(n_removed), "right": int(n_added)},
+            sides=Sides(whole("l", left), whole("r", right),
+                        "right" if _is_database(left) and not _is_database(right) else "left"),
+        ) if explain else lambda: Explanations(status="off")
+
         return DiffResult(
             key=key,
             schema_changes=schema_changes,
@@ -1052,6 +1138,8 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             },
             resource=con,
             engine=engine_info,
+            input_check=lambda: _check_inputs(stamps, {"left": left, "right": right}),
+            explain=explainer,
         )
     except BaseException:
         # Failure before returning the result -> we close the connection (on success DiffResult owns it).
