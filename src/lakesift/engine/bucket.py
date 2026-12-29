@@ -4,8 +4,8 @@ Flow for one table pair:
 
 1. **T3 scan** — one query per side. Rows are spread over ``B`` buckets by a hash of the
    canonical key (no sort order, so collations and text keys do not matter). Per bucket the engine
-   gets ``count``, the integer sums of the high and low 32 bits of the first 64 bits of
-   ``md5(key fields || row fields)`` and the number of NULL keys. Both sides run concurrently.
+   gets ``count``, the exact sum of the rows' 64-bit hashes (see :class:`_SideSQL`) and the
+   number of NULL keys. Both sides run concurrently.
 2. Buckets whose checksums differ are drilled into; if more than ``full_fetch_ratio`` of the
    buckets differ, all rows are fetched instead (a scattered 1% difference touches nearly every
    bucket).
@@ -172,10 +172,11 @@ class _SideSQL:
 
     * ``portable`` (sides on different engines): md5 over the length-prefixed canonical text of
       :mod:`lakesift.engine.normalize`, identical bytes on every engine.
-    * ``native`` (both sides on the same engine): the engine's own exact text of the row
-      (Postgres ``ROW(...)::text``; shortest round-trip floats, so different doubles never print
-      the same) hashed with the engine's 64-bit hash. 2-4x cheaper; equal values printed with a
-      different scale (``1.10`` vs ``1.1``) only cost a drill-down.
+    * ``native`` (both sides on the same engine, same column types): the engine's own 64-bit
+      hash (:meth:`Dialect.native_hash`), of the typed values in DuckDB and of the row's exact
+      text in Postgres (shortest round-trip floats, so different doubles never print the same).
+      2-4x cheaper; equal values printed with a different scale (``1.10`` vs ``1.1``) only cost a
+      drill-down.
 
     A single integer key (on both sides) is bucketed by a multiplicative mix mod B — no hashing.
     """
@@ -208,10 +209,14 @@ class _SideSQL:
         # Both sides must bucket alike, so the test reads the types of both sides.
         self.int_key = (len(key_plans) == 1 and n.fits_int64(key_plans[0].left_type)
                         and n.fits_int64(key_plans[0].right_type))
-        fam = (lambda p: p.left_family) if left else (lambda p: p.right_family)
+
+        def typed(plans):
+            return [(d.quote(p.name), p.left_family, p.left_type) if left
+                    else (d.quote(p.name), p.right_family, p.right_type) for p in plans]
+
         self.key_cols = [d.quote(k) for k in key]
-        self.key_typed = [(d.quote(p.name), fam(p)) for p in key_plans]
-        self.all_typed = self.key_typed + [(d.quote(p.name), fam(p)) for p in col_plans]
+        self.key_typed = typed(key_plans)
+        self.all_typed = self.key_typed + typed(col_plans)
 
     def bucket_expr(self, buckets: int) -> str:
         """Bucket of a raw source row (same function on both sides)."""
@@ -298,6 +303,13 @@ def _plans(left: Side, right: Side, key: Sequence[str], columns: Sequence[str] |
                 raise EngineError(f"column {p.name!r}: a {dialect.name} decimal cannot be compared "
                                   "with a float exactly; cast one side first")
     return key_plans, col_plans, only_left, only_right
+
+
+# How likely it is that a bucket with a difference has equal checksums on both sides, if the row
+# hash behaves like a random function: 2^-64 that two different rows share a 64-bit hash, plus
+# 2^-64 that different hashes add up to the same exact sum. An estimate for data that is not
+# made to collide: DuckDB's hash() and Postgres' hashtextextended() are not cryptographic.
+_BUCKET_COLLISION = 2.0 ** -63
 
 
 def _both(fn, left_arg, right_arg):
@@ -559,7 +571,7 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
                         else "checked in the differing buckets only"),
         pinned={"left": left.snapshot, "right": right.snapshot},
         metrics={"left": left.metrics.to_dict(), "right": right.metrics.to_dict()},
-        collision_bound=same_buckets * 2.0 ** -64, window=(t0, t1), notes=notes,
+        collision_bound=same_buckets * _BUCKET_COLLISION, window=(t0, t1), notes=notes,
     )
 
 
@@ -568,8 +580,9 @@ class BucketScan:
     """The bucket scan alone: which buckets differ, and the SQL that puts a row in a bucket.
 
     Used by ``lakesift.diff(engine="bucket")``: rows of buckets whose checksums match are equal
-    by the rules (up to a 64-bit collision), so only the rows of the differing buckets need the
-    exact comparison. Every row of a key lands in the same bucket on both sides.
+    by the rules (up to a hash collision, see ``collision_bound``), so only the rows of the
+    differing buckets need the exact comparison. Every row of a key lands in the same bucket on
+    both sides.
     """
 
     buckets: int
@@ -586,7 +599,7 @@ class BucketScan:
 
     @property
     def collision_bound(self) -> float:
-        return (self.nonempty - len(self.differing)) * 2.0 ** -64
+        return (self.nonempty - len(self.differing)) * _BUCKET_COLLISION
 
 
 def scan_buckets(left: Side, right: Side, key: Sequence[str], *,

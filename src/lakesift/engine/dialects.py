@@ -64,9 +64,11 @@ class Dialect:
     def lo32(self, v: str) -> str:
         return f"({v} & 4294967295)"
 
-    def native_hash(self, cols: Sequence[tuple[str, str]], seed: int) -> str:  # pragma: no cover
-        """64-bit hash of the row's values in this engine's own exact text; ``cols`` are
-        ``(sql, family)`` pairs. Must give different values different input (no ambiguity)."""
+    def native_hash(self, cols: Sequence[tuple[str, str, str]], seed: int) -> str:  # pragma: no cover
+        """64-bit hash of the row's values, computed by this engine's own hash function; ``cols``
+        are ``(sql, family, rule type)`` triples. The hashes of a bucket are summed, so besides
+        giving different rows different hashes, the hash of a row must not be a sum or XOR of
+        parts that belong to single columns: two rows that swap a value could then keep the sum."""
         raise NotImplementedError
 
     def pos_inf(self) -> str:  # pragma: no cover - abstract
@@ -240,11 +242,29 @@ class DuckDBDialect(Dialect):
     def lo32(self, v: str) -> str:
         return f"CAST(({v} & 4294967295) AS BIGINT)"
 
-    def native_hash(self, cols: Sequence[tuple[str, str]], seed: int) -> str:
-        # hash() takes the typed values directly (64-bit UBIGINT); stable within one DuckDB
-        # build, and both sides of a DuckDB-to-DuckDB comparison run in the same process.
-        vals = ", ".join(c for c, _ in cols)
-        return f"hash({vals}{', ' + str(int(seed)) if seed else ''})"
+    # Types whose values hash() mixes as one 64-bit word (or as bytes). It hashes a 128-bit
+    # value as hash(low half) XOR hash(high half), so 0 and -1 (and any value with equal halves)
+    # share the hash 0; every type not named here goes through its exact text instead.
+    _HASHED_AS_IS = (rules.INT64_TYPES | rules.FLOAT_TYPES
+                     | {"BOOLEAN", "VARCHAR", "BLOB", "DATE", "TIMESTAMP", "TIMESTAMP_S",
+                        "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMP WITH TIME ZONE"})
+
+    def _hash_arg(self, col: str, type_name: str) -> str:
+        m = rules.DECIMAL_TYPE.fullmatch(type_name)
+        if type_name in self._HASHED_AS_IS or (m and int(m.group(1)) <= 18):
+            return col
+        return self.to_text(col)
+
+    def native_hash(self, cols: Sequence[tuple[str, str, str]], seed: int) -> str:
+        # hash() takes the typed values directly (64-bit UBIGINT). It may change between DuckDB
+        # versions: nothing is stored, and both sides are hashed in the same process.
+        #
+        # hash(a, b) is mix(hash(a)) XOR hash(b). Summed as is, two rows (k1, x), (k2, y) and
+        # their swap (k1, y), (k2, x) have equal sums whenever the hashes of k1 and k2 agree in
+        # the bits where those of x and y differ (measured: 7 of 10^9 swaps, against 2^-64). The
+        # outer hash() mixes the whole 64-bit word, so the sum no longer sees that structure.
+        vals = ", ".join(self._hash_arg(c, t) for c, _, t in cols)
+        return f"hash(hash({vals}{', ' + str(int(seed)) if seed else ''}))"
 
     def pos_inf(self) -> str:
         return "CAST('inf' AS DOUBLE)"
@@ -352,14 +372,17 @@ class PostgresDialect(Dialect):
     def hex64(self, hex_expr: str) -> str:
         return f"CAST(CAST(('x' || substr({hex_expr}, 1, 16)) AS bit(64)) AS BIGINT)"
 
-    def native_hash(self, cols: Sequence[tuple[str, str]], seed: int) -> str:
+    def native_hash(self, cols: Sequence[tuple[str, str, str]], seed: int) -> str:
+        # One hash over the text of the whole row, so a bucket's sum has no per-column parts.
         # Unambiguous and ~3x cheaper than ROW(...)::text: text values are quoted with escaping
         # (quote_nullable: NULL -> NULL, 'NULL' -> 'NULL' quoted), other supported types print
         # without commas and never as 'N', so 'N' marks their NULL. Floats print as shortest
         # round-trip text, so different doubles never share a text.
         parts = [f"quote_nullable({c})" if fam == n.TEXT else f"coalesce(CAST({c} AS TEXT), 'N')"
-                 for c, fam in cols]
-        return f"hashtextextended(concat_ws(',', {', '.join(parts)}), {int(seed)})"
+                 for c, fam, _ in cols]
+        # hashtextextended follows the collation of its argument: under a nondeterministic one
+        # (e.g. case-insensitive) texts that compare equal hash alike. "C" hashes the bytes.
+        return f"hashtextextended(concat_ws(',', {', '.join(parts)}) COLLATE \"C\", {int(seed)})"
 
     def pos_inf(self) -> str:
         return "'Infinity'::double precision"
@@ -377,6 +400,10 @@ class PostgresDialect(Dialect):
         if mode == n.M_EXACT and family == n.DECIMAL:
             # trim_scale (PG 13+) drops trailing zeros in one call; numeric has no negative zero.
             return f"CAST(trim_scale({col}) AS TEXT)"
+        if mode == n.M_TEXT:
+            # Texts are compared code point by code point, never by the column's collation: a
+            # nondeterministic one makes DISTINCT merge different keys and replace() fail.
+            return f"(CAST({col} AS TEXT) COLLATE \"C\")"
         return super().canon(col, family, mode, type_name)
 
     def float_e17(self, x: str) -> str:

@@ -160,6 +160,15 @@ Also changed in this release (behavior, not format):
   first, then the exact comparison of only the rows of the differing buckets. Same report,
   JSON and exit code as `--engine sql` (the default). Pairs the scan cannot fingerprint go to
   the SQL engine. The JSON has a new `"engine"` field saying which engine ran and why.
+  Fixed before any release (the option has only been on `main`): with the same column types on
+  both sides it could report *identical* (exit 0) for tables that differ, where `--engine sql`
+  reported the difference. DuckDB's `hash()` gives some 128-bit values the same hash
+  (`DECIMAL` of 19 or more digits, `HUGEINT`, `UUID`; 0 and -1, for example), and two rows of a
+  bucket that had swapped the values of the last column could keep the bucket's checksum (7 in
+  10^9 random swaps). The same defect could report distinct 128-bit keys as duplicates (exit 2).
+  Between two PostgreSQL tables, texts that a nondeterministic collation treats as equal
+  (`'a'` and `'A'`) counted as the same. If you ran `--engine bucket` from `main` on such data,
+  run it again.
 - PostgreSQL tables and views as a source: `postgres:[<service>/][<schema>.]<table>`
   (`pip install "lake-sift[postgres]"`), against Parquet, Iceberg, Delta or another
   PostgreSQL table. The connection comes from the `PG*` environment variables, the service file
