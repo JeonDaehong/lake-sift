@@ -46,7 +46,7 @@ compare) makes it a CI gate.
   </picture>
 </p>
 <p align="center"><sub>
-  Measured on one desktop PC, no network: AMD Ryzen 5 5600X 6-Core Processor (12 threads), 32 GB RAM, NVMe SSD, Windows 11, Python 3.10.11, DuckDB 1.5.6, PyArrow 25.0.1, lake-sift 0.6.1 at commit <code>677f9d6</code>, 2026-12-22. <b>1M rows</b>: two Parquet files, 5 columns, 0.1% of rows changed, median of 3 runs of the whole <code>lake-sift a.parquet b.parquet -k order_id</code> process, start-up included. <b>--preview</b>: a 5,000,000-row Iceberg table (local SQLite catalog, 10 appends), previewing the last append of 500,000 rows; bytes the process read from disk while the command ran, after imports. <b>Tests</b>: the full <code>pytest</code> suite at commit <code>7dd031f</code>, 250 passed, 0 failed. Reproduce: <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/measure_local.py"><code>measure_local.py</code></a>. Slower and memory-hungry cases are in <a href="#benchmarks">Benchmarks</a>.
+  Measured on one desktop PC, no network: AMD Ryzen 5 5600X 6-Core Processor (12 threads), 32 GB RAM, NVMe SSD, Windows 11, Python 3.10.11, DuckDB 1.5.6, PyArrow 25.0.1, lake-sift 0.6.1 at commit <code>677f9d6</code>, 2026-12-22. <b>1M rows</b>: two Parquet files, 5 columns, 0.1% of rows changed, median of 3 runs of the whole <code>lake-sift a.parquet b.parquet -k order_id</code> process, start-up included. <b>--preview</b>: a 5,000,000-row Iceberg table (local SQLite catalog, 10 appends), previewing the last append of 500,000 rows; bytes the process read from disk while the command ran, after imports. <b>Tests</b>: the full <code>pytest</code> suite as it was at commit <code>7dd031f</code> (2026-12-23), 250 passed, 0 failed; there are more tests now. Reproduce: <a href="https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/measure_local.py"><code>measure_local.py</code></a>. Slower and memory-hungry cases are in <a href="#benchmarks">Benchmarks</a>.
 </sub></p>
 
 <p align="center">
@@ -379,7 +379,10 @@ Use something else, or wait for the [Roadmap](#roadmap), when:
   no table list, automatic pairing, key guessing or "rerun only the failures" yet.
 - **The data is still changing.** Pin immutable versions (a file, an Iceberg snapshot id,
   a Delta version). A moving branch such as `@main` shows rows written in between as
-  differences; there is no re-check of in-flight rows yet.
+  differences. If the source has a column with the time of the last change,
+  [`--changed-after`](#comparing-a-copy-renamed-columns-json-cdc-rows) sets the rows changed
+  since a given time aside and lists them apart. It does not cover rows deleted from the source
+  (they show as added) and does not check any row again later.
 - **There is no usable key.** A key is required, a `NULL` key is an error, and duplicate
   keys need `--allow-duplicates` (multiset comparison, no cell-level
   pairing).
@@ -392,7 +395,7 @@ Use something else, or wait for the [Roadmap](#roadmap), when:
 > **Not available yet.** Everything below is planned work, not a feature of any released
 > version.
 
-Next (planned for 0.7):
+Next (planned for 0.8):
 
 - **More PostgreSQL types.** `numeric` without a declared precision and scale, `interval`,
   arrays, enums and, without `--json-columns`, `json`/`jsonb` are refused today (see [PostgreSQL tables](#postgresql-tables)).
