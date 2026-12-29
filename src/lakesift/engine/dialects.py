@@ -12,7 +12,7 @@ import re
 from typing import Sequence
 
 from lakesift import rules
-from lakesift._sql import exact_round_trips, exact_to_float
+from lakesift._sql import decimal_text, exact_round_trips, exact_to_float
 
 from . import normalize as n
 
@@ -160,15 +160,19 @@ class Dialect:
         """``text`` (an integer's text) times 10**zeros, appended as digits (no overflow)."""
         return f"(CASE WHEN {text} = '0' THEN '0' ELSE {text} || '{'0' * zeros}' END)"
 
+    def decimal_text(self, col: str, type_name: str = "") -> str:
+        """The plain text of a decimal, with a digit before the point."""
+        return self.to_text(col)
+
     # -- canonical text ----------------------------------------------------------------------
     def canon(self, col: str, family: str, mode: str, type_name: str = "") -> str:
         """SQL expression: canonical text of column expression ``col`` (NULL stays NULL).
 
         ``type_name`` is the rule type of ``col``; only the exact-as-float modes need it."""
         if mode == n.M_EXACT:
-            t = self.to_text(col)
             if family == n.INT:
-                return t
+                return self.to_text(col)
+            t = self.decimal_text(col, type_name)
             trimmed = f"(CASE WHEN strpos({t}, '.') > 0 THEN rtrim(rtrim({t}, '0'), '.') ELSE {t} END)"
             return f"(CASE WHEN {trimmed} = '-0' THEN '0' ELSE {trimmed} END)"
         if mode == n.M_FLOAT:
@@ -247,6 +251,18 @@ class DuckDBDialect(Dialect):
 
     def is_nan(self, x: str) -> str:
         return f"isnan({x})"
+
+    def canon(self, col: str, family: str, mode: str, type_name: str = "") -> str:
+        text = super().canon(col, family, mode, type_name)
+        if family in (n.DATE, n.TS, n.TSTZ, n.TS_NS):
+            # epoch_us() of an infinite timestamp is NULL and would read as a missing value
+            return f"(CASE WHEN isfinite({col}) THEN {text} ELSE {self.to_text(col)} END)"
+        return text
+
+    def decimal_text(self, col: str, type_name: str = "") -> str:
+        m = rules.DECIMAL_TYPE.fullmatch(type_name)
+        digits, scale = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        return decimal_text(col, digits, scale)
 
     supports_native = True
 
