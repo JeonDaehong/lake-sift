@@ -1,0 +1,34 @@
+[package]
+name = "lakesift-rust"
+version = "0.7.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Row fingerprints for lake-sift, computed from Arrow batches"
+publish = false
+
+[lib]
+name = "_rust"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Off for `cargo test`, which links a Python interpreter into the test program.
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+arrow-array = { version = "60.3", default-features = false }
+arrow-pyarrow = "60.3"  # takes the batches from Python without unsafe code of our own
+arrow-schema = { version = "60.3", default-features = false }
+md-5 = "0.11"
+pyo3 = { version = "0.29", features = ["abi3-py310"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# A panic must unwind: it is caught and becomes a Python exception (exit 2), never a result.
+panic = "unwind"
+overflow-checks = true

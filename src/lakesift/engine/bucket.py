@@ -22,6 +22,7 @@ anything undetermined → ``unknown`` (2); only a fully verified match is ``same
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import tempfile
@@ -34,7 +35,9 @@ import duckdb
 import pyarrow as pa
 
 from . import normalize as n
-from .sides import Side
+from . import rustcore
+from .rustcore import Scan
+from .sides import DuckDBSide, Side
 from .typed_hash import pair_args
 
 SAME, DIFFERENT, UNKNOWN = "same", "different", "unknown"
@@ -190,6 +193,7 @@ class _SideSQL:
                  digest: bool = False) -> None:
         d = side.dialect
         self.side, self.d, self.strategy = side, d, strategy
+        self.left, self.digest = left, digest
 
         def mode(plan: n.ColumnPlan) -> str:
             return plan.left_mode if left else plan.right_mode
@@ -204,7 +208,7 @@ class _SideSQL:
             return [d.field(canon(p, True), mode(p), digest) for p in plans]
 
         self._canon = lambda plans: [canon(p) for p in plans]
-        self._key_plans, self._col_plans = key_plans, col_plans
+        self.key_plans, self.col_plans = key_plans, col_plans
         # bucket-scan fingerprint text (exact but cheaper float form)
         self.key_text = d.concat(fields(key_plans))
         self.full_text = d.concat(fields(key_plans) + fields(col_plans))
@@ -239,11 +243,11 @@ class _SideSQL:
     # canonical text of the fetched rows (compare() only)
     @property
     def key_canon(self) -> list[str]:
-        return self._canon(self._key_plans)
+        return self._canon(self.key_plans)
 
     @property
     def col_canon(self) -> list[str]:
-        return self._canon(self._col_plans)
+        return self._canon(self.col_plans)
 
     def bucket_expr(self, buckets: int) -> str:
         """Bucket of a raw source row (same function on both sides)."""
@@ -404,19 +408,27 @@ def _key_parts(rows: int, memory: int | None) -> int:
     return min(_MAX_KEY_PARTS, math.ceil(need / (memory / 2)))
 
 
-def _scan(sql: _SideSQL, buckets: int, distinct_keys: bool,
-          key_parts: int = 1) -> tuple[dict[int, tuple[int, int, int, int]], int]:
+def _scan(sql: _SideSQL, buckets: int, distinct_keys: bool, key_parts: int = 1,
+          rows: int = 0) -> Scan:
     """Per bucket (rows, hash sum, 0, NULL keys), and the number of duplicate key rows (0 when
     not asked for)."""
+    note = None
+    if sql.strategy == "portable" and isinstance(sql.side, DuckDBSide) and sql.d.name == "duckdb":
+        module, note = rustcore.load()
+        if module is not None:
+            done = rustcore.scan(module, sql, buckets, distinct_keys, rows)
+            if isinstance(done, Scan):
+                return done
+            note = done
     split = distinct_keys and key_parts > 1
-    rows = sql.side.run(sql.scan_sql(buckets, distinct_keys and not split), scan=True)
-    out = {int(b): (int(c), int(h), int(l), int(nk or 0)) for b, c, h, l, _, nk in rows}
+    found = sql.side.run(sql.scan_sql(buckets, distinct_keys and not split), scan=True)
+    out = {int(b): (int(c), int(h), int(l), int(nk or 0)) for b, c, h, l, _, nk in found}
     if split:
         dups = sum(int(sql.side.run(sql.duplicates_sql(i, key_parts), scan=True)[0][0])
                    for i in range(key_parts))
     else:
-        dups = sum(int(r[1]) - int(r[4]) for r in rows)
-    return out, dups
+        dups = sum(int(r[1]) - int(r[4]) for r in found)
+    return Scan(out, dups, sql.d.name, note)
 
 
 def _scan_both(lsql: _SideSQL, rsql: _SideSQL, buckets: int, distinct_keys: bool, rows: int):
@@ -424,7 +436,12 @@ def _scan_both(lsql: _SideSQL, rsql: _SideSQL, buckets: int, distinct_keys: bool
     parts = 1
     if distinct_keys and "portable" not in (lsql.strategy, rsql.strategy):
         parts = _key_parts(2 * rows, lsql.side.memory_limit())
-    return _both(_scan, (lsql, buckets, distinct_keys, parts), (rsql, buckets, distinct_keys, parts))
+    with contextlib.ExitStack() as stack:
+        for s in (lsql.side, rsql.side):
+            if isinstance(s, DuckDBSide):
+                stack.enter_context(s.any_order())  # sums do not depend on the order
+        return _both(_scan, (lsql, buckets, distinct_keys, parts, rows),
+                     (rsql, buckets, distinct_keys, parts, rows))
 
 
 def _store() -> "duckdb.DuckDBPyConnection":
@@ -574,11 +591,12 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
     for s in (left, right):
         s.begin_pass()
     try:
-        (lb, ldup), (rb, rdup) = _scan_both(lsql, rsql, nb, opt.verify_key_unique, est)
+        ls, rs = _scan_both(lsql, rsql, nb, opt.verify_key_unique, est)
+        lb, rb = ls.buckets, rs.buckets
         hook("scanned")
         rows_l = sum(v[0] for v in lb.values())
         rows_r = sum(v[0] for v in rb.values())
-        for name, b, dups in (("left", lb, ldup), ("right", rb, rdup)):
+        for name, b, dups in (("left", lb, ls.duplicates), ("right", rb, rs.duplicates)):
             nulls = sum(v[3] for v in b.values())
             if nulls:
                 raise EngineError(f"{nulls} row(s) on the {name} side have a NULL key; "
@@ -695,6 +713,19 @@ class BucketScan:
     seconds: float
     counts_left: dict[int, int] = field(default_factory=dict)  # bucket -> rows
     counts_right: dict[int, int] = field(default_factory=dict)
+    # who computed the row fingerprints: "rust", "duckdb", "postgres", ...
+    fingerprint_by: dict[str, str] = field(default_factory=dict)
+    rust_note: str | None = None  # why DuckDB computed them where the Rust core would have
+
+    def report(self) -> dict[str, Any]:
+        """The scan's part of the JSON's "engine" field."""
+        out = {"buckets": self.buckets, "differing_buckets": len(self.differing),
+               "rows": {"left": self.rows_left, "right": self.rows_right},
+               "fingerprint": self.fingerprint, "fingerprint_by": self.fingerprint_by,
+               "collision_bound": self.collision_bound}
+        if self.rust_note:
+            out["rust_core"] = f"not used: {self.rust_note}"
+        return out
 
     @property
     def collision_bound(self) -> float:
@@ -730,11 +761,12 @@ def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
         for s in (left, right):
             s.begin_pass()
     try:
-        (lb, ldup), (rb, rdup) = _scan_both(lsql, rsql, nb, opt.verify_key_unique, est)
+        ls, rs = _scan_both(lsql, rsql, nb, opt.verify_key_unique, est)
     finally:
         if own_passes:
             for s in (left, right):
                 s.end_pass()
+    lb, rb = ls.buckets, rs.buckets
     differing = sorted(b for b in set(lb) | set(rb)
                        if lb.get(b, (0, 0, 0))[:3] != rb.get(b, (0, 0, 0))[:3])
     return BucketScan(
@@ -742,7 +774,8 @@ def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
         left_bucket_sql=lsql.bucket_expr(nb), right_bucket_sql=rsql.bucket_expr(nb),
         rows_left=sum(v[0] for v in lb.values()), rows_right=sum(v[0] for v in rb.values()),
         null_keys={"left": sum(v[3] for v in lb.values()), "right": sum(v[3] for v in rb.values())},
-        duplicate_keys={"left": ldup, "right": rdup},
+        duplicate_keys={"left": ls.duplicates, "right": rs.duplicates},
         fingerprint=strategy, seconds=time.time() - t0,
         counts_left={b: v[0] for b, v in lb.items()}, counts_right={b: v[0] for b, v in rb.items()},
+        fingerprint_by={"left": ls.by, "right": rs.by}, rust_note=ls.note or rs.note,
     )

@@ -210,6 +210,13 @@ Also changed in this release (behavior, not format):
   read-only transaction, Databricks at one Delta version. Row-level security, masked columns,
   views, a table replaced meanwhile, a result cut short, and a service that prints known values
   differently than documented are errors (exit 2).
+- An optional Rust core (`lakesift._rust`) computes the file side's checksums when a file is
+  compared with a database. That scan then takes 25 to 37% of the time (10M rows on 4 cores:
+  4.0 s to 1.4 s). The whole comparison gets faster only where the file side is the slower one.
+  Without the module DuckDB computes the same numbers in SQL. The JSON's `"engine"` field says who
+  computed each side (`"fingerprint_by"`) and why the Rust core was not used (`"rust_core"`).
+  `LAKESIFT_RUST=0` turns it off. Building it from source needs `LAKESIFT_BUILD_RUST=1` and a
+  Rust toolchain.
 - `--engine auto` is the new default: `bucket` when a side is a database, else `sql` (so
   commands on files run as before).
 - Parquet files with nanosecond timestamps with a time zone, given as a glob, left out files

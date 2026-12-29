@@ -37,3 +37,8 @@ capabilities.html
 # local spec/scenario notes and screenshots (not public)
 lake-sift-*.md
 *.png
+
+# Rust core (build output)
+rust/target/
+src/lakesift/_rust*.so
+src/lakesift/_rust*.pyd

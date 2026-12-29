@@ -60,5 +60,7 @@ Repository = "https://github.com/JeonDaehong/lake-sift"
 [tool.hatch.build.targets.wheel]
 packages = ["src/lakesift"]
 
+[tool.hatch.build.targets.wheel.hooks.custom]  # hatch_build.py: the optional Rust core
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

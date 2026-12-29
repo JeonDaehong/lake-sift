@@ -8,6 +8,7 @@ snapshot. Two different systems are never at the same point in time; that is wha
 
 from __future__ import annotations
 
+import contextlib
 import re
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -177,6 +178,40 @@ class DuckDBSide(Side):
         if self._cur is None:
             raise SideError("query outside a pass")
         return self._cur.execute(sql, list(params)).fetchall()
+
+    def arrow_reader(self, sql: str, batch_rows: int):
+        """The result as a pyarrow RecordBatchReader that runs the query as it is read."""
+        if self._cur is None:
+            raise SideError("query outside a pass")
+        self.metrics.queries += 1
+        self.metrics.scans += 1
+        # Past this buffer the readers of the file wait for the caller. The default (1 or 10 MB)
+        # leaves most of them waiting: 10M rows then take 5 times as long to hand over.
+        self._cur.execute("SET streaming_buffer_size = '32MB'")
+        # sql(), not execute(): DuckDB 2 would hold the whole result before the first batch
+        return self._cur.sql(sql).to_arrow_reader(batch_rows)
+
+    @contextlib.contextmanager
+    def any_order(self):
+        """Let the connection return rows in any order meanwhile (a global setting of DuckDB)."""
+        cur = self._con.cursor()
+        try:
+            name = "preserve_insertion_order"
+            before = cur.execute(f"SELECT current_setting('{name}')").fetchone()[0]
+            cur.execute(f"SET {name} = false")
+            try:
+                yield
+            finally:
+                cur.execute(f"SET {name} = {'true' if before else 'false'}")
+        finally:
+            cur.close()
+
+    def threads(self) -> int:
+        cur = self._con.cursor()
+        try:
+            return int(cur.execute("SELECT current_setting('threads')").fetchone()[0])
+        finally:
+            cur.close()
 
     def _stream(self, sql: str, batch_rows: int):
         if self._cur is None:

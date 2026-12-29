@@ -572,6 +572,14 @@ pip install -e ".[dev]"
 Requires Python 3.10+. The Iceberg, Delta, PostgreSQL, Redshift, Databricks and SQL-prediction sources are optional
 extras — Parquet diffing needs no extra dependencies.
 
+An install from source is pure Python. To add the optional
+[Rust core](#rust-core-main-only), which computes the file side of a comparison with a database, build with
+`LAKESIFT_BUILD_RUST=1` set and a Rust toolchain installed:
+
+```bash
+LAKESIFT_BUILD_RUST=1 pip install -e ".[dev]"
+```
+
 ## Usage
 
 ### Command line
@@ -610,6 +618,30 @@ and why (`used`, `requested`, `reason`, and for the bucket engine the bucket cou
 stderr prints the same in one line. The default, `--engine auto` *(main only)*, is `bucket`
 when a side is a database ([PostgreSQL](#postgresql-tables),
 [Redshift and Databricks](#redshift-and-databricks-tables)) and `sql` otherwise.
+
+<a id="rust-core-main-only"></a>
+Rust core *(main only)*. Against a database, both sides must compute the same checksum, the md5
+of each row's text. When the module `lakesift._rust` is installed, it computes this for the
+file side: DuckDB reads the rows and passes them on as Arrow batches. Without the module DuckDB
+does all of it in SQL and the answer is the same, only later (tests compare the two number by
+number). The JSON's `"engine"` field says who computed each side (`"fingerprint_by"`:
+`"rust"`, `"duckdb"`, `"postgres"`, ...) and, if the Rust core was not used where it could have
+been, why (`"rust_core"`); stderr has the same. `LAKESIFT_RUST=0` turns it off. An error inside
+it ends the run with exit 2; there is no silent second attempt. Two files are not compared with it.
+
+The file side's checksum scan alone, at a 2 GB memory limit:
+
+| Parquet file | Cores | DuckDB SQL | Rust core |
+|---|---|---|---|
+| 10M rows, 6 columns | 2 | 7.8 s | 2.9 s |
+| | 4 | 4.0 s | 1.4 s |
+| 5M rows, 24 columns | 2 | 15.7 s | 3.9 s |
+| | 4 | 8.0 s | 2.0 s |
+
+The whole comparison ends when the slower side does, and that is usually the database. The same
+10M rows against a PostgreSQL 16 table with default settings on the same machine took 28.4 s
+with the Rust core and 29.0 s without it. (`c6id.4xlarge`, Ubuntu 24.04, DuckDB 2.0.1, generated
+data, 2026-12-29; median of 2 or 3 runs.)
 
 Inputs that change during the comparison *(main only)*. A local Parquet file is read by every
 query of the comparison, so a write in between could mix two versions of it (and with
@@ -1543,7 +1575,9 @@ lake-sift/
 │   ├── sources/         # input adapters (parquet, iceberg, delta, sql schema prediction)
 │   ├── render/          # human (color) and json renderers
 │   ├── web/             # optional web UI (FastAPI) — run-history dashboard
+│   ├── engine/          # bucket scan: checksums per side, in SQL or by the Rust core
 │   └── cli.py           # typer CLI
+├── rust/                # Rust core (optional): row fingerprints from Arrow batches
 ├── tests/
 ├── bench/               # reproducible benchmark scripts and raw results
 └── docs/
