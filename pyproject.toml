@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
-authors = [{ name = "JeonDaehong", email = "daehong770@gmail.com" }]
+authors = [{ name = "JeonDaehong" }]
 keywords = ["diff", "parquet", "iceberg", "delta", "duckdb", "data", "lakehouse"]
 classifiers = [
     "Development Status :: 3 - Alpha",
