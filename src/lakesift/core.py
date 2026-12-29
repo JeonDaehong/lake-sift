@@ -111,10 +111,10 @@ def _probe_schema(con, source: "Source") -> dict[str, str]:
     """Get the source's column name -> type without reading data (when possible).
 
     If the source provides `arrow_schema()`, derive DuckDB types from an empty Arrow
-    table (Iceberg/Delta: metadata only, no full scan). Otherwise read from the
-    `to_relation` relation (Parquet is lazy, so only the footer is read — cheap). Either
-    way the type strings are unified to DuckDB's representation, so left/right comparison
-    stays consistent.
+    table (Iceberg/Delta: metadata only, no full scan). Parquet gives a lazy relation, so
+    only the footer is read (`to_relation` would copy a remote file whole). Otherwise read
+    from the `to_relation` relation. Either way the type strings are unified to DuckDB's
+    representation, so left/right comparison stays consistent.
     """
     duckdb_schema = getattr(source, "duckdb_schema", None)
     if duckdb_schema is not None:  # a database: its catalog, no rows read
@@ -122,6 +122,9 @@ def _probe_schema(con, source: "Source") -> dict[str, str]:
     arrow_schema = getattr(source, "arrow_schema", None)
     if arrow_schema is not None:
         return _schema_of_arrow(con, arrow_schema())
+    lazy_relation = getattr(source, "lazy_relation", None)
+    if lazy_relation is not None:
+        return _schema_of(lazy_relation(con))
     return _schema_of(source.to_relation(con))
 
 
@@ -598,6 +601,50 @@ def schema_diff(left: "Source", right: "Source", *, compare_types: bool = True) 
 
 ENGINES = ("auto", "sql", "bucket")
 
+
+def _stamp(src: "Source") -> dict:
+    """The source's version (`version_stamp()`), or why it has none to check."""
+    fn = getattr(src, "version_stamp", None)
+    if fn is None:
+        return {"kind": type(src).__name__, "checked_by": None,
+                "why": "this source gives no version to check"}
+    try:
+        return fn()
+    except Exception as e:
+        return {"kind": type(src).__name__, "checked_by": None,
+                "why": f"cannot read its version ({type(e).__name__})"}
+
+
+def _check_inputs(before: dict, sources: dict) -> dict:
+    """Compare each side's version now with the one taken before the comparison.
+
+    ``status``: "changed" when a side's version moved (the result may mix two versions; an
+    error), "unchecked" when a side could not be checked, else "unchanged". Each side says how
+    it was checked (``checked_by``) and whether it was read once or by every query."""
+    out: dict[str, Any] = {}
+    for side, src in sources.items():
+        b = before[side]
+        info = {k: v for k, v in b.items() if k != "files"}
+        files = b.get("files")
+        if b.get("checked_by") is not None and files is not None and (
+            not files or any(None in f for f in files)
+        ):
+            info.update(checked_by=None, why="cannot read the size and time of its files")
+        if info.get("checked_by") is None:
+            info["unchanged"] = None
+        else:
+            now = _stamp(src)
+            if now.get("checked_by") is None:  # not known to have changed, only not checked
+                info.update(checked_by=None, why=f"after the comparison: {now.get('why')}")
+                info["unchanged"] = None
+            else:
+                info["unchanged"] = now == b
+        out[side] = info
+    states = [out[s]["unchanged"] for s in out]
+    status = "changed" if False in states else "unchecked" if None in states else "unchanged"
+    return {"status": status, **out}
+
+
 # Above this share of differing buckets every row is compared anyway (a scattered change
 # touches nearly every bucket, and filtering by bucket then only adds work).
 _BUCKET_ALL_RATIO = 0.3
@@ -865,6 +912,10 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
     # (schema-change detection is still based on the full schema).
     projection_active = columns_filter is not None or bool(exclude_set)
 
+    # Before anything is read: what each side's version is, to tell afterwards whether an
+    # input changed during the comparison (DiffResult.check_inputs).
+    stamps = {"left": _stamp(left), "right": _stamp(right)}
+
     con = connect(memory_limit)  # in-memory; on success DiffResult takes ownership.
     try:
         if projection_active or databases:
@@ -1042,6 +1093,7 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             },
             resource=con,
             engine=engine_info,
+            input_check=lambda: _check_inputs(stamps, {"left": left, "right": right}),
         )
     except BaseException:
         # Failure before returning the result -> we close the connection (on success DiffResult owns it).

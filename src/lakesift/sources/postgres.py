@@ -252,6 +252,13 @@ class PostgresSource:
                 and self._side is not None
                 and self.side().server_identity() == other.side().server_identity())
 
+    def version_stamp(self) -> dict:
+        """What pins the rows this source reads: the one snapshot of its transaction (the scan
+        and the read share it). A write made meanwhile is not seen, so there is no version to
+        compare afterwards."""
+        return {"kind": "postgres", "read": "in one transaction",
+                "checked_by": "one REPEATABLE READ snapshot"}
+
     # -- schema --------------------------------------------------------------------------
     def _catalog(self) -> list[tuple[str, str]]:
         from lakesift.engine.sides import SideError

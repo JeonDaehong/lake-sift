@@ -187,6 +187,7 @@ class DiffResult:
         counts: dict[str, int] | None = None,
         resource: Any = None,
         engine: dict[str, Any] | None = None,
+        input_check: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.key = list(key)
         self.schema_changes: list[SchemaChange] = list(schema_changes or [])
@@ -200,6 +201,14 @@ class DiffResult:
         self._resource = resource  # owned DuckDB connection (responsible for closing it)
         # Which engine ran ("used"), which was asked for, and why they differ ("reason").
         self.engine: dict[str, Any] = dict(engine or {"requested": "sql", "used": "sql", "reason": None})
+        self._input_check = input_check
+
+    def check_inputs(self) -> dict[str, Any] | None:
+        """Whether an input changed while it was compared: ``{"status": "unchanged" |
+        "changed" | "unchecked", "left": {...}, "right": {...}}``, or None when this result read
+        no data. Call it after reading the result; "changed" means the result may mix two
+        versions of an input and must not be trusted."""
+        return self._input_check() if self._input_check is not None else None
 
     # --- lazy accessors (fresh on every access) ---
     @property
@@ -260,7 +269,7 @@ class DiffResult:
 
         row = self._row_obj(show_values)
         cell = _cell_obj if show_values else _masked_cell_obj
-        return {
+        out = {
             "key": self.key,
             "values": values_label(show_values),
             "engine": self.engine,
@@ -271,11 +280,14 @@ class DiffResult:
             "removed": [row(r) for r in self.removed],
             "changed_cells": [cell(c) for c in self.changed_cells],
         }
+        # Last, after every row was read: did an input change meanwhile?
+        out["inputs"] = self.check_inputs()
+        return out
 
     def to_json(self, *, indent: int | None = 2, show_values: bool = False) -> str:
         return json_dumps(self.to_dict(show_values=show_values), indent=indent)
 
-    def write_json(self, stream, *, show_values: bool = False) -> None:
+    def write_json(self, stream, *, show_values: bool = False) -> dict[str, Any] | None:
         """Stream the JSON output one row/cell at a time (no full materialization).
 
         Compact (no-whitespace) format — meant for pipes/redirection rather than
@@ -312,7 +324,12 @@ class DiffResult:
         array(self.removed, row)
         stream.write(',"changed_cells":')
         array(self.changed_cells, cell)
+        # Written last, after every row was streamed: did an input change meanwhile? A reader
+        # of the JSON alone must be able to tell (status "changed" also makes the CLI exit 2).
+        inputs = self.check_inputs()
+        stream.write(',"inputs":' + dump(inputs))
         stream.write("}")
+        return inputs
 
     # --- resource lifetime ---
     def close(self) -> None:

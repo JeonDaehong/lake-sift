@@ -86,6 +86,8 @@ Also changed in this release (behavior, not format):
 
 ### Fixed (no change in output format)
 
+- An Iceberg snapshot with equality delete files is an error (exit 2) that says so, instead of
+  PyIceberg's raw message. PyIceberg cannot apply them, so its rows cannot be read exactly.
 - A `DECIMAL` compared with a `FLOAT` or `DOUBLE` went through DuckDB's casts between them,
   which are not exact: `DECIMAL(20,18)` `0.100000000000000000` equalled the double `0.1` (whose
   value is `0.1000000000000000055…`), also under `--tolerance`, and with DuckDB 1.x
@@ -162,8 +164,24 @@ Also changed in this release (behavior, not format):
   are refused by name (exit 2) unless excluded.
 - `--engine auto` is the new default: `bucket` when a side is a database, else `sql` (so
   commands on files run as before).
-- A local Parquet input whose size or modification time changes during the run is an error
-  (exit 2), with either engine.
+- Parquet files with nanosecond timestamps with a time zone, given as a glob, left out files
+  whose name starts with a dot, so their rows were missing from the comparison without a
+  message. Every file DuckDB reads for the path is now read, and a directory works too.
+- Inputs are checked for changes made during the comparison, by `diff()` as well as the CLI.
+  `DiffResult.check_inputs()` returns `unchanged`, `changed` or `unchecked` per side, and
+  `--json` ends with an `"inputs"` field that says the same, so a reader of the JSON alone can
+  tell. A local Parquet file is checked by size and modification time, a remote one (`s3://`,
+  `https://`, ...) by size and last-modified time, to the second; an Iceberg or Delta source
+  keeps the snapshot or version it loaded first, and PostgreSQL is read in one snapshot. The
+  CLI exits 2 on `changed`, also after the JSON is written, and names on stderr an input it
+  could not check. `diff()` does not raise: call `check_inputs()` after reading the result.
+- Iceberg and Delta tables are read batch by batch into DuckDB, which spills to disk past
+  `--memory-limit`, instead of whole into Arrow memory. Iceberg data files are read one at a
+  time, each with its delete files applied. Each source is read once, so one snapshot or
+  version is used from start to end. A remote Parquet input is also read once.
+- Delta tables with deletion vectors or column mapping are read through delta-rs's query
+  engine, which applies them. Before, deltalake refused to read them this way (seen with
+  deltalake 1.7 on tables written by Spark). Type widening is still refused (exit 2).
 - A changed `DATE` or `TIMESTAMP` before 1582-10-15 whose values are apart by exactly the
   Julian/Gregorian gap of that date carries a note, `possible Julian/Gregorian calendar shift`
   (`CellChange.note`, `"note"` in `--json`). It is still reported as changed.
