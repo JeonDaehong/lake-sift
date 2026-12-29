@@ -423,6 +423,54 @@ def test_a_key_of_several_columns(tmp_path):
     assert [(i["kind"], i["side"], i["fits"], i["of"]) for i in items] == [("case", "left", 4, 5), ("case", "right", 4, 4)]
 
 
+def test_decimals_of_floats_printed_with_an_exponent(tmp_path):
+    """DuckDB prints a double below 0.0001 or from 10^15 or so on as `3.21e-05`."""
+    left = "SELECT i AS id, CAST('1.2' || (i + 10) || 'e-05' AS DOUBLE) AS x FROM range(50) t(i)"
+    right = f"SELECT id, trunc(x * 1e6) / 1e6 AS x FROM ({left})"
+    i = _one(_items(tmp_path, left, right), ex.FEWER_DECIMALS)
+    assert (i["side"], i["fits"], i["of"], i["decimals"], i["cut"], i["rounded"]) == ("right", 50, 50, 6, 50, 41), i
+    left = "SELECT i AS id, 1e17 + i * 1000 AS x FROM range(9) t(i)"
+    assert _items(tmp_path, left, f"SELECT id, x + 64 AS x FROM ({left})") == []
+
+
+def test_decimals_against_a_float_far_from_its_printed_digits(tmp_path):
+    """The FLOAT 123456792 prints as 123456790.0, and the printed digits are what is compared."""
+    left = "SELECT i AS id, CAST(123456790.4 AS DECIMAL(18,4)) AS x FROM range(5) t(i)"
+    i = _one(_items(tmp_path, left, "SELECT i AS id, CAST(123456792 AS FLOAT) AS x FROM range(5) t(i)"), ex.FEWER_DECIMALS)
+    assert (i["side"], i["fits"], i["of"], i["decimals"]) == ("right", 5, 5, 0)
+
+
+def test_whole_numbers_have_no_decimals_to_lose(tmp_path):
+    for lt, rt in (("BIGINT", "BIGINT"), ("INTEGER", "DECIMAL(9,0)")):
+        left, right = (f"SELECT i AS id, CAST(i * 10 + {k} AS {t}) AS x FROM range(9) t(i)" for k, t in ((0, lt), (1, rt)))
+        assert _items(tmp_path, left, right) == []
+
+
+@pytest.mark.parametrize("left, right, want", [
+    ("'k' || i", "'k' || i || ' '", {ex.TRAILING_SPACE: 8}),
+    ("'k' || i", "'K' || i", {ex.CASE: 8}),
+    ("'k' || i", "'K' || i || chr(9)", {ex.CASE_AND_TRAILING_SPACE: 8}),
+    ("'K' || i", "CASE i % 3 WHEN 0 THEN 'K' || i || ' ' WHEN 1 THEN 'k' || i ELSE 'k' || i || ' ' END",
+     {ex.TRAILING_SPACE: 3, ex.CASE: 3, ex.CASE_AND_TRAILING_SPACE: 2}),
+    ("'k' || i", "'x' || i", {}),
+])
+def test_unmatched_keys_that_differ_in_padding_case_or_both(tmp_path, left, right, want):
+    """Whether any key has upper case or padding decides which of the joins run."""
+    lp, rp = (f"SELECT {k} AS id, i AS v FROM range(8) t(i)" for k in (left, right))
+    for engine in ("sql", "bucket"):
+        items = _items(tmp_path, lp, rp, engine=engine)
+        for side in ("left", "right"):
+            assert {i["kind"]: i["fits"] for i in items if i["side"] == side} == want
+        assert all(i["of"] == 8 for i in items)
+
+
+def test_repeated_keys_are_no_collision(tmp_path):
+    left = "SELECT 'K' || i % 3 AS id, i AS v FROM range(9) t(i)"
+    right = "SELECT 'z' AS id, 0 AS v UNION ALL SELECT 'Z', 1"
+    items = _items(tmp_path, left, right, "--allow-duplicates")
+    assert [(i["kind"], i["side"], i["fits"], i["of"]) for i in items] == [(ex.KEY_COLLISION, "right", 2, 2)]
+
+
 # --- what an explanation must not do ----------------------------------------------------------
 
 

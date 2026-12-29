@@ -175,6 +175,8 @@ Also changed in this release (behavior, not format):
   string, and keys that differ only in case or trailing whitespace. Each says how many of how
   many cells or keys fit. They still count as differences: no count and no exit code changes.
   Values stay hidden. `--no-explain` and `diff(explain=False)` leave them out.
+  Fixed before any release: with millions of changed numbers they took far longer than the
+  comparison (10M rows, `DECIMAL` against `DOUBLE`, 9.8M changed, DuckDB 1.5.6: 88 s, now 0.6 s).
 - `--engine bucket` (CLI) and `diff(engine="bucket")`: a bucket checksum scan of both sides
   first, then the exact comparison of only the rows of the differing buckets. Same report,
   JSON and exit code as `--engine sql` (the default). Pairs the scan cannot fingerprint go to
