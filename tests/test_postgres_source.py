@@ -845,3 +845,22 @@ def test_postgres_against_a_streamed_delta_table(pg, tmp_path):
     assert [(c["key"]["id"], c["old"], c["new"]) for c in j["changed_cells"]] == [(7, 14, 0)]
     assert j["summary"]["added"] == j["summary"]["removed"] == 0
     assert j["inputs"]["status"] == "unchanged"
+
+
+def test_a_changed_row_with_a_nan_key_is_found(pg, tmp_path):
+    """pyarrow leaves NaN out of the file's statistics, by which DuckDB 2.0 skips row groups."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pg.execute("DROP TABLE IF EXISTS nan_key")
+    pg.execute("CREATE TABLE nan_key (k double precision, v bigint)")
+    pg.execute("INSERT INTO nan_key SELECT i, 1 FROM generate_series(0, 19999) i")
+    pg.execute("INSERT INTO nan_key VALUES ('NaN', 2), (-5, 1)")
+    pq.write_table(pa.table({"k": [NAN, -5.0], "v": [1, 1]}), tmp_path / "a.parquet")
+    pq.write_table(pa.table({"k": [float(i) for i in range(20000)], "v": [1] * 20000}), tmp_path / "b.parquet")
+    for engine in ("bucket", "sql"):
+        code, out, err = _run([str(tmp_path / "*.parquet"), "postgres:public.nan_key", "-k", "k",
+                               "--engine", engine, "--json"])
+        assert code == 1, err
+        s = json.loads(out)["summary"]
+        assert (s["changed"], s["added"], s["removed"]) == (1, 0, 0)

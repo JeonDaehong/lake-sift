@@ -89,6 +89,11 @@ Also changed in this release (behavior, not format):
 
 ### Fixed (no change in output format)
 
+- With DuckDB 2.0, a changed row whose key is `NaN` could be missed in Parquet files, and
+  `--engine bucket` could then report tables that differ as *identical* (exit 0). So could the
+  default engine with `--allow-duplicates` and a key of several columns; without them it could
+  count too few changed rows. Many writers (pyarrow, polars) leave `NaN` out of the minimum and
+  maximum a Parquet file records, and DuckDB 2.0 skips rows by those numbers. DuckDB 1.5 does not.
 - With DuckDB 1.5, Parquet files were loaded whole before the comparison and memory went far past
   `--memory-limit`. Now each query reads the files, as with DuckDB 2.0. Two files of 20M rows under
   the 2 GB limit, DuckDB 1.5.6: 9.9 GB peak and 22 s before, 3.0 GB and 5.5 s now. With DuckDB 1.5

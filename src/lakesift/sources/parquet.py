@@ -117,8 +117,11 @@ class ParquetSource:
     def _scan(self) -> str:
         """The files as a FROM item. The path is written into the SQL, since DuckDB 1.5 runs a
         `from_query` with bound parameters at once and keeps every row in memory. In a DuckDB
-        string only the single quote is special."""
-        return f"read_parquet('{_esc(self.path)}')"
+        string only the single quote is special.
+
+        can_have_nan: many writers leave NaN out of a column's min and max, and DuckDB 2.0 skips
+        row groups by them, so a join on a float key missed the rows whose key is NaN."""
+        return f"read_parquet('{_esc(self.path)}', can_have_nan=true)"
 
     def _select(self, columns: Sequence[str] | None) -> str:
         select = "*" if columns is None else ", ".join(_q(c) for c in columns)
