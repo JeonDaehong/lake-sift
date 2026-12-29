@@ -159,6 +159,10 @@ class EngineResult:
 # ---------------------------------------------------------------------------------------------
 
 
+# Kinds of key column whose values are different by the comparison rules whenever a PostgreSQL
+# index calls them different.
+_INDEXED_AS_COMPARED = frozenset({n.INT, n.DECIMAL, n.BOOL, n.TEXT, n.DATE, n.TS, n.TSTZ, n.UUID,
+                                  n.BLOB})
 _P = 2147483647  # 2^31 - 1, prime
 _MULT = 1103515245
 
@@ -264,30 +268,69 @@ class _SideSQL:
             return f"({self.d.row_hash(self.key_args, 1)} % {b})"
         return f"({self.d.hex32('md5(' + self.key_text + ')', 1)} % {b})"
 
-    def scan_sql(self, buckets: int, distinct_keys: bool) -> str:
+    def scan_sql(self, buckets: int, distinct_keys: bool, only_oid: int | None = None) -> str:
+        """``only_oid``: count, in place of the distinct keys, the rows that come from the
+        PostgreSQL table with this oid."""
         d, src = self.d, self.side.source_sql()
         nk = f"CASE WHEN {self.null_key} THEN 1 ELSE 0 END"
+        dk = "count(DISTINCT __kt)" if distinct_keys else "count(*)"
+        if only_oid is not None:
+            dk = f"count(*) FILTER (WHERE __kt = {int(only_oid)})"
         if self.strategy in ("native", "typed"):
             # One reference to the hash and no optimization fence, so the engine can run this as
             # a parallel aggregate. sum() of 64-bit values is exact (numeric / HUGEINT).
+            kt = self._key_id() if only_oid is None else "tableoid"
             l1 = (f"SELECT {self.bucket_expr(buckets)} AS __b, "
                   f"{self._row_hash()} AS __h, "
-                  f"{self._key_id()} AS __kt, {nk} AS __nk FROM {src}")
-            dk = "count(DISTINCT __kt)" if distinct_keys else "count(*)"
+                  f"{kt} AS __kt, {nk} AS __nk FROM {src}")
             return (f"SELECT __b, count(*), sum(__h), 0, {dk}, sum(__nk) FROM ({l1}) l1 GROUP BY __b")
         # Portable: md5 of the canonical text, first 64 bits as a signed integer. Every canonical
         # value appears once in the row text and there is no fence, so Postgres can run the scan
         # as a parallel aggregate (an OFFSET 0 fence kept the projection in the leader).
+        kt = self.key_text if only_oid is None else "tableoid"
         l0 = (f"SELECT {self.bucket_expr(buckets)} AS __b, md5({self.full_text}) "
-              f"AS __rh, {self.key_text} AS __kt, {nk} AS __nk FROM {src}")
+              f"AS __rh, {kt} AS __kt, {nk} AS __nk FROM {src}")
         l1 = f"SELECT __b, {d.hex64('__rh')} AS __h, __kt, __nk FROM ({l0}) l0"
-        dk = "count(DISTINCT __kt)" if distinct_keys else "count(*)"
         return f"SELECT __b, count(*), sum(__h), 0, {dk}, sum(__nk) FROM ({l1}) l1 GROUP BY __b"
 
     def duplicates_sql(self, part: int, parts: int) -> str:
-        """Rows beyond the first of their key, among the keys of one of ``parts`` parts."""
+        """Rows beyond the first of their key, among the keys of one of ``parts`` parts. Keys are
+        told apart by a 64-bit hash, so two different ones can count as one."""
         return (f"SELECT count(*) - count(DISTINCT __kt) FROM (SELECT {self._key_id()} AS __kt "
                 f"FROM {self.side.source_sql()}) k WHERE __kt % {int(parts)} = {int(part)}")
+
+    def key_hash_sql(self) -> str:
+        """On PostgreSQL, rows beyond the first of their key's 64-bit hash: zero means no
+        duplicates for certain (equal keys have equal hashes), anything else has to be counted
+        by :meth:`exact_duplicates_sql`. Sorting the hashes is much cheaper than sorting text."""
+        return ("SELECT count(*) - count(DISTINCT __k) FROM (SELECT "
+                f'hashtextextended(({self.key_text}) COLLATE "C", 0) AS __k '
+                f"FROM {self.side.source_sql()}) k")
+
+    def exact_duplicates_sql(self, part: int = 0, parts: int = 1) -> str:
+        """The same number from the keys themselves."""
+        src = self.side.source_sql()
+        if self.d.name == "duckdb":
+            keys = self.key_text if self.strategy == "portable" else ", ".join(self.key_cols)
+            some = f" WHERE hash({keys}) % {int(parts)} = {int(part)}" if parts > 1 else ""
+            return (f"SELECT coalesce(sum(n - 1), 0) FROM (SELECT count(*) AS n FROM {src}{some} "
+                    f"GROUP BY {keys}) k")
+        # PostgreSQL. All NULL integers are one key, as in the text of the key.
+        key = (f"CAST({self.key_cols[0]} AS bigint)" if self.int_key
+               else f'({self.key_text}) COLLATE "C"')
+        return ("SELECT count(*) - count(DISTINCT __k) - "
+                "(CASE WHEN count(*) > count(__k) THEN 1 ELSE 0 END) "
+                f"FROM (SELECT {key} AS __k FROM {src}) k")
+
+    def unique_index(self) -> tuple[str, int] | None:
+        """A unique index that makes the duplicate-key check needless (:meth:`Side.unique_index`),
+        looked for only when every key column is compared as it is: a key that is converted first
+        (a bigint compared with a double) can be equal where the column is not."""
+        plans = [(p.left_family, p.left_mode) if self.left else (p.right_family, p.right_mode)
+                 for p in self.key_plans]
+        if any(fam not in _INDEXED_AS_COMPARED or mode != n.own_mode(fam) for fam, mode in plans):
+            return None
+        return self.side.unique_index([p.name for p in self.key_plans])
 
     def fetch_sql(self, buckets: int, which: Sequence[int] | None) -> str:
         """Canonical rows of the selected buckets; the bucket filter runs before canonicalizing."""
@@ -418,17 +461,40 @@ def _scan(sql: _SideSQL, buckets: int, distinct_keys: bool, key_parts: int = 1,
         if module is not None:
             done = rustcore.scan(module, sql, buckets, distinct_keys, rows)
             if isinstance(done, Scan):
+                if done.duplicates and not sql.int_key:
+                    done.duplicates = _confirmed(sql, rustcore.key_parts(sql.side, rows))
                 return done
             note = done
+    apart = distinct_keys and sql.side.separate_key_check
+    index = sql.unique_index() if apart else None
     split = distinct_keys and key_parts > 1
-    found = sql.side.run(sql.scan_sql(buckets, distinct_keys and not split), scan=True)
+    found = sql.side.run(sql.scan_sql(buckets, distinct_keys and not split and not apart,
+                                      index and index[1]), scan=True)
     out = {int(b): (int(c), int(h), int(l), int(nk or 0)) for b, c, h, l, _, nk in found}
-    if split:
+    if index and any(int(r[1]) != int(r[4]) for r in found):
+        index = None  # rows from elsewhere: a child table that was attached after the snapshot
+    if index:
+        return Scan(out, 0, sql.d.name, note, unique_index=index[0])
+    if apart:
+        dups = 1 if sql.int_key else sql.side.count_duplicates(sql.key_hash_sql())
+        if dups:
+            dups = sql.side.count_duplicates(sql.exact_duplicates_sql())
+    elif split:
         dups = sum(int(sql.side.run(sql.duplicates_sql(i, key_parts), scan=True)[0][0])
                    for i in range(key_parts))
     else:
         dups = sum(int(r[1]) - int(r[4]) for r in found)
+    if dups and not apart and sql.strategy != "portable":
+        dups = _confirmed(sql, key_parts)
     return Scan(out, dups, sql.d.name, note)
+
+
+def _confirmed(sql: _SideSQL, parts: int) -> int:
+    """The number of duplicate key rows, counted again by the keys themselves. The check before
+    it used 64 bits per key: among 10^8 different keys two share them in about 1 of 3,700 runs,
+    and that must not end as "has duplicate keys"."""
+    parts = 1 if parts == 1 else min(_MAX_KEY_PARTS, 4 * parts)  # keys take more room than hashes
+    return sum(sql.side.count_duplicates(sql.exact_duplicates_sql(i, parts)) for i in range(parts))
 
 
 def _scan_both(lsql: _SideSQL, rsql: _SideSQL, buckets: int, distinct_keys: bool, rows: int):
@@ -682,7 +748,10 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
         differing_buckets=len(differing), fetch_mode=fetch_mode, diffs=confirmed,
         transient=transient, undetermined=undetermined, rechecks=rechecks,
         fingerprint=strategy,
-        key_uniqueness=("verified on all rows" if opt.verify_key_unique
+        key_uniqueness=("; ".join(f"{s}: {k}" for s, k in (("left", ls.key_check),
+                                                           ("right", rs.key_check)))
+                        if ls.unique_index or rs.unique_index
+                        else "verified on all rows" if opt.verify_key_unique
                         else "checked in the differing buckets only"),
         pinned={"left": left.snapshot, "right": right.snapshot},
         metrics={"left": left.metrics.to_dict(), "right": right.metrics.to_dict()},
@@ -713,6 +782,8 @@ class BucketScan:
     seconds: float
     counts_left: dict[int, int] = field(default_factory=dict)  # bucket -> rows
     counts_right: dict[int, int] = field(default_factory=dict)
+    # side -> how its duplicate-key check was done, when it was asked for
+    key_check: dict[str, str] = field(default_factory=dict)
     # who computed the row fingerprints: "rust", "duckdb", "postgres", ...
     fingerprint_by: dict[str, str] = field(default_factory=dict)
     rust_note: str | None = None  # why DuckDB computed them where the Rust core would have
@@ -723,6 +794,8 @@ class BucketScan:
                "rows": {"left": self.rows_left, "right": self.rows_right},
                "fingerprint": self.fingerprint, "fingerprint_by": self.fingerprint_by,
                "collision_bound": self.collision_bound}
+        if self.key_check:
+            out["duplicate_key_check"] = self.key_check
         if self.rust_note:
             out["rust_core"] = f"not used: {self.rust_note}"
         return out
@@ -778,4 +851,5 @@ def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
         fingerprint=strategy, seconds=time.time() - t0,
         counts_left={b: v[0] for b, v in lb.items()}, counts_right={b: v[0] for b, v in rb.items()},
         fingerprint_by={"left": ls.by, "right": rs.by}, rust_note=ls.note or rs.note,
+        key_check={"left": ls.key_check, "right": rs.key_check} if opt.verify_key_unique else {},
     )

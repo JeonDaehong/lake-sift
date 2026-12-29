@@ -182,6 +182,8 @@ class FakeConnection:
             return [self.settings]
         if "transaction_isolation" in sql:
             return [("repeatable read", "on", "2026-01-01 00:00:00+00")]
+        if "count(DISTINCT __k)" in sql:  # the duplicate-key check
+            return [(0,)]
         return []
 
     def close(self):

@@ -44,6 +44,14 @@ class Scan:
     duplicates: int
     by: str  # who computed the fingerprints: "rust", or the dialect's name
     note: str | None = None  # why not Rust, where it could have been
+    unique_index: str | None = None  # the index that made the duplicate-key check needless
+
+    @property
+    def key_check(self) -> str:
+        """How duplicate keys were looked for, for the report."""
+        if self.unique_index is None:
+            return "every row"
+        return f"not needed: unique index {self.unique_index}"
 
 
 def load():
@@ -92,13 +100,17 @@ _COUNTS = {n.M_DATE: "count", n.M_TS_US: "count", n.M_TS_NS: "count", n.M_US_AS_
            n.M_DATE_US: "count_e6", n.M_DATE_NS: "count_e9"}
 
 
+def key_parts(side, rows: int) -> int:
+    from .bucket import _key_parts
+
+    return _key_parts(rows, side.memory_limit())
+
+
 def scan(module, sql: "_SideSQL", buckets: int, distinct_keys: bool, rows: int) -> Scan | str:
     """The portable bucket scan of ``sql.side``, a DuckDB side. ``rows``: its estimated row
     count, 0 if unknown. A string says why the module cannot do it (nothing has been read then).
 
     Raises RustCoreError when it fails on the way."""
-    from .bucket import _key_parts
-
     side, d = sql.side, sql.d
     cols = [_column(d, p, sql.left) for p in (*sql.key_plans, *sql.col_plans)]
     memory = side.memory_limit()
@@ -120,7 +132,7 @@ def scan(module, sql: "_SideSQL", buckets: int, distinct_keys: bool, rows: int) 
         with contextlib.suppress(Exception):  # an unread rest would block the connection
             reader.close()
     if split:
-        parts = _key_parts(rows, memory)
+        parts = key_parts(side, rows)
         dups = sum(int(side.run(sql.duplicates_sql(i, parts), scan=True)[0][0])
                    for i in range(parts))
     return Scan({b: (count, total, 0, nulls) for b, count, total, nulls in found}, dups, "rust")

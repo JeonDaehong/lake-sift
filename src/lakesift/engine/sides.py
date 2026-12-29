@@ -73,6 +73,19 @@ class Side:
     def end_pass(self) -> None:
         raise NotImplementedError
 
+    # The duplicate-key check runs as a query of its own (:meth:`count_duplicates`) instead of
+    # inside the bucket scan.
+    separate_key_check = False
+
+    def count_duplicates(self, sql: str) -> int:
+        """The one number ``sql`` (:meth:`_SideSQL.exact_duplicates_sql`) returns."""
+        return int(self.run(sql, scan=True)[0][0])
+
+    def unique_index(self, columns: Sequence[str]) -> tuple[str, int] | None:
+        """(name, table oid) of an index that keeps ``columns`` unique in the current pass's
+        snapshot; None when there is none or that is not certain."""
+        return None
+
     def confirm(self) -> None:
         """After the last read of a pass: SideError when what the reads relied on no longer
         holds. Nothing to do where a transaction and a lock guarantee it."""
@@ -368,7 +381,7 @@ class PostgresSide(Side):
         except psycopg.Error as exc:
             # libpq's message names host, port and user, never the password.
             raise SideError(f"cannot connect to PostgreSQL: {_first_line(exc)}") from None
-        self._in_pass = False
+        self._in_pass = self._one_snapshot = False
         try:
             with self._conn.cursor() as cur:
                 # Every statement outside a pass runs read-only too.
@@ -468,6 +481,7 @@ class PostgresSide(Side):
             else:
                 _run(cur, "BEGIN READ ONLY")
             self._in_pass = True
+            self._one_snapshot = bool(self.snapshot or snapshot_id)
             if snapshot_id:
                 if not _SNAPSHOT_ID.match(snapshot_id):
                     raise SideError("unexpected snapshot id from the server")
@@ -508,6 +522,48 @@ class PostgresSide(Side):
             raise SideError("PostgreSQL did not start a repeatable read transaction")
         if int(utc_offset) != 0:
             raise SideError("PostgreSQL did not keep the time zone at UTC inside the transaction")
+
+    # In the bucket scan, count(DISTINCT key) makes PostgreSQL sort whole rows in one process
+    # (10M rows: 27.6 s). On its own it sorts only the keys, in parallel (1.5 s, and 7.4 s for
+    # the scan without it).
+    separate_key_check = True
+
+    def count_duplicates(self, sql: str) -> int:
+        self._query("SET LOCAL enable_sort = on", fetch=False)  # off for the scan (begin_pass)
+        found = super().count_duplicates(sql)
+        self._query("SET LOCAL enable_sort = off", fetch=False)
+        return found
+
+    # A unique index proves that the keys of a snapshot are unique if
+    # - it is seen, valid, in that snapshot: it was complete before the snapshot, so it covers
+    #   every row the snapshot sees. Dropping it later changes nothing about those rows;
+    # - it is enforced at once (not deferrable), for every row (not partial), on plain columns
+    #   that all belong to the key, with the type's own equality (default operator class);
+    # - the table's rows are all its own: no view, no partitions, no inheritance children.
+    _UNIQUE_INDEX = """
+        SELECT c.relname, t.oid::bigint
+        FROM pg_index i
+        JOIN pg_class t ON t.oid = i.indrelid
+        JOIN pg_class c ON c.oid = i.indexrelid
+        JOIN pg_am m ON m.oid = c.relam
+        WHERE t.oid = to_regclass(%s) AND t.relkind = 'r' AND m.amname = 'btree'
+          AND NOT EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhparent = t.oid)
+          AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+          AND NOT i.indisexclusion AND i.indpred IS NULL AND i.indexprs IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM generate_series(0, i.indnkeyatts - 1) p
+            LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[p]
+                                     AND a.attnum > 0
+            LEFT JOIN pg_opclass o ON o.oid = i.indclass[p]
+            WHERE a.attname IS NULL OR a.attname <> ALL(CAST(%s AS text[]))
+               OR o.opcdefault IS NOT TRUE)
+        ORDER BY i.indnkeyatts, c.relname LIMIT 1"""
+
+    def unique_index(self, columns: Sequence[str]) -> tuple[str, int] | None:
+        if not (self._in_pass and self._one_snapshot):
+            return None
+        rows = self._query(self._UNIQUE_INDEX, (self._from, list(columns)))
+        return (str(rows[0][0]), int(rows[0][1])) if rows else None
 
     def export_snapshot(self) -> str:
         """The id of this pass's snapshot, for another session on the same server."""

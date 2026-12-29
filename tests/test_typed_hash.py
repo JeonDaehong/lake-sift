@@ -397,7 +397,8 @@ def test_duplicates_are_found_in_parts(types, monkeypatch):
         l, r = DuckDBSide(con, "l"), DuckDBSide(con, "r")
         scan = scan_buckets(l, r, ["id"], options=EngineOptions(verify_key_unique=True))
         seen.append((scan.duplicate_keys, scan.differing, scan.null_keys, scan.rows_right))
-        assert l.metrics.scans == (1 if parts == 1 else parts + 1)
+        # the duplicates found by hash are counted again by key, in four times as many parts
+        assert l.metrics.scans == (2 if parts == 1 else 1 + parts + min(64, 4 * parts))
         with pytest.raises(EngineError, match="10 duplicate key row"):
             compare(l, r, ["id"], options=EngineOptions(verify_key_unique=True, recheck=False))
     assert seen[0][0] == {"left": 10, "right": 3}

@@ -579,6 +579,10 @@ def _report_engine(err: Console, info: Optional[dict]) -> None:
             line += "; fingerprints: " + ", ".join(f"{side} by {who}" for side, who in by.items())
         if info.get("rust_core"):
             line += f"; Rust core {info['rust_core']}"
+        skipped = [f"{side} {how}" for side, how in (info.get("duplicate_key_check") or {}).items()
+                   if how != "every row"]
+        if skipped:
+            line += f"; duplicate-key check: {', '.join(skipped)}"
     if info.get("reason"):
         line += f" - {info['reason']}"
     err.print(escape(line))
