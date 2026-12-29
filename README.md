@@ -618,6 +618,8 @@ lake-sift records each input's version before reading and checks it again after 
 | Iceberg | once | the snapshot id of the loaded metadata |
 | Delta | once | the table version loaded first |
 | PostgreSQL | in one transaction | its one `REPEATABLE READ` snapshot: later writes are not seen |
+| Redshift (not yet verified) | in one transaction | the snapshot of its one `READ ONLY` transaction: later writes are not seen |
+| Databricks (not yet verified) | by every query, at one version | the Delta version named in every query (`VERSION AS OF`); the JSON's `"engine"` field says which |
 
 A changed input is an error (exit 2), also after `--json` has been written; the JSON ends with
 an `"inputs"` field (`"status": "unchanged" | "changed" | "unchecked"`, and per side how it was
@@ -709,8 +711,8 @@ The line about `NULL` and an empty string does say that those cells are empty.
 
 The JSON has the same under `"explanations"`: `"items"` (`kind`, `column`, `side`, `fits`, `of`,
 details, `text`), `"notes"` and `"status"` (`done`, `off`, or `failed`, which leaves the
-comparison's result as it is). With `--engine bucket`, a PostgreSQL side keeps the rows of
-matching buckets, so keys that collide with a matched key, and (between two PostgreSQL tables)
+comparison's result as it is). With `--engine bucket`, a database side keeps the rows of
+matching buckets, so keys that collide with a matched key, and (between two database tables)
 where an offset starts, are not looked for there; `"notes"` says so, and `--engine sql` finds
 them.
 

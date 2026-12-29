@@ -461,7 +461,7 @@ def _main(
 
 # How a source says it reads its rows when every query sees one version ("read" of
 # version_stamp); anything else may mix two versions when it changes unnoticed.
-_READ_ONCE = ("once", "in one transaction")
+_READ_ONCE = ("once", "in one transaction", "at one version")
 
 
 def _report_inputs(err: Console, inputs: Optional[dict]) -> None:

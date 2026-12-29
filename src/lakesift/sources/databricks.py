@@ -139,6 +139,14 @@ class DatabricksSource(WarehouseSource):
         at = "" if self.version is None else f"@{self.version}"
         return f"databricks:{self.profile + '/' if self.profile else ''}{name}{at}"
 
+    def version_stamp(self) -> dict:
+        """What pins the rows this source reads: the one Delta version that every query names.
+        Which one it is stands in the report's "engine" field. Not looked up here: the session is
+        closed after the comparison, and a new one would find the table's newest version, which
+        may be later than the one compared."""
+        return {"kind": "databricks", "read": "at one version",
+                "checked_by": "the Delta version named in every query"}
+
     def _open(self):
         from lakesift.engine.sides import SideError
         from lakesift.engine.warehouses import DatabricksSide, clean_error

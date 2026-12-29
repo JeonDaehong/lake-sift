@@ -120,6 +120,13 @@ class RedshiftSource(WarehouseSource):
         return (f"redshift:{self.service + '/' if self.service else ''}"
                 f"{d.quote(self.schema)}.{d.quote(self.table)}")
 
+    def version_stamp(self) -> dict:
+        """What pins the rows this source reads: the snapshot of its one transaction (the scan and
+        the read share it). Redshift has no table version to name or to compare afterwards, and
+        asking again would need another connection, which sees a later snapshot."""
+        return {"kind": "redshift", "read": "in one transaction",
+                "checked_by": "the snapshot of one READ ONLY transaction"}
+
     def _open(self):
         from lakesift.engine.sides import SideError
         from lakesift.engine.warehouses import RedshiftSide, clean_error

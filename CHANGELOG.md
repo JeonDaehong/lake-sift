@@ -185,7 +185,8 @@ Also changed in this release (behavior, not format):
   `--json` ends with an `"inputs"` field that says the same, so a reader of the JSON alone can
   tell. A local Parquet file is checked by size and modification time, a remote one (`s3://`,
   `https://`, ...) by size and last-modified time, to the second; an Iceberg or Delta source
-  keeps the snapshot or version it loaded first, and PostgreSQL is read in one snapshot. The
+  keeps the snapshot or version it loaded first, PostgreSQL and Redshift are read in one
+  snapshot, and Databricks at one table version. The
   CLI exits 2 on `changed`, also after the JSON is written, and on `unchecked` for an input
   that is read more than once (a local Parquet file); it names on stderr any other input it
   could not check. `diff()` does not raise: call `check_inputs()` after reading the result.

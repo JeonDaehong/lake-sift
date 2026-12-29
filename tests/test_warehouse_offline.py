@@ -300,6 +300,83 @@ def test_two_empty_tables_are_the_same(tmp_path, monkeypatch, kind):
         in " ".join(r.stderr.split())
 
 
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_input_counts_as_checked(tmp_path, monkeypatch, kind, engine):
+    """Not "unchecked", nothing sent after the comparison (a new session would see a newer
+    version), and the report says what pinned the rows."""
+    conns = []
+
+    def source():
+        # the table moves on: every look at the history finds a later version
+        change = {} if kind == "redshift" else {
+            "history": lambda sql: (["version"], [(7 + len(conns[-1].statements),)])}
+        conns.append(FakeWarehouse(RULES[kind](ID[kind], **change)))
+        return _source(kind, conns[-1])
+
+    right = _parquet(tmp_path, "SELECT 1::BIGINT AS id WHERE false")
+    monkeypatch.setattr("lakesift.cli._source", lambda spec, **kw: (
+        source() if spec == "db" else ParquetSource(spec)))
+    r = runner.invoke(app, ["db", right, "-k", "id", "--json", "--engine", engine])
+    assert r.exit_code == 0, r.stderr
+    j = json.loads(r.stdout)
+    assert j["inputs"]["status"] == "unchanged"
+    side = j["inputs"]["left"]
+    assert side["kind"] == kind and side["unchanged"] is True
+    assert "not checked" not in r.stderr
+    if kind == "redshift":
+        assert side["read"] == "in one transaction"
+        assert conns[0].statements.count("BEGIN READ ONLY") == 1
+        begin = conns[0].statements.index("BEGIN READ ONLY")
+        reads = [i for i, s in enumerate(conns[0].statements) if 'FROM "public"."t"' in s]
+        assert min(reads) > begin and conns[0].statements[-1] == "ROLLBACK"
+    else:
+        assert side["read"] == "at one version"
+        version = j["engine"]["database"]["left"]["snapshot"]["version"]
+        assert sum(s.startswith("DESCRIBE HISTORY") for s in conns[0].statements) == 1
+        reads = [s for s in conns[0].statements if s.startswith("SELECT") and "`main`.`s`.`t`" in s]
+        assert reads and all(f"VERSION AS OF {version}" in s for s in reads)
+    before = len(conns[0].statements)
+    with diff(source(), ParquetSource(right), key=["id"], engine=engine) as res:
+        sent = len(conns[-1].statements)
+        assert res.check_inputs()["status"] == "unchanged"
+        assert len(conns) == 2 and len(conns[-1].statements) == sent and conns[-1].closed
+    assert len(conns[0].statements) == before
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_file_rewritten_beside_a_warehouse_is_an_error(tmp_path, monkeypatch, kind, engine):
+    """The warehouse side being pinned must not hide a change of the other one."""
+    right = _parquet(tmp_path, "SELECT 1::BIGINT AS id WHERE false")
+    src = _source(kind, FakeWarehouse(RULES[kind](ID[kind])))
+    count = src.count_rows
+
+    def count_rows():
+        _parquet(tmp_path, "SELECT 1::BIGINT AS id, 'longer' AS more WHERE false")
+        return count()
+
+    src.count_rows = count_rows
+    monkeypatch.setattr("lakesift.cli._source", lambda spec, **kw: (
+        src if spec == "db" else ParquetSource(spec)))
+    r = runner.invoke(app, ["db", right, "-k", "id", "--json", "--engine", engine])
+    assert r.exit_code == 2, r.stdout + r.stderr
+    if r.stdout.strip().endswith("}"):  # DuckDB may refuse the file itself first
+        inputs = json.loads(r.stdout)["inputs"]
+        assert inputs["left"]["unchanged"] is True and inputs["right"]["unchanged"] is False
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_input_that_lost_its_stamp_does_not_pass_unnoticed(tmp_path, monkeypatch, kind):
+    src = _source(kind, FakeWarehouse(RULES[kind](ID[kind])))
+    monkeypatch.setattr(type(src), "version_stamp", lambda self: 1 / 0)
+    right = _parquet(tmp_path, "SELECT 1::BIGINT AS id WHERE false")
+    monkeypatch.setattr("lakesift.cli._source", lambda spec, **kw: (
+        src if spec == "db" else ParquetSource(spec)))
+    r = runner.invoke(app, ["db", right, "-k", "id"])
+    assert r.exit_code == 2 and "could not be checked" in " ".join(r.stderr.split())
+
+
 def _later(first, then, after=1):
     """An answer that changes after it was given ``after`` times."""
     seen = []
