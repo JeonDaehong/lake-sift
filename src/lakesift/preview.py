@@ -50,6 +50,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
 import duckdb
 
+from lakesift import _spill
 from lakesift.core import DiffError, _probe_schema, _schema_changes, connect
 from lakesift.result import SchemaChange
 from lakesift.sources.base import DataFileStats
@@ -317,7 +318,7 @@ def preview(left: "Source", right: "Source", *, key: Sequence[str] | None = None
     try:
         schema_changes = _schema_changes(_probe_schema(con, left), _probe_schema(con, right))
     finally:
-        con.close()
+        _spill.close(con)
 
     # --- key-range proofs over what is left ---
     # A key column whose type differs between the sides has bounds in two different

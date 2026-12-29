@@ -29,16 +29,14 @@ connection, so using it as a context manager is the safe choice.
 from __future__ import annotations
 
 import math
-import os
 import re
-import tempfile
 from decimal import ROUND_FLOOR, Decimal
 from decimal import Context as DecimalContext
 from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence
 
 import duckdb
 
-from lakesift import rules
+from lakesift import _spill, rules
 from lakesift._sql import (
     exact_equals_float,
     exact_float_close,
@@ -70,8 +68,9 @@ def connect(memory_limit: str | None = DEFAULT_MEMORY_LIMIT) -> "duckdb.DuckDBPy
     TIMESTAMPTZ (and to render TIMESTAMPTZ), so the same inputs would diff differently on a
     UTC CI runner and on a laptop elsewhere. A naive TIMESTAMP is therefore read as UTC.
 
-    ``memory_limit`` (e.g. ``"2GB"``) caps DuckDB's memory; work beyond it spills to the system
-    temp directory. ``None`` keeps DuckDB's default (80% of RAM).
+    ``memory_limit`` (e.g. ``"2GB"``) caps DuckDB's memory; ``None`` keeps DuckDB's default (80% of
+    RAM). Work beyond it spills to a directory of this connection's own in the system temp
+    directory: close it with `lakesift._spill.close`, which removes that directory.
     """
     con = duckdb.connect()
     # GLOBAL so the cursors DiffResult opens for streaming inherit it too.
@@ -82,8 +81,11 @@ def connect(memory_limit: str | None = DEFAULT_MEMORY_LIMIT) -> "duckdb.DuckDBPy
         except duckdb.Error as exc:
             con.close()
             raise DiffError(f"invalid memory limit {memory_limit!r}: {exc}") from None
-        spill = os.path.join(tempfile.gettempdir(), "lake-sift-spill")
-        con.execute("SET GLOBAL temp_directory = ?", [spill])
+    try:
+        _spill.attach(con)
+    except OSError as exc:
+        con.close()
+        raise DiffError(f"cannot make a directory for temporary files: {exc}") from None
     return con
 
 
@@ -622,7 +624,7 @@ def schema_diff(left: "Source", right: "Source", *, compare_types: bool = True) 
         lschema = _probe_schema(con, left)
         rschema = _probe_schema(con, right)
     finally:
-        con.close()
+        _spill.close(con)
         for src in (left, right):
             if _is_database(src):
                 src.close()
@@ -1220,5 +1222,5 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
         )
     except BaseException:
         # Failure before returning the result -> we close the connection (on success DiffResult owns it).
-        con.close()
+        _spill.close(con)
         raise

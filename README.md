@@ -602,6 +602,12 @@ Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 `--memory-limit`, `--engine`, `--explain/--no-explain`, `--sample/-n`, `--top`,
 `--show-values`, `--version`.
 
+Work beyond `--memory-limit` *(main only)* goes to temporary files in the system's temp directory
+(set `TMPDIR`, or `TEMP` on Windows, to use another disk). Each run makes a `lake-sift-spill-…`
+directory of its own there and removes it at the end, also after an error or Ctrl+C. A run that is
+killed (`kill`, out of memory, power loss) leaves it behind, with table data in it: delete it once
+that run is gone. lake-sift never deletes one it did not make in the same run.
+
 `--engine bucket` *(main only)* first checksums both sides in buckets of rows by key, in one
 scan each, and then compares exactly, as `--engine sql` does, only the rows of the
 buckets whose checksums differ; when more than 30% of the buckets differ it compares every
