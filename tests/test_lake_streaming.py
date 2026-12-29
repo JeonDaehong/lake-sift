@@ -457,3 +457,28 @@ def test_remote_parquet_is_read_once_and_checked(tmp_path, served):
         assert r.summary()["added"] == 0  # the rows read before the change
         assert [c.key for c in r.changed_cells] == [{"id": 2}]
         assert r.check_inputs()["status"] == "changed"
+
+
+def test_the_schema_of_a_remote_parquet_file_does_not_load_its_rows(tmp_path, served, monkeypatch):
+    """The schema needs the footer alone: a schema check copies no rows, and a comparison of
+    some columns copies each side once, with only those columns."""
+    try:
+        duckdb.connect().execute("INSTALL httpfs; LOAD httpfs")
+    except Exception:
+        pytest.skip("httpfs extension not available")
+    import lakesift.sources._stream as stream
+    from lakesift.core import schema_diff
+
+    _parquet(tmp_path / "a.parquet", {"id": [1, 2], "v": [1, 2], "w": ["x", "y"]})
+    _parquet(tmp_path / "b.parquet", {"id": [1, 2], "v": [1, 3], "w": ["x", "z"]})
+    left, right = (ParquetSource(f"{served}/{n}.parquet") for n in "ab")
+    copies = []
+    real = stream.new_table_name
+    monkeypatch.setattr(stream, "new_table_name", lambda: copies.append(real()) or copies[-1])
+    schema_diff(left, right).close()
+    assert copies == []
+    with diff(left, right, key=["id"], columns=["v"]) as r:
+        assert [(c.key, c.column) for c in r.changed_cells] == [({"id": 2}, "v")]
+        for name in copies:
+            assert r._resource.table(name).columns == ["id", "v"]
+    assert len(copies) == 2

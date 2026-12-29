@@ -111,14 +111,17 @@ def _probe_schema(con, source: "Source") -> dict[str, str]:
     """Get the source's column name -> type without reading data (when possible).
 
     If the source provides `arrow_schema()`, derive DuckDB types from an empty Arrow
-    table (Iceberg/Delta: metadata only, no full scan). Otherwise read from the
-    `to_relation` relation (Parquet is lazy, so only the footer is read — cheap). Either
-    way the type strings are unified to DuckDB's representation, so left/right comparison
-    stays consistent.
+    table (Iceberg/Delta: metadata only, no full scan). Parquet gives a lazy relation, so
+    only the footer is read (`to_relation` would copy a remote file whole). Otherwise read
+    from the `to_relation` relation. Either way the type strings are unified to DuckDB's
+    representation, so left/right comparison stays consistent.
     """
     arrow_schema = getattr(source, "arrow_schema", None)
     if arrow_schema is not None:
         return _schema_of_arrow(con, arrow_schema())
+    lazy_relation = getattr(source, "lazy_relation", None)
+    if lazy_relation is not None:
+        return _schema_of(lazy_relation(con))
     return _schema_of(source.to_relation(con))
 
 

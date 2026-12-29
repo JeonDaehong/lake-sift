@@ -108,12 +108,14 @@ class ParquetSource:
     def __init__(self, path: str | os.PathLike[str]):
         self.path = os.fspath(path)
 
-    def to_relation(
+    def lazy_relation(
         self,
         con: "duckdb.DuckDBPyConnection",
         *,
         columns: Sequence[str] | None = None,
     ) -> "duckdb.DuckDBPyRelation":
+        """The files as a relation that reads rows only when queried: enough for the schema,
+        which needs the footers alone."""
         configure_remote_io(con, self.path)
         # Inject the path via parameter binding (avoids SQL injection/quoting issues).
         select = "*" if columns is None else ", ".join(_q(c) for c in columns)
@@ -123,6 +125,15 @@ class ParquetSource:
             exact = self._exact_relation(con, rel)
             if exact is not None:
                 rel = exact if columns is None else exact.project(select)
+        return rel
+
+    def to_relation(
+        self,
+        con: "duckdb.DuckDBPyConnection",
+        *,
+        columns: Sequence[str] | None = None,
+    ) -> "duckdb.DuckDBPyRelation":
+        rel = self.lazy_relation(con, columns=columns)
         if _is_remote(self.path):
             # Read remote files once, into DuckDB's own storage (it spills beyond the memory
             # limit): every query of the comparison then sees the same bytes, and they are
