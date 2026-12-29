@@ -83,6 +83,9 @@ Also changed in this release (behavior, not format):
    used to hold everything in RAM (3.8 GB for 10M rows measured) now stay under the cap and may be
    ~20% slower. *Migrate:* `--memory-limit 8GB` (or `none` for DuckDB's 80%-of-RAM default) to
    trade memory for speed.
+14. **DuckDB 1.5 or later is required** (was 0.10). With older versions some equal timestamps were
+   reported as changed and some commands failed. *Migrate:* `pip install -U lake-sift` upgrades
+   DuckDB; remove a pin on an older one.
 
 ### Fixed (no change in output format)
 
