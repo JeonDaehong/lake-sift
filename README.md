@@ -1065,8 +1065,9 @@ against the comparison rules, on PostgreSQL 14, 16 and 17.
 > **Not yet verified against the real services.** This part of lake-sift was written from the
 > official documentation of Amazon Redshift and Databricks. No test has connected to either
 > service. Its SQL is tested on stand-ins: PostgreSQL with substitute functions for Redshift, a
-> local Apache Spark with Delta Lake for Databricks. Try it on a table whose answer you know
-> before you rely on it, and please report what you see.
+> local Apache Spark with Delta Lake for Databricks. This project's CI does not install Spark, so
+> it always skips the Databricks half of those tests; they are run by hand. Try it on a table
+> whose answer you know before you rely on it, and please report what you see.
 
 <details>
 <summary>Show details</summary>

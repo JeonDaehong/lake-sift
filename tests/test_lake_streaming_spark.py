@@ -20,7 +20,8 @@ delete files, and deletion vectors on Iceberg v3 and on Delta), renamed, added, 
 widened columns, partitions, and every snapshot or version. For each one lake-sift must give
 Spark's rows, or refuse with an error; it must never give fewer or other rows.
 
-Skipped without pyspark. Needs Java and the Iceberg and Delta Spark packages (fetched from
+Skipped without pyspark, so always skipped in CI, which does not install it: run it by hand.
+Needs Java and the Iceberg and Delta Spark packages (fetched from
 Maven on first use). LAKESIFT_SPARK_SEEDS sets the number of histories per format.
 LAKESIFT_SPARK_REPORT names a file that gets one JSON line per read, including whether the
 whole-table read used before streaming gave the same rows.

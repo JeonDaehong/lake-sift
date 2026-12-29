@@ -19,6 +19,9 @@ Redshift's SQL runs on PostgreSQL with stand-in functions, Databricks' on a loca
 Delta Lake (see ``warehouse_support``). That tests lake-sift's own expressions, reading and
 checks. It does not test either service.
 
+The Databricks half is skipped without pyspark, delta-spark and Java. CI does not install them, so
+there it is always skipped: a green CI run says nothing about it. Run it by hand.
+
 LAKESIFT_WH_ORACLE_SEEDS (default 4) and LAKESIFT_WH_FP_EXAMPLES (default 4) set the amount.
 """
 
@@ -107,6 +110,23 @@ class OnPostgres:
         src._open = lambda: RedshiftSide(RedshiftOnPostgres(self.pg), table, label=src.label)
         return src
 
+    def own_source(self, table):
+        """On a connection of its own, as two real sources have (each in its own transaction)."""
+        import psycopg
+
+        def connect():
+            pg = psycopg.connect(self.pg.info.dsn, autocommit=True)
+            pg.prepare_threshold = None
+            pg.execute("SET TIME ZONE 'UTC'")
+            pg.execute("SET search_path = rs_shim, public")
+            conn = RedshiftOnPostgres(pg)
+            conn.close = pg.close
+            return RedshiftSide(conn, table, label=src.label)
+
+        src = RedshiftSource(table)
+        src._open = connect
+        return src
+
 
 class OnSpark:
     name = "databricks"
@@ -169,6 +189,8 @@ class OnSpark:
         src._open = lambda: DatabricksSide(DatabricksOnSpark(self.spark), "spark_catalog", "default",
                                            table, version=version, label=src.label)
         return src
+
+    own_source = source
 
 
 @pytest.fixture(scope="module", params=["redshift", "databricks"])
@@ -396,3 +418,83 @@ def test_redshift_table_cannot_be_truncated_during_the_read(engine_at_hand):
         side.confirm()
     finally:
         side.end_pass()
+
+
+# -- explanations and input checks ------------------------------------------------------------------
+
+
+def _cli(monkeypatch, sources):
+    """Operands named in ``sources`` are those tables; any other is a file."""
+    import lakesift.cli as cli
+
+    monkeypatch.setattr(cli, "_source", lambda spec, **kw: (
+        sources[spec]() if spec in sources else ParquetSource(spec)))
+
+
+@pytest.mark.parametrize("sides", ["left", "right", "both"])
+@pytest.mark.parametrize("seed", range(max(4, SEEDS)))
+def test_the_same_explanations(engine_at_hand, tmp_path, monkeypatch, seed, sides):
+    """`lakesift.explain` against the count in Python, as for files and PostgreSQL."""
+    import test_explain as te
+
+    e = engine_at_hand
+    types, left, right = te._tables(3000 + seed)
+    monkeypatch.setattr(core, "_BUCKET_ROWS", random.Random(seed).choice([1, 2, 5]))
+    monkeypatch.setattr(core, "_BUCKET_ALL_RATIO", 1.0)
+    twin = {"TIMESTAMP_NS": "TIMESTAMP", "TIMESTAMP_S": "TIMESTAMP"}  # no such type there
+    types = {c: (twin.get(a, a), twin.get(b, b)) for c, (a, b) in types.items()}
+    pg = {**te.PG, "TIMESTAMP": "timestamp without time zone",
+          "TIMESTAMP WITH TIME ZONE": "timestamp with time zone"}
+    specs, sources = [], {}
+    for j, (name, rows) in enumerate((("left", left), ("right", right))):
+        ts = {c: t[j] for c, t in types.items()}
+        if sides not in (name, "both"):
+            specs.append(te._parquet(tmp_path / f"{name}.parquet", te._sql(rows, ts)))
+            continue
+        table = f"ex_{name}"
+        e.load(table, ["k", *ts], [e.type(pg.get(t, t.replace("DECIMAL", "numeric")))
+                                   for t in ("VARCHAR", *ts.values())],
+               [[v.replace(tzinfo=dt.timezone.utc) if ts.get(c, "").endswith("ZONE") and v else v
+                 for c, v in ((c, r[c]) for c in ("k", *ts))] for r in rows])
+        sources[table] = lambda table=table: e.own_source(table)
+        specs.append(table)
+    _cli(monkeypatch, sources)
+    te._check_both_engines(specs, types, left, right, sides)
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+def test_a_write_during_the_read_is_not_seen_and_is_no_error(engine_at_hand, tmp_path, monkeypatch, engine):
+    """Rows added after the first query: the snapshot or version compared is the earlier one, so
+    the inputs count as unchanged and the run ends with 0."""
+    import json
+
+    from typer.testing import CliRunner
+
+    from lakesift.cli import app
+
+    e = engine_at_hand
+    e.load("moving", ["k", "v"], ["bigint", e.type("integer")], [[i, i] for i in range(20)])
+    path = _parquet(tmp_path / "r.parquet", "SELECT i::BIGINT AS k, i::INTEGER AS v FROM range(20) t(i)")
+    cls = RedshiftSource if e.name == "redshift" else DatabricksSource
+    wrote, count = [], cls.count_rows
+
+    def count_rows(self):
+        if not wrote:
+            wrote.append(1)
+            if e.name == "redshift":
+                import psycopg
+
+                with psycopg.connect(e.pg.info.dsn, autocommit=True) as other:
+                    other.execute("INSERT INTO public.moving VALUES (99, 99)")
+            else:
+                e.spark.sql("INSERT INTO moving VALUES (99, 99)")
+        return count(self)
+
+    monkeypatch.setattr(cls, "count_rows", count_rows)
+    _cli(monkeypatch, {"db": lambda: e.own_source("moving")})
+    run = lambda: CliRunner().invoke(app, ["db", path, "-k", "k", "--json", "--engine", engine])  # noqa: E731
+    r = run()
+    assert wrote and r.exit_code == 0, r.stdout + r.stderr
+    assert json.loads(r.stdout)["inputs"]["status"] == "unchanged" and "not checked" not in r.stderr
+    r = run()  # a new comparison sees the row
+    assert r.exit_code == 1 and json.loads(r.stdout)["summary"]["removed"] == 1
