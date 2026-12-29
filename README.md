@@ -32,6 +32,18 @@ compare) makes it a CI gate.
 > are not in it yet, and the numbers and screens on this page were made with `main`.
 > To try them now: `pip install "lake-sift[web] @ git+https://github.com/JeonDaehong/lake-sift.git@main"`
 
+<a id="architecture"></a>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/architecture-dark.svg">
+    <img alt="Architecture of lake-sift in layers. Ways in: CLI, Python API, web UI, GitHub Action. The Python layer holds the planner, input checks, explanations, reports, and the source adapters built on PyArrow, PyIceberg, delta-rs and psycopg. It talks in SQL and Arrow batches to three engines: DuckDB (C++) for the exact comparison, join by key and spill to disk; the Rust core for row fingerprints of files compared with a database; and SQL pushdown for row fingerprints computed inside the database. Results: terminal, JSON, Markdown, web page, and exit code 0 same, 1 different, 2 error. Data sources: Parquet, Iceberg, Delta, PostgreSQL, and Redshift and Databricks, which are not yet verified." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/architecture-light.svg" width="100%">
+  </picture>
+</p>
+<p align="center"><sub>
+  What <code>main</code> is made of, step by step in <a href="#how-it-works">How it works</a>.
+  Two files are compared in DuckDB alone; the Rust core is used against a database.
+</sub></p>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/cards-dark.svg">
@@ -158,12 +170,19 @@ Iceberg and Delta need an extra: `pip install "lake-sift[iceberg]"` or `"lake-si
 
 ## How it works
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/how-it-works-dark.svg">
-    <img alt="How lake-sift works today. 1: name two sides, such as a Parquet file and an Iceberg snapshot or Delta version. 2: source adapters read only the key and the compared columns; Parquet is scanned in place, Iceberg and Delta go through PyIceberg or delta-rs into Arrow. 3: DuckDB SQL on a single node rejects NULL or duplicate keys, finds rows on one side with an ANTI JOIN, and joins on the key to compare each column with IS DISTINCT FROM; counts come first and rows are streamed. 4: the answer is removed, added and changed rows in the terminal, JSON or Markdown, with exit code 0, 1 or 2. Separately, --preview reads only Iceberg manifests to bound a diff without reading data." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/how-it-works-light.svg" width="100%">
-  </picture>
-</p>
+Python plans the work, reads the sources and writes the report; the engines in the
+[picture above](#architecture) do the heavy part. One comparison takes four steps:
+
+1. **Pin and check the inputs**: one snapshot, version or transaction per side.
+2. **Find the buckets of rows that differ** by their fingerprints, when a side is a database.
+   The database computes its own; the file side is computed by the optional
+   [Rust core](#rust-core-main-only), or by DuckDB SQL without it. **With files on both sides the
+   default skips this step**; `--engine bucket` turns it on, in DuckDB SQL.
+3. **Compare exactly** in DuckDB: the rows of the differing buckets, or every row when step 2
+   was skipped or more than 30% of the buckets differ.
+4. **Explain**: name possible causes, which still count as differences.
+
+What that means for you:
 
 - **Read less.** Only the key and the columns you compare are read; `--exclude` drops
   columns that always differ (load timestamps, audit columns).
@@ -180,15 +199,15 @@ What each tool does today, from its own docs and issues (checked December 2026).
 
 | | Compares | Parquet / Iceberg / Delta, row by row | Databases | Many tables per run | Runs on | License |
 |---|---|---|---|---|---|---|
-| **lake-sift** | files and lakehouse snapshots, mixed | **Yes** | No ([Roadmap](#roadmap)) | No ([Roadmap](#roadmap)) | one machine (DuckDB) | Apache-2.0 |
+| **lake-sift** | files, lakehouse snapshots and PostgreSQL tables, mixed | **Yes** | PostgreSQL *(main only)*; Redshift and Databricks *(main only)*, [not yet verified](#redshift-and-databricks-tables) | No ([Roadmap](#roadmap)) | one machine (DuckDB) | Apache-2.0 |
 | [reladiff](https://github.com/erezsh/reladiff) | two database tables | No (only through a DuckDB view, unverified) | Yes | No | one machine, hashing in the DB | MIT |
 | [data-validation-tool](https://github.com/GoogleCloudPlatform/professional-services-data-validator) | databases via Ibis | No row validation on file sources; no Iceberg/Delta | Yes | Yes | one machine | Apache-2.0 |
 | [Lakebridge Reconcile](https://github.com/databrickslabs/lakebridge) | a source against Databricks | Only Delta, as the Databricks target | Yes, target must be Databricks | Yes | Databricks | Databricks License |
 | [datacompy](https://github.com/capitalone/datacompy) | dataframes you already loaded | You load them | You load them | No | Pandas / Polars / Spark | Apache-2.0 |
 | [SQLMesh `table_diff`](https://sqlmesh.readthedocs.io/en/stable/guides/tablediff/) | two tables in one engine | Only what that engine can query | Yes, one engine (cross-engine is paid Tobiko Cloud) | Yes, by model | SQLMesh project | Apache-2.0 |
 
-Pick lake-sift when both sides are files or lakehouse tables and you want the exact rows
-and cells. Pick a database tool when both sides live in databases today.
+Pick lake-sift when at least one side is a file or a lakehouse table and you want the exact
+rows and cells. When both sides live in databases, a database tool covers more of them today.
 
 <details>
 <summary>Why lake-sift stays small</summary>
@@ -365,7 +384,8 @@ Later:
 - **Redshift and Databricks, verified.** The sources exist on `main`, but no test has run
   against the real services. They will be called supported only after the tests pass against
   real accounts.
-- Metadata skipping for Delta, and a native core where measurements show it pays off.
+- Metadata skipping for Delta, and the Rust core for files on both sides where measurements show
+  it pays off.
 
 ## Features
 
@@ -1575,13 +1595,17 @@ platform.
 ```
 lake-sift/
 ├── src/lakesift/
-│   ├── core.py          # diff engine (DuckDB SQL generation/execution)
+│   ├── core.py          # exact comparison (DuckDB SQL generation/execution)
+│   ├── engine/          # bucket scan: checksums per side, in SQL (also inside a database) or by the
+│   │                    #   Rust core
+│   ├── rules.py         # when two values are equal, shared by both engines
+│   ├── explain.py       # possible causes of the differences
 │   ├── preview.py       # metadata-only blast-radius preview (reads no data)
 │   ├── result.py        # DiffResult, CellChange, SchemaChange
-│   ├── sources/         # input adapters (parquet, iceberg, delta, sql schema prediction)
-│   ├── render/          # human (color) and json renderers
+│   ├── sources/         # input adapters (parquet, iceberg, delta, postgres, redshift, databricks,
+│   │                    #   sql schema prediction)
+│   ├── render/          # terminal and Markdown reports
 │   ├── web/             # optional web UI (FastAPI) — run-history dashboard
-│   ├── engine/          # bucket scan: checksums per side, in SQL or by the Rust core
 │   └── cli.py           # typer CLI
 ├── rust/                # Rust core (optional): row fingerprints from Arrow batches
 ├── tests/

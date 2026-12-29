@@ -9,14 +9,14 @@ hand, and the terminal picture and benchmark numbers come from real runs.
 | `terminal-demo.svg`, `terminal-demo.txt` | `record_terminal.py` | runs the installed `lake-sift` in a pseudo-terminal on a generated 1,000,000-row migration and records when each line arrived; the second command passes `--show-values` because the data is generated |
 | `cards-{light,dark}.svg`, `scaling-{light,dark}.svg` | `make_cards.py` | `data/local-measurements.json`, written by `measure_local.py` on one PC |
 | `web-{runs,grid,run}-{light,dark}.png` | `make_web_demo.py` | screenshots of the real `lake-sift web --show-values`, fed a made-up shop migration (5 tables × 5 nightly loads) |
-| `how-it-works-{light,dark}.svg` | `make_diagram.py` | `src/lakesift/sources/`, `src/lakesift/core.py` |
+| `architecture-{light,dark}.svg` | `make_architecture.py` | the constants at its top, checked against `src/lakesift/` and `rust/`; a text that outgrows its box stops the script |
 | `bench-{light,dark}.svg` | `make_charts.py` | `bench/reladiff_baseline/results/results.jsonl` |
 
 ```bash
 pip install -e ".[delta]" fonttools uharfbuzz numpy
 pip install pywinpty            # Windows only, for record_terminal.py
 cd docs/assets/scripts
-python make_banner.py && python make_diagram.py && python make_charts.py
+python make_banner.py && python make_architecture.py && python make_charts.py
 python record_terminal.py      # needs `lake-sift` on PATH
 python measure_local.py && python make_cards.py   # ~5 min, ~6 GB free disk; pip install psutil
 python make_web_demo.py        # ~5 min; pip install -e ".[web,delta]" playwright; uses an installed Chrome
