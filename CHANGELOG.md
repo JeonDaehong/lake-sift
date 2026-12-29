@@ -98,6 +98,12 @@ Also changed in this release (behavior, not format):
   `--memory-limit`. Now each query reads the files, as with DuckDB 2.0. Two files of 20M rows under
   the 2 GB limit, DuckDB 1.5.6: 9.9 GB peak and 22 s before, 3.0 GB and 5.5 s now. With DuckDB 1.5
   a glob of very many small files gets slower.
+- Iceberg tables are compared faster and with less memory when their files need nothing from
+  PyIceberg: DuckDB then reads the data files itself. 10M rows in 200 files, DuckDB 1.5.6: 3.3 s
+  and 2.6 GB before, 1.7 s and 1.5 GB now. That is a table on a local disk, in Parquet, without
+  delete files, whose every file has the current columns (field ids, names, types), all of plain
+  types. Any other table is read through PyIceberg as before. The JSON's `"engine"` field says
+  which way each side was read and why (`"read"`).
 - When DuckDB runs out of memory, the comparison starts over with half the threads, down to one,
   instead of failing at once (exit 2). Not when a side is a database, which would be read twice.
 - lake-sift runs that spilled to disk at the same time shared one directory, and with DuckDB 1.5

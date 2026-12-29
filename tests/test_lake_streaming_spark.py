@@ -262,13 +262,16 @@ def test_iceberg_written_by_spark(spark, seed):
         truth = _from_spark(s.sql(sql))
 
         def new(src=src):
-            return _from_relation(src.to_relation(duckdb.connect()))
+            rows = _from_relation(src.to_relation(duckdb.connect()))
+            case["read"] = src.read_info  # DuckDB itself, or PyIceberg and why
+            return rows
 
         def old(src=src):
             return _from_relation(duckdb.connect().from_arrow(exact_table(src._scan(("*",)).to_arrow())))
 
-        _check({"format": "iceberg", "seed": seed, "version": version, "mode": mode,
-                "part": part, "snapshot": sid}, truth, new, old)
+        case = {"format": "iceberg", "seed": seed, "version": version, "mode": mode,
+                "part": part, "snapshot": sid}
+        _check(case, truth, new, old)
 
 
 @pytest.mark.parametrize("seed", range(SEEDS))
