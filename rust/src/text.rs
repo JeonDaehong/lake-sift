@@ -51,13 +51,13 @@ pub fn decimal(out: &mut Vec<u8>, v: i128, scale: u32) {
     }
     if v <= u64::MAX as u128 {
         let mut w = v as u64;
-        while scale > 0 && w % 10 == 0 {
+        while scale > 0 && w.is_multiple_of(10) {
             w /= 10;
             scale -= 1;
         }
         v = w as u128;
     } else {
-        while scale > 0 && v % 10 == 0 {
+        while scale > 0 && v.is_multiple_of(10) {
             v /= 10;
             scale -= 1;
         }
