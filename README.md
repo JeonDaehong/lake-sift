@@ -306,7 +306,7 @@ network in the way.
 0.6 read an Iceberg or Delta table whole into Arrow memory before comparing. 0.7 reads it in
 batches into DuckDB, which spills to disk past `--memory-limit`: Iceberg one data file at a
 time with its delete files applied, Delta through delta-rs. Plain Iceberg files are not copied
-at all ([below](#iceberg-files-read-by-duckdb-main-only)). Peak memory then follows the limit
+at all ([below](#iceberg-files-read-by-duckdb)). Peak memory then follows the limit
 instead of the table; the price is time.
 
 | 20M rows per side, 6 columns (peak memory · time) | 0.6 way, limit 2 GB | 0.7, limit 2 GB | 0.6 way, limit 500 MB | 0.7, limit 500 MB |
@@ -330,7 +330,7 @@ instead of the table; the price is time.
   overhead. The extra time is the copy into DuckDB and reading files one at a time. In the rows
   with deletes, only the right side is copied.
 
-### Iceberg files read by DuckDB *(main only)*
+### Iceberg files read by DuckDB
 
 PyIceberg lists the snapshot's files. If they need nothing more from it, DuckDB reads them itself,
 as it reads any Parquet file: no copy of the table is made, and each query reads only the columns
@@ -395,7 +395,7 @@ Use something else, or wait for the [Roadmap](#roadmap), when:
 > **Not available yet.** Everything below is planned work, not a feature of any released
 > version.
 
-Next (planned for 0.8):
+Next:
 
 - **More PostgreSQL types.** `numeric` without a declared precision and scale, `interval`,
   arrays, enums and, without `--json-columns`, `json`/`jsonb` are refused today (see [PostgreSQL tables](#postgresql-tables)).
@@ -652,13 +652,13 @@ directory of its own there and removes it at the end, also after an error or Ctr
 killed (`kill`, out of memory, power loss) leaves it behind, with table data in it: delete it once
 that run is gone. lake-sift never deletes one it did not make in the same run.
 
-Every thread also needs memory that cannot go to disk. When DuckDB runs out of memory
-*(main only)*, the comparison starts over with half the threads, down to one, which takes longer.
+Every thread also needs memory that cannot go to disk. When DuckDB runs out of memory,
+the comparison starts over with half the threads, down to one, which takes longer.
 It is an error (exit 2) when one is not enough, and at once when a side is a database, so that the
 database is not read twice. A higher `--memory-limit` avoids both; the error says so. Limits of a
 few hundred MB are too small for some tables with long text, even with one thread.
 
-`--engine bucket` *(main only)* first checksums both sides in buckets of rows by key, in one
+`--engine bucket` first checksums both sides in buckets of rows by key, in one
 scan each, and then compares exactly, as `--engine sql` does, only the rows of the
 buckets whose checksums differ; when more than 30% of the buckets differ it compares every
 row. The report, the JSON and the exit code are the same as with `--engine sql` (tests compare
@@ -709,7 +709,7 @@ lake-sift records each input's version before reading and checks it again after 
 | local Parquet (file, glob, directory) | by every query | size and modification time of each file DuckDB reads |
 | remote Parquet (`s3://`, `https://`, ...) | once, into DuckDB | size and last-modified time of each file, to the second; an ETag is not read |
 | Iceberg, read through PyIceberg | once | the snapshot id of the loaded metadata |
-| Iceberg, data files read by DuckDB ([when](#iceberg-files-read-by-duckdb-main-only)) | by every query | the snapshot id, and size and modification time of each data file |
+| Iceberg, data files read by DuckDB ([when](#iceberg-files-read-by-duckdb)) | by every query | the snapshot id, and size and modification time of each data file |
 | Delta | once | the table version loaded first |
 | PostgreSQL | in one transaction | its one `REPEATABLE READ` snapshot: later writes are not seen |
 | Redshift (not yet verified) | in one transaction | the snapshot of its one `READ ONLY` transaction: later writes are not seen |
@@ -1409,6 +1409,9 @@ Key inputs: `left`, `right`, `key` (required); `columns`, `exclude`, `tolerance`
 `ignore-case`, `allow-duplicates`, `sample` (passed through to the CLI); `extras`
 (`iceberg` / `delta` / `iceberg,delta`), `version`, `fail-on-diff`, `comment`.
 Outputs: `diff` (`true`/`false`), `exit-code`, `report` (path to the Markdown file).
+It compares data by key. It has no input for `--schema-only`, `--preview`, `sql:` operands or the
+options for [comparing a copy](#comparing-a-copy-renamed-columns-json-cdc-rows): run the CLI in a
+step of its own for those.
 The action fails, rather than passes, when a required input is blank, a boolean input is
 anything but `true`/`false`, or lake-sift exits without printing a finished diff report.
 Inputs are never read as command-line options, so `left: --version` is a missing file,
