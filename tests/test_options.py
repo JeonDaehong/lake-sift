@@ -52,7 +52,7 @@ def _parquet(path, sql: str) -> str:
 
 
 def _run(*args):
-    r = runner.invoke(app, [*map(str, args)])
+    r = runner.invoke(app, [*map(str, args)], env={"COLUMNS": "1000"})  # one item, one line
     return r.exit_code, _ANSI.sub("", r.stdout), _ANSI.sub("", r.stderr)
 
 
@@ -259,14 +259,16 @@ def _compare(specs, o, left, right, yes):
                 assert [c["column"] for c in j["schema_changes"]] == schema
                 found[engine] = j
             else:
-                found[(engine, *fmt)] = sorted(out.splitlines())
+                # With PostgreSQL the bucket engine says which explanations it could not look for.
+                found[(engine, *fmt)] = sorted(
+                    x for x in out.splitlines() if x and "explanations not looked for" not in x.lower())
     if w is None:
         return None
     for fmt in OUTPUTS[:-1]:
         assert found[("sql", *fmt)] == found[("bucket", *fmt)]
         text = _flat("\n".join(found[("sql", *fmt)]))
         for item in found["sql"]["left_out"]:
-            assert _flat(item["text"]) in text or fmt == [] or fmt == ["--summary"]
+            assert _flat(item["text"]) in text
     assert found["sql"]["left_out"] == found["bucket"]["left_out"]
     return found["bucket"]["engine"]
 
