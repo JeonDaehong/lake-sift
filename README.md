@@ -347,8 +347,9 @@ Use something else, or wait for the [Roadmap](#roadmap), when:
   loaded whole into memory through Arrow, and hundreds of millions of rows will run out of
   memory. On main *(main only)* they are read in batches into DuckDB, which spills to disk
   past `--memory-limit`; at the same limit the run takes about 1.3 to 1.7 times as long
-  ([measured](#large-iceberg-and-delta-tables-main-only)). Parquet is scanned lazily, but
-  memory still grows with rows: 1.9 GB peak for 10M rows × 5 columns on the PC above, and
+  ([measured](#large-iceberg-and-delta-tables-main-only)). Parquet is scanned lazily (on DuckDB 1.5
+  only on main *(main only)*, where a glob of 1,000 files of 1,000 rows takes 1.4 to 4 times as
+  long as before: 0.5 s on 1.5.6, 1.6 s on 1.5.0), but memory still grows with rows: 1.9 GB peak for 10M rows × 5 columns on the PC above, and
   3.8 GB for 10M rows × 7 columns in the PostgreSQL-export benchmark.
 - **You need to check a whole schema.** One command compares one pair of tables. There is
   no table list, automatic pairing, key guessing or "rerun only the failures" yet.
@@ -628,6 +629,12 @@ directory of its own there and removes it at the end, also after an error or Ctr
 killed (`kill`, out of memory, power loss) leaves it behind, with table data in it: delete it once
 that run is gone. lake-sift never deletes one it did not make in the same run.
 
+Every thread also needs memory that cannot go to disk. When DuckDB runs out of memory
+*(main only)*, the comparison starts over with half the threads, down to one, which takes longer.
+It is an error (exit 2) when one is not enough, and at once when a side is a database, so that the
+database is not read twice. A higher `--memory-limit` avoids both; the error says so. Limits of a
+few hundred MB are too small for some tables with long text, even with one thread.
+
 `--engine bucket` *(main only)* first checksums both sides in buckets of rows by key, in one
 scan each, and then compares exactly, as `--engine sql` does, only the rows of the
 buckets whose checksums differ; when more than 30% of the buckets differ it compares every
@@ -784,9 +791,9 @@ EC2 `m7i.4xlarge`, 16 vCPU, local Parquet, median of 3, SQL engine):
 
 | Differences | Comparison (DuckDB 1.5.6 / 2.0.1) | Explanations |
 |---|---|---|
-| 15,000 cells in three columns | 1.3 s / 0.4 s | 0.1 s / 0.2 s |
-| all 15M cells of three columns (text, timestamp, `DECIMAL` against `DOUBLE`) | 1.1 s / 0.4 s | 1.2 s / 1.1 s |
-| all 5M text keys, some differing in case, some in trailing whitespace, some in both | 1.0 s / 0.4 s | 2.2 s / 2.3 s |
+| 15,000 cells in three columns | 0.4 s / 0.4 s | 0.2 s / 0.2 s |
+| all 15M cells of three columns (text, timestamp, `DECIMAL` against `DOUBLE`) | 0.4 s / 0.4 s | 1.3 s / 1.1 s |
+| all 5M text keys, some differing in case, some in trailing whitespace, some in both | 0.4 s / 0.4 s | 2.4 s / 2.4 s |
 
 Peak memory was at most 1 GB higher (in the last case). `--no-explain`
 (`diff(..., explain=False)`) leaves them out.

@@ -889,6 +889,17 @@ def _bucket_databases(con, left, right, lrel, rrel, key: list[str], compare_cols
     return info, rels.get("left", lrel), rels.get("right", rrel)
 
 
+def _fewer_threads(threads: int | None) -> int | None:
+    """Half of ``threads`` (None: DuckDB's default), or None when it is one already."""
+    if threads is None:
+        con = connect()
+        try:
+            threads = int(_first_row(con, "SELECT current_setting('threads')")[0])
+        finally:
+            _spill.close(con)
+    return threads // 2 or None
+
+
 def diff(
     left: "Source",
     right: "Source",
@@ -952,11 +963,20 @@ def diff(
     databases = [s for s in (left, right) if _is_database(s)]
     if engine == "auto":
         engine = "bucket" if databases else "sql"
+    threads = None  # DuckDB's default: one per core
     try:
-        return _diff(left, right, key, exclude=exclude, columns=columns,
-                     allow_duplicates=allow_duplicates, tolerance=tolerance,
-                     ignore_case=ignore_case, memory_limit=memory_limit, engine=engine,
-                     databases=bool(databases), explain=explain, opts=opts)
+        while True:
+            try:
+                return _diff(left, right, key, exclude=exclude, columns=columns,
+                             allow_duplicates=allow_duplicates, tolerance=tolerance,
+                             ignore_case=ignore_case, memory_limit=memory_limit, engine=engine,
+                             databases=bool(databases), explain=explain, opts=opts, threads=threads)
+            except duckdb.OutOfMemoryException as exc:
+                # Every thread that reads a file holds buffers DuckDB cannot spill. Start over
+                # with fewer, unless it is the disk that is full; a database is not read twice.
+                threads = _fewer_threads(threads)
+                if databases or threads is None or "max_temp_directory_size" in str(exc):
+                    raise
     finally:
         # Every row a comparison needs is in DuckDB by now; nothing stays open in a database.
         for src in databases:
@@ -964,7 +984,8 @@ def diff(
 
 
 def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ignore_case,
-          memory_limit, engine, databases: bool, explain: bool, opts) -> DiffResult:
+          memory_limit, engine, databases: bool, explain: bool, opts,
+          threads: int | None = None) -> DiffResult:
     from lakesift.options import Plan, expand_exclude
 
     columns_filter = set(columns) if columns else None
@@ -983,6 +1004,8 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
 
     con = connect(memory_limit)  # in-memory; on success DiffResult takes ownership.
     try:
+        if threads is not None:
+            con.execute("SET GLOBAL threads = ?", [threads])
         if projection_active or databases:
             # Get the schema cheaply before materializing data, to decide which columns to read
             # (a database: before reading any row).

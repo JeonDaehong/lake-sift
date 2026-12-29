@@ -89,6 +89,12 @@ Also changed in this release (behavior, not format):
 
 ### Fixed (no change in output format)
 
+- With DuckDB 1.5, Parquet files were loaded whole before the comparison and memory went far past
+  `--memory-limit`. Now each query reads the files, as with DuckDB 2.0. Two files of 20M rows under
+  the 2 GB limit, DuckDB 1.5.6: 9.9 GB peak and 22 s before, 3.0 GB and 5.5 s now. With DuckDB 1.5
+  a glob of very many small files gets slower.
+- When DuckDB runs out of memory, the comparison starts over with half the threads, down to one,
+  instead of failing at once (exit 2). Not when a side is a database, which would be read twice.
 - lake-sift runs that spilled to disk at the same time shared one directory, and with DuckDB 1.5
   they crashed. Each run now has a directory of its own in the system's temp directory, readable
   by its user only, and removes it when it ends, fails or is interrupted. `--memory-limit none`

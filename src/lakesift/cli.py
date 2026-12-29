@@ -484,7 +484,7 @@ def _main(
     except Exception as e:
         # DiffError is the expected case; any other exception (read failures, etc.) is
         # also treated as comparison-not-possible and mapped to exit code 2.
-        err.print(f"[red]error:[/red] {escape(error_text(e, show_values))}")
+        err.print(f"[red]error:[/red] {escape(_memory_hint(e, memory_limit) + error_text(e, show_values))}")
         raise typer.Exit(code=2)
 
     _report_engine(err, getattr(result, "engine", None))
@@ -529,11 +529,20 @@ def _main(
     except Exception as e:
         err.print(
                 "[red]error:[/red] failed while writing results (output is incomplete): "
-                + escape(error_text(e, show_values))
+                + escape(_memory_hint(e, memory_limit) + error_text(e, show_values))
             )
         raise typer.Exit(code=2)
 
     raise typer.Exit(code=0 if empty else 1)
+
+
+def _memory_hint(e: Exception, limit: str) -> str:
+    """What to do when DuckDB ran out of memory; its own advice is SQL one cannot run here."""
+    import duckdb
+
+    if not isinstance(e, duckdb.OutOfMemoryException) or "max_temp_directory_size" in str(e):
+        return ""
+    return f"not enough memory; raise --memory-limit (now {limit}). DuckDB said: "
 
 
 # How a source says it reads its rows when every query sees one version ("read" of
