@@ -20,17 +20,12 @@ hand-written queries. See exactly which rows and cells differ.**
 
 `lake-sift` compares two datasets row by row and cell by cell, on one machine, with no
 Spark, no warehouse and no framework. Today it reads **Parquet files, Iceberg snapshots
-and Delta versions**, in any mix, and **PostgreSQL tables** *(main only)*. Redshift and
-Databricks tables can be read too *(main only)*, but that part is written from the vendors'
+and Delta versions**, in any mix, and **PostgreSQL tables**. Redshift and
+Databricks tables can be read too, but that part is written from the vendors'
 documentation and [not yet verified against the real services](#redshift-and-databricks-tables).
 It prints the rows that exist on one side only, and for rows that exist on both, every cell
 that changed with its old and new value. The exit code (`0` same, `1` differs, `2` could not
 compare) makes it a CI gate.
-
-> **This README follows `main`.** The latest release on PyPI is 0.6.0. Parts marked
-> *(main only)* and everything in the [unreleased section of the CHANGELOG](https://github.com/JeonDaehong/lake-sift/blob/main/CHANGELOG.md)
-> are not in it yet, and the numbers and screens on this page were made with `main`.
-> To try them now: `pip install "lake-sift[web] @ git+https://github.com/JeonDaehong/lake-sift.git@main"`
 
 <a id="architecture"></a>
 <p align="center">
@@ -40,7 +35,7 @@ compare) makes it a CI gate.
   </picture>
 </p>
 <p align="center"><sub>
-  What <code>main</code> is made of, step by step in <a href="#how-it-works">How it works</a>.
+  What lake-sift is made of, step by step in <a href="#how-it-works">How it works</a>.
   Two files are compared in DuckDB alone; the Rust core is used against a database.
 </sub></p>
 
@@ -71,9 +66,7 @@ compare) makes it a CI gate.
 `pip install "lake-sift[web]"` and `lake-sift web` give you a local page that keeps every
 comparison: start one from a form, see each table's history as a colour strip, and open a
 run to see which columns changed and example rows by key. Values other than the key are
-hidden unless the server is started with `lake-sift web --show-values` *(main only)*.
-*(main only: the grid, the history strips, this run page and the theme switch are not in
-0.6.0 on PyPI yet; install from git as shown above to use them.)*
+hidden unless the server is started with `lake-sift web --show-values`.
 
 <p align="center">
   <picture>
@@ -143,7 +136,7 @@ lake-sift a.parquet b.parquet --key id
 ```
 
 The exit code is `1` because the files differ. Only keys, column names and counts are
-printed by default *(main only; 0.6.0 prints values)*; add `--show-values` to see them:
+printed by default; add `--show-values` to see them:
 
 ```console
 $ lake-sift a.parquet b.parquet --key id --show-values
@@ -176,7 +169,7 @@ Python plans the work, reads the sources and writes the report; the engines in t
 1. **Pin and check the inputs**: one snapshot, version or transaction per side.
 2. **Find the buckets of rows that differ** by their fingerprints, when a side is a database.
    The database computes its own; the file side is computed by the optional
-   [Rust core](#rust-core-main-only), or by DuckDB SQL without it. **With files on both sides the
+   [Rust core](#rust-core), or by DuckDB SQL without it. **With files on both sides the
    default skips this step**; `--engine bucket` turns it on, in DuckDB SQL.
 3. **Compare exactly** in DuckDB: the rows of the differing buckets, or every row when step 2
    was skipped or more than 30% of the buckets differ.
@@ -188,8 +181,7 @@ What that means for you:
   columns that always differ (load timestamps, audit columns).
 - **Compare in SQL.** The comparison is DuckDB SQL. `NULL` equals `NULL` in value
   columns, a `NULL` or duplicate key is an error instead of a silent mismatch, and
-  timestamps are compared in UTC whatever the machine's time zone *(main only: the `NULL`
-  key error and the UTC rule)*.
+  timestamps are compared in UTC whatever the machine's time zone.
 - **Answer at the cell.** A changed row is reported as `~ [key] column: old → new`, not
   just "row hash differs".
 
@@ -199,7 +191,7 @@ What each tool does today, from its own docs and issues (checked December 2026).
 
 | | Compares | Parquet / Iceberg / Delta, row by row | Databases | Many tables per run | Runs on | License |
 |---|---|---|---|---|---|---|
-| **lake-sift** | files, lakehouse snapshots and PostgreSQL tables, mixed | **Yes** | PostgreSQL *(main only)*; Redshift and Databricks *(main only)*, [not yet verified](#redshift-and-databricks-tables) | No ([Roadmap](#roadmap)) | one machine (DuckDB) | Apache-2.0 |
+| **lake-sift** | files, lakehouse snapshots and PostgreSQL tables, mixed | **Yes** | PostgreSQL; Redshift and Databricks, [not yet verified](#redshift-and-databricks-tables) | No ([Roadmap](#roadmap)) | one machine (DuckDB) | Apache-2.0 |
 | [reladiff](https://github.com/erezsh/reladiff) | two database tables | No (only through a DuckDB view, unverified) | Yes | No | one machine, hashing in the DB | MIT |
 | [data-validation-tool](https://github.com/GoogleCloudPlatform/professional-services-data-validator) | databases via Ibis | No row validation on file sources; no Iceberg/Delta | Yes | Yes | one machine | Apache-2.0 |
 | [Lakebridge Reconcile](https://github.com/databrickslabs/lakebridge) | a source against Databricks | Only Delta, as the Databricks target | Yes, target must be Databricks | Yes | Databricks | Databricks License |
@@ -269,8 +261,8 @@ yet**, so its new engine has an empty slot until it is measured on the same setu
   tables match but re-scans them at every step, and downloads everything when differences
   are scattered.
 - **Where lake-sift loses today.** 3.8 GB peak memory for 10M rows of Parquet. In 0.6,
-  Iceberg/Delta tables are loaded whole into memory (on main they are streamed, see
-  [Large Iceberg and Delta tables](#large-iceberg-and-delta-tables-main-only)). See
+  Iceberg/Delta tables are loaded whole into memory (since 0.7 they are streamed, see
+  [Large Iceberg and Delta tables](#large-iceberg-and-delta-tables)). See
   [What it is bad at](#what-it-is-bad-at).
 - **Correctness probes** on the same setup: reladiff reported 4 known-different cases as
   equal (key separator collision, `NULL` vs the text `'<null>'`, `DECIMAL` scale, timestamp
@@ -309,15 +301,15 @@ network in the way.
   [`local-measurements.json`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/data/local-measurements.json);
   [`make_cards.py`](https://github.com/JeonDaehong/lake-sift/blob/main/docs/assets/scripts/make_cards.py) draws the cards and this chart from that file only.
 
-### Large Iceberg and Delta tables *(main only)*
+### Large Iceberg and Delta tables
 
-0.6 reads an Iceberg or Delta table whole into Arrow memory before comparing. Main reads it in
+0.6 read an Iceberg or Delta table whole into Arrow memory before comparing. 0.7 reads it in
 batches into DuckDB, which spills to disk past `--memory-limit`: Iceberg one data file at a
 time with its delete files applied, Delta through delta-rs. Plain Iceberg files are not copied
 at all ([below](#iceberg-files-read-by-duckdb-main-only)). Peak memory then follows the limit
 instead of the table; the price is time.
 
-| 20M rows per side, 6 columns (peak memory · time) | 0.6 way, limit 2 GB | main, limit 2 GB | 0.6 way, limit 500 MB | main, limit 500 MB |
+| 20M rows per side, 6 columns (peak memory · time) | 0.6 way, limit 2 GB | 0.7, limit 2 GB | 0.6 way, limit 500 MB | 0.7, limit 500 MB |
 |---|---|---|---|---|
 | Iceberg v2, same snapshot (files read by DuckDB) | 5,631 MB · 2.3 s | 2,229 MB · 2.7 s | 4,205 MB · 4.0 s | 733 MB · 4.4 s |
 | Iceberg v2, 1% deleted (position delete files) | 6,528 MB · 4.5 s | 2,900 MB · 6.2 s | 5,179 MB · 6.1 s | 1,466 MB · 8.1 s |
@@ -373,17 +365,15 @@ of 37 s.
 
 Use something else, or wait for the [Roadmap](#roadmap), when:
 
-- **Either side is a database other than PostgreSQL.** lake-sift reads PostgreSQL tables
-  *(main only)*. Its Redshift and Databricks sources *(main only)* have **not been verified against
-  the real services yet**. There is no MySQL or Snowflake connector; export those to Parquet
+- **Either side is a database other than PostgreSQL.** lake-sift reads PostgreSQL tables.
+  Its Redshift and Databricks sources have **not been verified against the real services yet**. There is no MySQL or Snowflake connector; export those to Parquet
   first.
-- **Tables are very large.** In 0.6 the selected columns of an Iceberg or Delta table are
-  loaded whole into memory through Arrow, and hundreds of millions of rows will run out of
-  memory. On main *(main only)* they are read in batches into DuckDB, which spills to disk
-  past `--memory-limit`; at the same limit the run takes about 1.1 to 1.7 times as long
-  ([measured](#large-iceberg-and-delta-tables-main-only)). Parquet is scanned lazily (on DuckDB 1.5
-  only on main *(main only)*, where a glob of 1,000 files of 1,000 rows takes 1.4 to 4 times as
-  long as before: 0.5 s on 1.5.6, 1.6 s on 1.5.0), but memory still grows with rows: 1.9 GB peak for 10M rows × 5 columns on the PC above, and
+- **Tables are very large.** Iceberg and Delta tables are read in batches into DuckDB, which
+  spills to disk past `--memory-limit`; that takes about 1.1 to 1.7 times as long as loading
+  them whole into memory, as 0.6 did ([measured](#large-iceberg-and-delta-tables)). Parquet is
+  scanned lazily; on DuckDB 1.5 a glob of 1,000 files of 1,000 rows takes 1.4 to 4 times as long
+  as with 0.6 (0.5 s on 1.5.6, 1.6 s on 1.5.0). Memory still grows with rows: 1.9 GB peak for
+  10M rows × 5 columns on the PC above, and
   3.8 GB for 10M rows × 7 columns in the PostgreSQL-export benchmark.
 - **You need to check a whole schema.** One command compares one pair of tables. There is
   no table list, automatic pairing, key guessing or "rerun only the failures" yet.
@@ -391,8 +381,8 @@ Use something else, or wait for the [Roadmap](#roadmap), when:
   a Delta version). A moving branch such as `@main` shows rows written in between as
   differences; there is no re-check of in-flight rows yet.
 - **There is no usable key.** A key is required, a `NULL` key is an error, and duplicate
-  keys need `--allow-duplicates` (multiset comparison, no cell-level pairing; both
-  *main only*).
+  keys need `--allow-duplicates` (multiset comparison, no cell-level
+  pairing).
 - **You want `--preview` on Delta.** The metadata-only preview is Iceberg only.
 - **You want monitoring, scheduling or data-quality rules.** lake-sift only diffs. Call it
   from Airflow, Dagster or CI.
@@ -416,7 +406,7 @@ Next (planned for 0.7):
 
 Later:
 
-- **Redshift and Databricks, verified.** The sources exist on `main`, but no test has run
+- **Redshift and Databricks, verified.** The sources exist, but no test has run
   against the real services. They will be called supported only after the tests pass against
   real accounts.
 - Metadata skipping for Delta, and the Rust core for files on both sides where measurements show
@@ -427,18 +417,18 @@ Later:
 - **Schema diff** — added / removed columns, type changes.
 - **Row diff** — keys present only on one side (added / removed).
 - **Cell diff** — for shared keys, per-column `old → new` changes.
-- **Single & composite keys**, with duplicate-key detection. With `--allow-duplicates` *(main only)*, rows of a repeated key are compared as a multiset (a surplus row is reported as removed/added; such rows carry only the key and compared columns, and have no cell-level pairing).
-- **`NULL == NULL` treated as equal** in compared columns (unlike default SQL semantics). A NULL in a *key* column is an error (exit 2): it cannot identify a row *(main only)*.
-- **Exact comparison across types** *(main only)* — `BIGINT` vs `DOUBLE`, `DECIMAL` vs `DOUBLE` and the like are compared without rounding; see [Comparison rules](#comparison-rules).
-- **Time-zone independent** *(main only)* — comparisons run with the session zone pinned to UTC, so a naive `TIMESTAMP` is read as UTC and `TIMESTAMPTZ` values are reported in UTC, whatever the host's zone.
+- **Single & composite keys**, with duplicate-key detection. With `--allow-duplicates`, rows of a repeated key are compared as a multiset (a surplus row is reported as removed/added; such rows carry only the key and compared columns, and have no cell-level pairing).
+- **`NULL == NULL` treated as equal** in compared columns (unlike default SQL semantics). A NULL in a *key* column is an error (exit 2): it cannot identify a row.
+- **Exact comparison across types** — `BIGINT` vs `DOUBLE`, `DECIMAL` vs `DOUBLE` and the like are compared without rounding; see [Comparison rules](#comparison-rules).
+- **Time-zone independent** — comparisons run with the session zone pinned to UTC, so a naive `TIMESTAMP` is read as UTC and `TIMESTAMPTZ` values are reported in UTC, whatever the host's zone.
 - **Column scoping** — `--columns` (only these) / `--exclude` (skip these, e.g. `updated_at`).
 - **Schema-only mode** — `--schema-only` compares just the schemas (no key, no data read) as a pre-execution / contract gate.
 - **Predicted-schema diff** — `SqlSchemaSource` infers a SQL query's output schema (via SQLGlot) to gate a change *before it runs*.
 - **Diff preview** — `--preview` bounds a diff from Iceberg metadata alone (no data read): what it would cost, which partitions can differ, and a *proof* that a change touched no existing row.
 - **Job auditing** — `audit(table, key=[...])` wraps a Python job and diffs the Iceberg table before vs after, isolating exactly what the job did (`@^` does the same for jobs you don't control).
-- **Output modes** — human-readable color, machine-readable JSON, a Markdown report (for PR comments / CI step summaries), or summary-only. Cell values in the report are masked in all of them unless you pass `--show-values` *(main only)*.
+- **Output modes** — human-readable color, machine-readable JSON, a Markdown report (for PR comments / CI step summaries), or summary-only. Cell values in the report are masked in all of them unless you pass `--show-values`.
 - **CI-friendly exit codes** — `0` equal, `1` differences, `2` error.
-- **Web UI** — `lake-sift web` serves a local run-history page: trigger a diff from a form, browse past runs with status badges, and inspect a run. On `main` only: per-comparison history strips, a colour grid of every comparison over time, a run page with changed columns and old → new example rows, and light and dark themes. Optional (`pip install "lake-sift[web]"`).
+- **Web UI** — `lake-sift web` serves a local run-history page: trigger a diff from a form, browse past runs with status badges, and inspect a run, with per-comparison history strips, a colour grid of every comparison over time, a run page with changed columns and old → new example rows, and light and dark themes. Optional (`pip install "lake-sift[web]"`).
 - **Single-node engine** — heavy comparison runs as DuckDB SQL; Python is a thin orchestrator.
 
 ## Common workflows
@@ -602,19 +592,16 @@ pip install lake-sift             # Parquet diffing (no extra deps)
 pip install "lake-sift[iceberg]"  # with the Iceberg source (PyIceberg)
 pip install "lake-sift[delta]"    # with the Delta source (delta-rs)
 pip install "lake-sift[sql]"      # with SQL output-schema prediction (SQLGlot)
-pip install "lake-sift[postgres]" # with the PostgreSQL source (psycopg), main only
-pip install "lake-sift[redshift]" # with the Redshift source (redshift-connector), main only
-pip install "lake-sift[databricks]" # with the Databricks source (databricks-sql-connector), main only
+pip install "lake-sift[postgres]" # with the PostgreSQL source (psycopg)
+pip install "lake-sift[redshift]" # with the Redshift source (redshift-connector)
+pip install "lake-sift[databricks]" # with the Databricks source (databricks-sql-connector)
 pip install "lake-sift[web]"      # with the web UI (FastAPI + uvicorn)
 ```
 
-These install the latest release on PyPI (0.6.0). Features marked *(main only)* in this
-README are not released yet; to use them, install `main` from git (any extras work the same
-way):
-
-```bash
-pip install "lake-sift[web] @ git+https://github.com/JeonDaehong/lake-sift.git@main"
-```
+On Linux (x86_64 and aarch64, glibc 2.28 or newer), macOS (arm64 and x86_64) and Windows (x86_64)
+the package contains the compiled [Rust core](#rust-core), which computes the file side of a
+comparison with a database. Everywhere else, for example on Alpine Linux, `pip` installs the pure
+Python package: no compiler is needed, the answers are the same, and DuckDB does that part.
 
 Or install from source (for development):
 
@@ -627,9 +614,8 @@ pip install -e ".[dev]"
 Requires Python 3.10+. The Iceberg, Delta, PostgreSQL, Redshift, Databricks and SQL-prediction sources are optional
 extras — Parquet diffing needs no extra dependencies.
 
-An install from source is pure Python. To add the optional
-[Rust core](#rust-core-main-only), which computes the file side of a comparison with a database, build with
-`LAKESIFT_BUILD_RUST=1` set and a Rust toolchain installed:
+An install from source is pure Python. To add the Rust core, build with `LAKESIFT_BUILD_RUST=1`
+set and a Rust toolchain installed:
 
 ```bash
 LAKESIFT_BUILD_RUST=1 pip install -e ".[dev]"
@@ -657,7 +643,7 @@ Flags: `--key/-k`, `--exclude/-x`, `--columns/-c`, `--json`, `--markdown`,
 `--memory-limit`, `--engine`, `--explain/--no-explain`, `--sample/-n`, `--top`,
 `--show-values`, `--version`.
 
-Work beyond `--memory-limit` *(main only)* goes to temporary files in the system's temp directory
+Work beyond `--memory-limit` goes to temporary files in the system's temp directory
 (set `TMPDIR`, or `TEMP` on Windows, to use another disk). Each run makes a `lake-sift-spill-…`
 directory of its own there and removes it at the end, also after an error or Ctrl+C. A run that is
 killed (`kill`, out of memory, power loss) leaves it behind, with table data in it: delete it once
@@ -682,14 +668,14 @@ ones. `--engine sql` compares every value and has no such case. Column pairs the
 cannot fingerprint by the comparison rules below (`TIME`, `INTERVAL`, LIST, STRUCT and MAP
 columns, pairs compared as text) are compared by the SQL engine alone. The JSON's `"engine"` field says which engine ran
 and why (`used`, `requested`, `reason`, and for the bucket engine the bucket counts), and
-stderr prints the same in one line. The default, `--engine auto` *(main only)*, is `bucket`
+stderr prints the same in one line. The default, `--engine auto`, is `bucket`
 when a side is a database ([PostgreSQL](#postgresql-tables),
 [Redshift and Databricks](#redshift-and-databricks-tables)) and `sql` otherwise.
 
-<a id="rust-core-main-only"></a>
-Rust core *(main only)*. Against a database, both sides must compute the same checksum, the md5
-of each row's text. When the module `lakesift._rust` is installed, it computes this for the
-file side: DuckDB reads the rows and passes them on as Arrow batches. Without the module DuckDB
+<a id="rust-core"></a>
+Rust core. Against a database, both sides must compute the same checksum, the md5
+of each row's text. The module `lakesift._rust`, part of the
+[wheels for the common platforms](#installation), computes this for the file side: DuckDB reads the rows and passes them on as Arrow batches. Without the module DuckDB
 does all of it in SQL and the answer is the same, only later (tests compare the two number by
 number). The JSON's `"engine"` field says who computed each side (`"fingerprint_by"`:
 `"rust"`, `"duckdb"`, `"postgres"`, ...) and, if the Rust core was not used where it could have
@@ -710,7 +696,7 @@ The whole comparison ends when the slower side does, and that is usually the dat
 with the Rust core and 9.1 s without it, on 16 cores. (`c6id.4xlarge`, Ubuntu 24.04, DuckDB 2.0.1, generated
 data, 2026-12-29; median of 2 or 3 runs.)
 
-Inputs that change during the comparison *(main only)*. A local Parquet file is read by every
+Inputs that change during the comparison. A local Parquet file is read by every
 query of the comparison, so a write in between could mix two versions of it (and with
 `--engine bucket`, the checksums and the rows compared could come from different versions).
 lake-sift records each input's version before reading and checks it again after the report:
@@ -736,7 +722,7 @@ file can miss a rewrite of the same size within the same second; since it is rea
 comparison still sees one version of it. In Python, `diff()` does not raise: call
 `result.check_inputs()` after reading the result.
 
-Values are masked by default in the report of every output mode *(main only)*: added and
+Values are masked by default in the report of every output mode: added and
 removed rows show their key, changed cells show key, column and `*** → ***` (a NULL stays
 `None`), the JSON carries `"values": "masked"`, and `--preview` names partition columns
 without their values. `--show-values` prints them; keep it for your own terminal, not for
@@ -752,7 +738,7 @@ such errors, is refused up front with only the types named.
 ### Comparison rules
 
 These hold for key columns, value columns, rows of repeated keys (`--allow-duplicates`) and
-`--tolerance` alike *(main only)*. They are defined once, in `lakesift.rules`:
+`--tolerance` alike. They are defined once, in `lakesift.rules`:
 
 - `-0.0` equals `0.0`. `NaN` equals `NaN` and nothing else. `NULL` equals `NULL`; an empty
   string is a value and does not equal `NULL`. A `NULL` key is an error (exit 2). The same
@@ -787,7 +773,7 @@ These hold for key columns, value columns, rows of repeated keys (`--allow-dupli
 
 ### Possible explanations
 
-*(main only)* When cells or keys differ, the report names common causes they fit, and how many
+When cells or keys differ, the report names common causes they fit, and how many
 of how many cells fit each:
 
 ```text
@@ -835,7 +821,7 @@ Peak memory was at most 1 GB higher (in the last case). `--no-explain`
 
 ### Comparing a copy: renamed columns, JSON, CDC rows
 
-*(main only)* Options for two tables that are meant to be the same but are not stored alike:
+Options for two tables that are meant to be the same but are not stored alike:
 
 ```bash
 # The lake copy keeps every version of a row, with a log position and a deletion flag
@@ -1036,7 +1022,7 @@ Two details follow from "a shared file must yield identical rows on both sides":
   the deletes remove, so it adds nothing to `provably added` / `provably removed`.
 - **Key columns need NULL counts.** Bounds leave NULLs out, and a diff refuses a NULL key.
   The key-range proofs are made only when every file on both sides records zero NULLs in
-  each key column; otherwise the preview says the key may hold NULL *(main only)*.
+  each key column; otherwise the preview says the key may hold NULL.
 - **Float keys need NaN counts.** Iceberg leaves NaN out of float bounds, but a diff pairs
   NaN keys. A float key's bounds are used only when the file records zero NaNs; PyIceberg's
   writer records none, so for its tables a float key proves nothing. A key column whose
@@ -1137,7 +1123,7 @@ Requires the `iceberg` extra (`pip install "lake-sift[iceberg]"`). For finer
 control (branch/tag `ref`, row filters, field projection, an already-loaded table) use
 `IcebergSource` from the Python API.
 
-*(main only)* Position delete files and deletion vectors are applied while reading. A snapshot
+Position delete files and deletion vectors are applied while reading. A snapshot
 with equality delete files is an error (exit 2): PyIceberg cannot apply them, so compact the
 table first. The table metadata is loaded once, so a commit made during the comparison is not
 seen.
@@ -1149,7 +1135,7 @@ seen.
 <details>
 <summary>Show details</summary>
 
-*(main only)* Either operand may be a PostgreSQL table or view:
+Either operand may be a PostgreSQL table or view:
 `postgres:[<service>/][<schema>.]<table>`. The schema defaults to `public`. As in SQL, a bare
 name is folded to lower case and a double-quoted one is kept as written
 (`'postgres:sales."OrderLines"'`).
@@ -1261,7 +1247,7 @@ against the comparison rules, on PostgreSQL 14, 16 and 17.
 <details>
 <summary>Show details</summary>
 
-*(main only)* Either operand may be a table in Redshift or a Delta table in Databricks:
+Either operand may be a table in Redshift or a Delta table in Databricks:
 
 ```bash
 # Redshift against the Delta table it was migrated to
@@ -1347,7 +1333,7 @@ Requires the `delta` extra (`pip install "lake-sift[delta]"`). For finer control
 (column projection, predicate filters, storage credentials, an already-loaded
 table) use `DeltaSource` from the Python API.
 
-*(main only)* A table with deletion vectors or column mapping is read through delta-rs's query
+A table with deletion vectors or column mapping is read through delta-rs's query
 engine, which applies them; `filters` are not supported for such a table (exit 2). A reader
 feature delta-rs cannot read, such as type widening in deltalake 1.7, is an error (exit 2).
 The version is fixed when the table is first loaded, so a commit made during the comparison is
@@ -1434,7 +1420,7 @@ only invokes lake-sift. Full examples live in
 
 **Versioning.** `@v0` is a moving tag that always points at the latest `0.x`
 release — convenient, and safe while the API is pre-1.0. Pin an exact release
-(`@v0.6.1`) if you'd rather opt into upgrades deliberately.
+(`@v0.7.0`) if you'd rather opt into upgrades deliberately.
 
 </details>
 
@@ -1556,8 +1542,7 @@ lake-sift web --show-values         # store and show cell values (keep it on you
 ```
 
 > **Security:** the web UI has no authentication. On the default loopback bind it refuses
-> cross-site form posts and foreign `Host` headers (CSRF / DNS rebinding; *main only*, 0.6.0
-> does not refuse them). With
+> cross-site form posts and foreign `Host` headers (CSRF / DNS rebinding). With
 > `--host 0.0.0.0`, anyone who can reach the port can run diffs with the server's
 > credentials — put it behind an authenticating proxy.
 
@@ -1566,24 +1551,24 @@ open-source ports (Airflow/Jenkins 8080, Superset 8088, Grafana 3000, …).
 
 - **Runs** — every diff/schema/preview run with a status badge (identical · differences ·
   schema change · running · error), what was compared, a colour strip of that comparison's
-  recent runs *(main only)*, and how long it took.
+  recent runs, and how long it took.
 - **New diff** — a form for the two sources, key, and options; the same source syntax as the
   CLI (`iceberg:…`, `delta:…`, a Parquet path).
-- **Grid** *(main only)* — one row per comparison (both sides without their pinned version, and
+- **Grid** — one row per comparison (both sides without their pinned version, and
   the same mode, key and options: a schema-only or one-column run never colours the full diff's
   row) and one column per day, hour or minute, each cell coloured by the latest run in it and linked to
   that run. The day-by-day view of a migration that is loaded every night.
 - **Run detail** — summary tiles, schema changes, changed cells and a re-run / edit / delete
-  action. *Main only:* the history strip of the same comparison, changed columns with bars,
+  action. Also the history strip of the same comparison, changed columns with bars,
   example rows by key, and all stored changed cells. Values other than the key show as
   `***` unless the server runs with `--show-values`. A running diff refreshes itself until
   it lands.
-- **Theme** *(main only)* — light and dark, following the system setting until you press the Theme button.
+- **Theme** — light and dark, following the system setting until you press the Theme button.
 - **Connections** — a read-only view of what this server can reach (see below).
 
 Run history is stored in a SQLite file (default `~/.lake-sift/history.db`). Only the diff
 *result* is saved — the row/cell listing is capped (200 rows / 500 cells); your data files
-are never copied into it. *Main only:* by default a run stores keys, column names and
+are never copied into it. By default a run stores keys, column names and
 counts, with every other value masked; `lake-sift web --show-values` stores and shows the
 values. Runs saved by an older version (which stored values) are left in the file and shown
 masked, in the page and at `/runs/<id>/json`; delete them from the UI to remove them.

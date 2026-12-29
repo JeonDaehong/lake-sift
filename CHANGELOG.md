@@ -239,7 +239,8 @@ Also changed in this release (behavior, not format):
   so two different keys with one hash (about 1 run in 3,700 at 100M rows) would have ended as
   "has duplicate keys", exit 2. Such a finding is now confirmed on the keys themselves.
 - An optional Rust core (`lakesift._rust`) computes the file side's checksums when a file is
-  compared with a database. That scan then takes 25 to 37% of the time (10M rows on 4 cores:
+  compared with a database. The wheels for Linux (x86_64, aarch64), macOS (arm64, x86_64) and
+  Windows (x86_64) contain it; elsewhere `pip` installs a pure Python wheel. That scan then takes 25 to 37% of the time (10M rows on 4 cores:
   4.0 s to 1.4 s). The whole comparison gets faster only where the file side is the slower one.
   Without the module DuckDB computes the same numbers in SQL. The JSON's `"engine"` field says who
   computed each side (`"fingerprint_by"`) and why the Rust core was not used (`"rust_core"`).
@@ -281,8 +282,8 @@ Also changed in this release (behavior, not format):
 ### Added (preview, not a stable API yet)
 
 - `lakesift.engine`: bucket-hash comparison engine for DuckDB sources and Postgres 14+ (read-only,
-  snapshot per pass, recheck of in-flight rows). Python API only: the `lake-sift` command and the
-  GitHub Action do not use it yet.
+  snapshot per pass, recheck of in-flight rows). The `lake-sift` command uses it for
+  `--engine bucket`; calling it from Python is what may still change.
   It follows the same comparison rules as `diff()` (`lakesift.rules`) and refuses, with an error,
   what it cannot decide by them: column pairs compared as text (text vs number, `BOOLEAN` vs
   `INTEGER`, `UUID` vs `VARCHAR`), key pairs of different kinds, `TIME`, `INTERVAL`, LIST, STRUCT
