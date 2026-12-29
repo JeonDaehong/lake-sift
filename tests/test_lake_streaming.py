@@ -482,3 +482,44 @@ def test_the_schema_of_a_remote_parquet_file_does_not_load_its_rows(tmp_path, se
         for name in copies:
             assert r._resource.table(name).columns == ["id", "v"]
     assert len(copies) == 2
+
+
+@pytest.mark.parametrize("args", [[], ["--json"], ["--markdown"], ["--engine", "bucket"]])
+@pytest.mark.parametrize("fails", ["before", "after"])
+def test_an_unchecked_input_read_more_than_once_is_exit_2(tmp_path, monkeypatch, args, fails):
+    """Every query reads a local file again. If its files cannot be listed or timed, a change
+    would go unnoticed, so equal-looking inputs are not reported as equal."""
+    a = _parquet(tmp_path / "a.parquet", {"id": [1], "v": [1]})
+    if fails == "before":
+        monkeypatch.setattr(ParquetSource, "_local_files", lambda self: [])
+    else:  # a check that breaks, not a file that is gone (that is "changed")
+        stamp, calls = ParquetSource.version_stamp, []
+
+        def broken(self):
+            calls.append(1)
+            if len(calls) > 2:  # one per side before the comparison
+                raise RuntimeError("x")
+            return stamp(self)
+
+        monkeypatch.setattr(ParquetSource, "version_stamp", broken)
+    r = runner.invoke(app, [a, a, "-k", "id", *args])
+    assert r.exit_code == 2, r.output
+    assert "read more than once" in " ".join(r.output.split())
+    if args == ["--json"]:
+        assert json.loads(r.stdout)["inputs"]["status"] == "unchecked"
+
+
+def test_an_unchecked_input_read_once_is_only_named(tmp_path, monkeypatch):
+    a = _parquet(tmp_path / "a.parquet", {"id": [1], "v": [1]})
+    monkeypatch.setattr(ParquetSource, "version_stamp", lambda self: {
+        "kind": "parquet", "read": "once", "checked_by": None, "why": "no time"})
+    r = runner.invoke(app, [a, a, "-k", "id"])
+    assert r.exit_code == 0 and "was not checked" in " ".join(r.output.split())
+
+
+def test_other_remote_schemes_are_read_once():
+    from lakesift.sources.parquet import _is_local
+
+    assert _is_local("a/b.parquet") and _is_local("C:/a.parquet") and _is_local("file:///a.parquet")
+    for p in ("s3://b/a.parquet", "az://c/a.parquet", "abfss://c/a.parquet", "hf://d/a.parquet"):
+        assert not _is_local(p)

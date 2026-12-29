@@ -613,10 +613,12 @@ lake-sift records each input's version before reading and checks it again after 
 A changed input is an error (exit 2), also after `--json` has been written; the JSON ends with
 an `"inputs"` field (`"status": "unchanged" | "changed" | "unchecked"`, and per side how it was
 checked), so a reader of the JSON alone can tell. An input that could not be checked (a server
-that does not report size and time, a check that failed, a source without a version) is named on stderr and has
-`"unchecked"` in the JSON. The check of a remote file can miss a rewrite of the same size within
-the same second; since it is read once, the comparison still sees one version of it. In Python,
-`diff()` does not raise: call `result.check_inputs()` after reading the result.
+that does not report size and time, a check that failed) has `"unchecked"` in the JSON. If it
+is read by every query, the result may mix two versions of it, so that is an error too
+(exit 2); if it is read once, stderr names it and the exit code stays. The check of a remote
+file can miss a rewrite of the same size within the same second; since it is read once, the
+comparison still sees one version of it. In Python, `diff()` does not raise: call
+`result.check_inputs()` after reading the result.
 
 Values are masked by default in the report of every output mode *(main only)*: added and
 removed rows show their key, changed cells show key, column and `*** → ***` (a NULL stays
