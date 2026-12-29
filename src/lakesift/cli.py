@@ -247,6 +247,12 @@ def main(
         "Pairs the bucket engine cannot fingerprint go to the sql engine; the output says so. "
         "auto (default): bucket when a side is a database, else sql.",
     ),
+    explain: bool = typer.Option(
+        True, "--explain/--no-explain",
+        help="Name possible causes of the differences (a constant time offset, cut text, "
+        "trailing whitespace, case, lost decimals, NULL against an empty string) with how many "
+        "cells fit each. They still count as differences. Reads the changed cells once more.",
+    ),
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
     ),
@@ -306,6 +312,7 @@ def _main(
     ignore_case: bool,
     memory_limit: str,
     engine: str,
+    explain: bool,
     sample: Optional[int],
     show_values: bool,
     top: int,
@@ -366,6 +373,7 @@ def _main(
                 ignore_case=ignore_case,
                 memory_limit=None if memory_limit.strip().lower() == "none" else memory_limit,
                 engine=engine,
+                explain=explain,
             )
     except Exception as e:
         # DiffError is the expected case; any other exception (read failures, etc.) is
