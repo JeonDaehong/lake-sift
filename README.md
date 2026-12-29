@@ -313,14 +313,15 @@ network in the way.
 
 0.6 reads an Iceberg or Delta table whole into Arrow memory before comparing. Main reads it in
 batches into DuckDB, which spills to disk past `--memory-limit`: Iceberg one data file at a
-time with its delete files applied, Delta through delta-rs. Peak memory then follows the limit
+time with its delete files applied, Delta through delta-rs. Plain Iceberg files are not copied
+at all ([below](#iceberg-files-read-by-duckdb-main-only)). Peak memory then follows the limit
 instead of the table; the price is time.
 
 | 20M rows per side, 6 columns (peak memory · time) | 0.6 way, limit 2 GB | main, limit 2 GB | 0.6 way, limit 500 MB | main, limit 500 MB |
 |---|---|---|---|---|
-| Iceberg v2, same snapshot | 4,744 MB · 2.3 s | 3,162 MB · 4.0 s | 3,355 MB · 4.0 s | 1,412 MB · 5.4 s |
-| Iceberg v2, 1% deleted (position delete files) | 5,570 MB · 4.5 s | 3,190 MB · 6.6 s | 4,061 MB · 6.1 s | 1,318 MB · 8.0 s |
-| Iceberg v3, 1% deleted (deletion vectors) | 5,527 MB · 4.5 s | 3,144 MB · 6.8 s | 4,003 MB · 6.2 s | 1,333 MB · 8.1 s |
+| Iceberg v2, same snapshot (files read by DuckDB) | 5,631 MB · 2.3 s | 2,229 MB · 2.7 s | 4,205 MB · 4.0 s | 733 MB · 4.4 s |
+| Iceberg v2, 1% deleted (position delete files) | 6,528 MB · 4.5 s | 2,900 MB · 6.2 s | 5,179 MB · 6.1 s | 1,466 MB · 8.1 s |
+| Iceberg v3, 1% deleted (deletion vectors) | 6,614 MB · 4.5 s | 2,830 MB · 6.3 s | 5,136 MB · 6.2 s | 1,382 MB · 8.1 s |
 | Delta, same version | 5,027 MB · 2.4 s | 3,385 MB · 4.0 s | 3,592 MB · 4.1 s | 1,586 MB · 5.2 s |
 | Delta, 1% deleted (files rewritten) | 4,913 MB · 2.4 s | 3,324 MB · 4.0 s | 3,445 MB · 4.0 s | 1,540 MB · 5.1 s |
 | Delta, 1% deleted (deletion vectors) | error (exit 2) | 3,076 MB · 4.6 s | error (exit 2) | 1,281 MB · 6.0 s |
@@ -329,11 +330,44 @@ instead of the table; the price is time.
   PyArrow 27.0.0, PyIceberg 0.12.0, deltalake 1.7.0, 2026-12-28. Tables written by Spark 3.5
   (Iceberg 1.9.2, Delta 3.3.2), generated: `id` BIGINT key, INT, DOUBLE, VARCHAR,
   DECIMAL(10,2), VARCHAR; 8 data files. The left side is the table before the delete, the
-  right side the same snapshot or the one after it. `diff()` with counts, median of 3 fresh
+  right side the same snapshot or the one after it. The Iceberg rows were measured again on
+  2026-12-29 with new data of the same shape. `diff()` with counts, median of 3 fresh
   processes; peak memory is the process's maximum resident set size. "0.6 way" is the code
   before this change, at commit `92a8658`.
-- **What it says.** Memory above the limit is about 1 GB of Python, Arrow and library
-  overhead. The extra time is the copy into DuckDB and reading files one at a time.
+- **What it says.** Memory above the limit is at most about 1.4 GB of Python, Arrow and library
+  overhead. The extra time is the copy into DuckDB and reading files one at a time. In the rows
+  with deletes, only the right side is copied.
+
+### Iceberg files read by DuckDB *(main only)*
+
+PyIceberg lists the snapshot's files. If they need nothing more from it, DuckDB reads them itself,
+as it reads any Parquet file: no copy of the table is made, and each query reads only the columns
+it needs. This takes all of:
+
+- the table and its data files are on a local disk, in Parquet, without delete files;
+- every file has exactly the columns of the snapshot being read: the same field ids, names and
+  types in the same order (each file's footer is checked);
+- the columns are boolean, int, long, float, double, decimal, date, timestamp, timestamptz, string
+  or binary, and no `row_filter` is given.
+
+Any other table is read through PyIceberg: one with renamed, added or widened columns that some
+file does not have yet, files matched by a name mapping, `s3://` storage, delete files, nested
+columns. The result is the same (tests compare the two ways on random tables), and the JSON says
+which way each side was read: `"engine": {"read": {"left": {"reader": "duckdb", "data_files": 4},
+"right": {"reader": "pyiceberg", "reason": "the table has delete files"}}}`.
+
+| Tables (per side), 2 GB limit, DuckDB 1.5.6 | Through PyIceberg | Read by DuckDB |
+|---|---|---|
+| 10M rows × 6 columns, 4 files | 1.6 s · 3.2 GB | 1.1 s · 1.6 GB |
+| 10M rows × 6 columns, 200 files | 3.3 s · 2.6 GB | 1.7 s · 1.5 GB |
+| 5M rows × 24 columns, 4 files | 2.7 s · 4.1 GB | 1.5 s · 2.2 GB |
+| 20M rows, 128-character text, 8 files | 6.8 s · 4.2 GB | 3.7 s · 2.8 GB |
+| 1M rows in 1,000 files | 4.3 s · 0.4 GB | 1.7 s · 0.4 GB |
+
+(`m7i.4xlarge`, 16 vCPU, local disk, generated data, SQL engine, faster of 2 runs, 2026-12-29.) With a memory limit far
+below the table's size it can be slower on DuckDB 2.0: the text table at `--memory-limit 300MB` takes 44 s
+instead of 25 s on 2.0.1, with 0.7 GB instead of 1.6 GB of memory. On 1.5.6 it takes 24 s instead
+of 37 s.
 
 ## What it is bad at
 
@@ -346,7 +380,7 @@ Use something else, or wait for the [Roadmap](#roadmap), when:
 - **Tables are very large.** In 0.6 the selected columns of an Iceberg or Delta table are
   loaded whole into memory through Arrow, and hundreds of millions of rows will run out of
   memory. On main *(main only)* they are read in batches into DuckDB, which spills to disk
-  past `--memory-limit`; at the same limit the run takes about 1.3 to 1.7 times as long
+  past `--memory-limit`; at the same limit the run takes about 1.1 to 1.7 times as long
   ([measured](#large-iceberg-and-delta-tables-main-only)). Parquet is scanned lazily (on DuckDB 1.5
   only on main *(main only)*, where a glob of 1,000 files of 1,000 rows takes 1.4 to 4 times as
   long as before: 0.5 s on 1.5.6, 1.6 s on 1.5.0), but memory still grows with rows: 1.9 GB peak for 10M rows × 5 columns on the PC above, and
@@ -685,7 +719,8 @@ lake-sift records each input's version before reading and checks it again after 
 |---|---|---|
 | local Parquet (file, glob, directory) | by every query | size and modification time of each file DuckDB reads |
 | remote Parquet (`s3://`, `https://`, ...) | once, into DuckDB | size and last-modified time of each file, to the second; an ETag is not read |
-| Iceberg | once | the snapshot id of the loaded metadata |
+| Iceberg, read through PyIceberg | once | the snapshot id of the loaded metadata |
+| Iceberg, data files read by DuckDB ([when](#iceberg-files-read-by-duckdb-main-only)) | by every query | the snapshot id, and size and modification time of each data file |
 | Delta | once | the table version loaded first |
 | PostgreSQL | in one transaction | its one `REPEATABLE READ` snapshot: later writes are not seen |
 | Redshift (not yet verified) | in one transaction | the snapshot of its one `READ ONLY` transaction: later writes are not seen |

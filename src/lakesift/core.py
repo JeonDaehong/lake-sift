@@ -1101,6 +1101,12 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             lrel.create_view("l_all", replace=True)
             rrel.create_view("r_all", replace=True)
 
+        # How each side's rows were read, for a source that has more than one way.
+        reads = {side: info for side, src in (("left", left), ("right", right))
+                 if (info := getattr(src, "read_info", None))}
+        if reads:
+            engine_info["read"] = reads
+
         def rows_left() -> tuple[int, int]:
             scanned = engine_info.get("rows")
             if scanned:
