@@ -150,6 +150,14 @@ def fmt_cell_change(c: "CellChange", show_values: bool = False) -> str:
     return f"[{fmt_pairs(c.key)}] {c.column}: {fmt_value(old)} → {fmt_value(new)}{note}"
 
 
+_LATE = {"changed": "changed", "only_left": "only on the left", "only_right": "only on the right"}
+
+
+def fmt_late(k: dict) -> str:
+    """A key set aside by `--changed-after` whose rows differ (`DiffResult.changed_after`)."""
+    return f"[{fmt_pairs(k['key'])}] {_LATE[k['status']]}, set aside"
+
+
 def schema_detail(c: SchemaChange) -> str:
     """Type trailer for a schema change, including its leading separator.
 

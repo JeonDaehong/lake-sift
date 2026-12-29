@@ -26,6 +26,7 @@ from lakesift.explain import describe
 from lakesift.render._shared import (
     DEFAULT_MAX_ROWS,
     fmt_cell_change,
+    fmt_late,
     fmt_row,
     NULL_KEY_NOTE,
     preview_bounds,
@@ -91,6 +92,23 @@ def render_preview_human(
         console.print("  [dim]note: merge-on-read delete files present[/dim]")
 
 
+def _left_out(result: DiffResult, console: Console, max_rows: int, summary_only: bool) -> None:
+    """What the options left out, with the keys `--changed-after` set aside that differ."""
+    if not result.left_out:
+        return
+    console.print("  [dim]left out or counted as equal by options:[/dim]")
+    for item in result.left_out:
+        console.print(f"    {escape(item['text'])}")
+    differing = sum(i["count"] for i in result.left_out if i["what"] == "differing_keys")
+    if summary_only or not differing:
+        return
+    for kind, val in sampled(result.changed_after, differing, max_rows):
+        if kind == "more":
+            console.print(f"  [dim]... +{val} more[/dim]")
+        else:
+            console.print(f"[cyan]?[/cyan] {escape(fmt_late(val))}")
+
+
 def render_human(
     result: DiffResult,
     *,
@@ -105,7 +123,11 @@ def render_human(
     console = console or Console()
 
     if result.is_empty():
-        console.print("[green]= no differences[/green]")
+        if result.left_something_out():
+            console.print("[green]= no differences[/green] in what was compared")
+        else:
+            console.print("[green]= no differences[/green]")
+        _left_out(result, console, max_rows, summary_only)
         return
 
     _schema_lines(result, console)
@@ -136,6 +158,8 @@ def render_human(
         console.print(f"  [dim]no explanations: {escape(found.why or '')}[/dim]")
     if found is not None and found.note:
         console.print(f"  [dim]explanations not looked for: {escape(found.note)}[/dim]")
+
+    _left_out(result, console, max_rows, summary_only)
 
     if summary_only:
         return

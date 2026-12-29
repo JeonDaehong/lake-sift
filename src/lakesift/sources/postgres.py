@@ -38,7 +38,7 @@ precision``, ``boolean``, text types, ``date``, ``timestamp``, ``timestamptz``, 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Sequence
 
 from lakesift.redact import redact_error
@@ -294,6 +294,15 @@ class PostgresSource:
         """Column -> the DuckDB type it is read as; a type with no exact counterpart keeps
         its PostgreSQL name (such a column can be shown, not compared)."""
         return {c.name: c.duck_type or c.pg_type for c in self.column_reads()}
+
+    def read_json_as_text(self, columns: Sequence[str]) -> None:
+        """Read these ``json``/``jsonb`` columns as their text, for a comparison that knows they
+        hold JSON (``--json-columns``). Other types stay as they are."""
+        self._reads = [
+            replace(c, duck_type="VARCHAR", reason=None)
+            if c.name in columns and c.pg_type in ("json", "jsonb") else c
+            for c in self.column_reads()
+        ] if columns else self._reads
 
     # -- reading -------------------------------------------------------------------------
     def refuse_inexact(self, compared: Sequence[str]) -> None:
