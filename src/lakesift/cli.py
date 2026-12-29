@@ -43,7 +43,7 @@ from lakesift.sources.sql import SqlSchemaSource
 
 app = typer.Typer(
     add_completion=False,
-    help="Diff two datasets at the cell level (Parquet · Iceberg · Delta · PostgreSQL).",
+    help="Diff two datasets at the cell level (Parquet · Iceberg · Delta · PostgreSQL · Redshift · Databricks).",
     epilog="Run `lake-sift web` to launch the web UI (needs `pip install lake-sift[web]`).",
 )
 
@@ -51,7 +51,9 @@ _ICEBERG_PREFIX = "iceberg:"
 _DELTA_PREFIX = "delta:"
 _SQL_PREFIX = "sql:"
 _POSTGRES_PREFIX = "postgres:"
-_DATABASE_PREFIXES = (_POSTGRES_PREFIX,)
+_REDSHIFT_PREFIX = "redshift:"
+_DATABRICKS_PREFIX = "databricks:"
+_DATABASE_PREFIXES = (_POSTGRES_PREFIX, _REDSHIFT_PREFIX, _DATABRICKS_PREFIX)
 
 
 def _split(value: Optional[str]) -> Optional[list[str]]:
@@ -71,10 +73,18 @@ def _source(spec: str, *, upstreams: Optional[dict[str, str]] = None, dialect: s
       `--upstream NAME=SOURCE` for each table the query reads; --schema-only only)
     - `postgres:[<service>/][<schema>.]<table>` -> PostgresSource (connection from the
       PG* environment variables, pg_service.conf and .pgpass; never from the operand)
+    - `redshift:[<service>/][<schema>.]<table>` -> RedshiftSource (connection from the
+      REDSHIFT_* environment variables or pg_service.conf)
+    - `databricks:[<profile>/]<catalog>.<schema>.<table>[@<version>]` -> DatabricksSource
+      (connection from the DATABRICKS_* environment variables or .databrickscfg)
     - anything else -> ParquetSource (file path or glob)
     """
     if spec.startswith(_POSTGRES_PREFIX):
         return _postgres_source(spec[len(_POSTGRES_PREFIX):])
+    if spec.startswith(_REDSHIFT_PREFIX):
+        return _redshift_source(spec[len(_REDSHIFT_PREFIX):])
+    if spec.startswith(_DATABRICKS_PREFIX):
+        return _databricks_source(spec[len(_DATABRICKS_PREFIX):])
     if spec.startswith(_ICEBERG_PREFIX):
         return _iceberg_source(spec[len(_ICEBERG_PREFIX):])
     if spec.startswith(_DELTA_PREFIX):
@@ -91,6 +101,25 @@ def _postgres_source(rest: str) -> Source:
         return PostgresSource.from_spec(rest)
     except PostgresSpecError as e:
         raise DiffError(f"PostgreSQL source format: postgres:[<service>/][<schema>.]<table> ({e})")
+
+
+def _redshift_source(rest: str) -> Source:
+    from lakesift.sources.redshift import RedshiftSource, RedshiftSpecError
+
+    try:
+        return RedshiftSource.from_spec(rest)
+    except RedshiftSpecError as e:
+        raise DiffError(f"Redshift source format: redshift:[<service>/][<schema>.]<table> ({e})")
+
+
+def _databricks_source(rest: str) -> Source:
+    from lakesift.sources.databricks import DatabricksSource, DatabricksSpecError
+
+    try:
+        return DatabricksSource.from_spec(rest)
+    except DatabricksSpecError as e:
+        raise DiffError("Databricks source format: "
+                        f"databricks:[<profile>/]<catalog>.<schema>.<table>[@<version>] ({e})")
 
 
 def _parse_upstreams(items: Optional[list[str]]) -> dict[str, str]:
@@ -185,11 +214,11 @@ def _version_callback(value: bool) -> None:
 def main(
     left: str = typer.Argument(
         ...,
-        help="Base (before) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>] · postgres:[<service>/][<schema>.]<table>",
+        help="Base (before) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>] · postgres:[<service>/][<schema>.]<table> · redshift:[<service>/][<schema>.]<table> · databricks:[<profile>/]<catalog>.<schema>.<table>[@<ver>]",
     ),
     right: str = typer.Argument(
         ...,
-        help="Compared (after) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>] · postgres:[<service>/][<schema>.]<table>",
+        help="Compared (after) source: Parquet path · iceberg:<catalog>/<ns>.<table>[@<snap|ref>[^]] · delta:<path>[@<ver>] · postgres:[<service>/][<schema>.]<table> · redshift:[<service>/][<schema>.]<table> · databricks:[<profile>/]<catalog>.<schema>.<table>[@<ver>]",
     ),
     key: Optional[str] = typer.Option(None, "--key", "-k", help="Row identity key (comma-separated)"),
     exclude: Optional[str] = typer.Option(None, "--exclude", "-x", help="Columns to exclude from comparison"),
@@ -269,7 +298,7 @@ def main(
         help="Show the version and exit.",
     ),
 ) -> None:
-    """Diff two datasets at the cell level (Parquet, Iceberg, Delta, PostgreSQL).
+    """Diff two datasets at the cell level (Parquet, Iceberg, Delta, PostgreSQL, Redshift, Databricks).
 
     For a reproducible diff, pin an immutable point in time on each side: a Parquet
     file, an Iceberg snapshot id (@1042), or a Delta version (@12). A moving Iceberg
@@ -464,8 +493,10 @@ def _report_engine(err: Console, info: Optional[dict]) -> None:
         if label in db:
             d = db[label]
             snap = d.get("snapshot") or {}
+            how = (f"at {snap['isolation']}" if "version" in snap
+                   else f"in one {snap.get('isolation', '?')} read-only transaction")
             err.print(escape(f"{label}: read {d.get('rows_read', 0)} row(s) from {d.get('source')} "
-                             f"in one {snap.get('isolation', '?')} read-only transaction"
+                             f"{how}"
                              + (" (snapshot shared by both sides)" if db.get("shared_snapshot")
                                 else "")))
 

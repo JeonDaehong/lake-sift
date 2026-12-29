@@ -20,10 +20,12 @@ from lakesift.core import diff, schema_diff
 from lakesift.preview import PreviewResult, preview
 from lakesift.result import CellChange, DiffResult, SchemaChange
 from lakesift.sources.base import DataFileStats
+from lakesift.sources.databricks import DatabricksSource
 from lakesift.sources.delta import DeltaSource
 from lakesift.sources.iceberg import IcebergSource
 from lakesift.sources.parquet import ParquetSource
 from lakesift.sources.postgres import PostgresSource
+from lakesift.sources.redshift import RedshiftSource
 from lakesift.sources.sql import SqlSchemaSource
 
 __all__ = [
@@ -41,6 +43,8 @@ __all__ = [
     "IcebergSource",
     "DeltaSource",
     "PostgresSource",
+    "RedshiftSource",
+    "DatabricksSource",
     "SqlSchemaSource",
 ]
 __version__ = "0.6.1"
