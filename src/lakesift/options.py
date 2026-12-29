@@ -241,7 +241,30 @@ def canonical_json(text: str) -> str | None:
     return out if not text[pos:].strip(" \t\n\r") else None
 
 
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise _NotJson  # equal keys: their order counts
+    return out
+
+
+def _refuse(_: str) -> None:
+    raise _NotJson  # NaN, Infinity
+
+
+# Numbers stay as written, in a tuple so that 1 is not "1".
+_FAST = json.JSONDecoder(object_pairs_hook=_unique, parse_int=lambda s: (s,),
+                         parse_float=lambda s: (s,), parse_constant=_refuse)
+
+
 def same_json(a: str, b: str) -> bool:
+    """Whether both are JSON and have the same `canonical_json`. Without a backslash a string is
+    its own spelling, so Python's parser, many times faster, can tell."""
+    if "\\" not in a and "\\" not in b and a.count("[") + a.count("{") <= _MAX_DEPTH:
+        try:
+            return _FAST.decode(a) == _FAST.decode(b)
+        except (ValueError, RecursionError):
+            pass
     ca = canonical_json(a)
     return ca is not None and ca == canonical_json(b)
 
