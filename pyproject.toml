@@ -18,7 +18,7 @@ classifiers = [
     "Topic :: Database",
 ]
 dependencies = [
-    "duckdb>=0.10",
+    "duckdb>=1.5",  # the oldest version the tests run on in CI
     # DuckDB 1.x imports pytz to hand TIMESTAMPTZ values to Python (sample rows in reports);
     # without it a diff of a TIMESTAMPTZ column fails with "Required module 'pytz'".
     "pytz>=2020.1",

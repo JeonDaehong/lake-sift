@@ -25,6 +25,7 @@ import json
 import re
 import time
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -40,7 +41,7 @@ OLD_T, NEW_T = "00:00:00.000000001", "00:00:00.000000002"
 
 
 @pytest.fixture()
-def pair(tmp_path):
+def files(tmp_path):
     left = pa.table(
         {
             "id": [1, 2],
@@ -59,6 +60,25 @@ def pair(tmp_path):
     pq.write_table(left, lp)
     pq.write_table(right, rp)
     return str(lp), str(rp)
+
+
+def _reads_time_ns(path) -> bool:
+    return str(duckdb.read_parquet(path).types[2]) == "TIME_NS"
+
+
+@pytest.fixture()
+def pair(files):
+    if not _reads_time_ns(files[0]):
+        pytest.skip("this DuckDB reads a nanosecond TIME as microseconds")
+    return files
+
+
+def test_a_duckdb_that_drops_nanoseconds_is_refused(files):
+    """Some 1.5 versions read a nanosecond TIME as microseconds: an error, never "same"."""
+    if _reads_time_ns(files[0]):
+        pytest.skip("this DuckDB keeps the nanoseconds")
+    r = CliRunner().invoke(app, [*files, "--key", "id"])
+    assert r.exit_code == 2 and "nanosecond" in r.output
 
 
 def _cli(*args):
