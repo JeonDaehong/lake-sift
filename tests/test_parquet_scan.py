@@ -354,3 +354,107 @@ def test_a_full_disk_is_not_tried_again(tmp_path, attempts):
     with pytest.raises(duckdb.OutOfMemoryException):
         diff(*_pair(tmp_path), ["id"])
     assert attempts == [None]
+
+
+# --- NaN, which many writers leave out of a column's min and max --------------------------------
+
+NAN = float("nan")
+
+
+def _nan_files(folder, value, *, composite=False, repeat=1):
+    """A row group whose key is NaN or -5, with only -5 in its statistics, and 20,000 other keys."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    folder.mkdir()
+    rows = [[NAN, -5.0], [value, 1]]
+    rows = [r[:1] * (repeat - 1) + r for r in rows]
+    for name, (k, v) in {"a": rows, "b": ([float(i) for i in range(20000)] + [19999.0] * (repeat - 1),
+                                          [1] * (19999 + repeat))}.items():
+        t = pa.table({"g": [0] * len(k), "k": pa.array(k, pa.float64()), "v": v})
+        pq.write_table(t if composite else t.drop_columns(["g"]), folder / f"{name}.parquet")
+    stats = pq.read_metadata(folder / "a.parquet").row_group(0).column(1 if composite else 0).statistics
+    assert (stats.min, stats.max) == (-5.0, -5.0)
+    return str(folder / "*.parquet")
+
+
+@pytest.mark.parametrize("engine", ["sql", "bucket"])
+@pytest.mark.parametrize("composite", [False, True])
+@pytest.mark.parametrize("repeat", [1, 2])
+def test_a_changed_row_with_a_nan_key_is_found(tmp_path, engine, composite, repeat):
+    left = _nan_files(tmp_path / "l", 1, composite=composite, repeat=repeat)
+    right = _nan_files(tmp_path / "r", 2, composite=composite, repeat=repeat)
+    args = ["-k", "g,k" if composite else "k", "--engine", engine, "--json"]
+    r = runner.invoke(app, [left, right, *args, *(["--allow-duplicates"] if repeat > 1 else [])])
+    assert r.exit_code == 1, r.output
+    s = json.loads(r.stdout)["summary"]
+    assert (s["changed"], s["added"], s["removed"]) == ((1, 0, 0) if repeat == 1 else (0, repeat, repeat))
+
+
+@pytest.mark.parametrize("engine", ["sql", "bucket"])
+def test_changed_keys_beside_a_nan_key(tmp_path, engine):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pq.write_table(pa.table({"k": [NAN, 1.0], "v": [1, 1]}), tmp_path / "l.parquet")
+    pq.write_table(pa.table({"k": [NAN, 5.0], "v": [2, 1]}), tmp_path / "r.parquet")
+    with diff(*(ParquetSource(str(tmp_path / f"{n}.parquet")) for n in "lr"), ["k"], engine=engine) as r:
+        s = r.summary()
+    assert (s["added"], s["removed"], s["changed"]) == (1, 1, 1)
+
+
+class _InMemory:
+    """The same rows from a DuckDB table, which has no file statistics to go by."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def to_relation(self, con, *, columns=None):
+        name = f"mem_{abs(hash(self.path))}"
+        con.execute(f"CREATE OR REPLACE TABLE {name} AS SELECT * FROM read_parquet('{self.path}')")
+        rel = con.table(name)
+        return rel if columns is None else rel.select(*columns)
+
+
+@pytest.mark.parametrize("seed", range(int(os.environ.get("LAKESIFT_NAN_SEEDS", "40"))))
+def test_float_keys_do_not_depend_on_file_statistics(tmp_path, monkeypatch, seed):
+    """Small row groups and many buckets, so that each query wants few of them."""
+    import random
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.setattr(core, "_BUCKET_ROWS", 2)
+    rng = random.Random(seed)
+    zero = rng.choice([0.0, -0.0])
+    keys = [NAN, zero] + [float(i) for i in rng.sample([*range(-50, 0), *range(1, 50)], rng.randint(6, 40))]
+    if rng.random() < 0.5:
+        keys.sort(key=lambda k: (k != k, k))
+    rows = [(k, rng.choice([0, 1]), rng.choice([1.0, NAN, -0.0])) for k in keys]
+    dup = rng.random() < 0.3
+    if dup:
+        rows += rng.sample(rows, 3)
+    other = [(-k if k == 0 else k, g, 9.0 if (k != k or k == 0) and rng.random() < 0.6 else v) for k, g, v in rows]
+    if rng.random() < 0.5:
+        rng.shuffle(other)
+    if rng.random() < 0.2:
+        other.pop()
+    size, ty = rng.choice([1, 2, 3, 8]), rng.choice([pa.float32(), pa.float64()])
+    paths = []
+    for name, data in (("l", rows), ("r", other)):
+        k, g, v = zip(*data)
+        t = pa.table({"k": pa.array(k, ty), "g": pa.array(g, pa.int64()), "v": pa.array(v, pa.float64())})
+        paths.append(str(tmp_path / f"{name}.parquet"))
+        if rng.random() < 0.7:
+            pq.write_table(t, paths[-1], row_group_size=size)
+        else:  # with bloom filters
+            duckdb.connect().from_arrow(t).query(
+                "t", f"COPY t TO '{paths[-1]}' (FORMAT parquet, ROW_GROUP_SIZE {size})")
+    for key in (["k"], ["g", "k"]):
+        for engine in ("sql", "bucket"):
+            got = []
+            for source in (ParquetSource, _InMemory):
+                with diff(*map(source, paths), key, engine=engine, allow_duplicates=dup) as r:
+                    s = r.summary()
+                    got.append([s[x] for x in ("added", "removed", "changed", "changed_cells")])
+            assert got[0] == got[1], (key, engine)
