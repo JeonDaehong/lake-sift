@@ -134,6 +134,17 @@ jobs:
         run: |
           cp checkout/.github/scripts/check_install.py .
           "$bin/python" check_install.py rust
+      # pgserver, which the tests use elsewhere, has no time zones on Windows, not even UTC.
+      - name: Start the runner's own PostgreSQL
+        if: matrix.python == '3.10' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-Service postgresql-x64-14 -StartupType Manual
+          Start-Service postgresql-x64-14
+          $env:PGPASSWORD = 'root'
+          & "$env:PGBIN\createdb.exe" -h 127.0.0.1 -U postgres -E UTF8 -T template0 --locale=C lakesift
+          if ($LASTEXITCODE) { exit 1 }
+          "LAKESIFT_TEST_PG_URI=postgresql://postgres:root@127.0.0.1:5432/lakesift" >> $env:GITHUB_ENV
       # The checkout's src/ is not on the path: these run against the installed wheel.
       - name: Tests of the Rust core
         if: matrix.python == '3.10'
@@ -144,7 +155,7 @@ jobs:
         env:
           LAKESIFT_TEST_RUST: "1"
       - name: Tests of the temporary files, the comparison and the command line on Windows
-        if: matrix.python == '3.10' && runner.os == 'Windows'
+        if: ${{ !cancelled() && matrix.python == '3.10' && runner.os == 'Windows' }}
         run: |
           "$bin/python" -m pytest -q -rs tests/test_spill_dir.py tests/test_diff.py tests/test_cli.py
 
@@ -176,10 +187,9 @@ jobs:
       - name: The pure wheel and the source package work, and never call cargo
         run: |
           mkdir nocargo
-          for tool in cargo rustc rustup; do
-            printf '#!/bin/sh\ntouch "%s/called"\nexit 1\n' "$PWD" > "nocargo/$tool"
-            chmod +x "nocargo/$tool"
-          done
+          # Only cargo: pip itself runs `rustc --version`, to report it to the package index.
+          printf '#!/bin/sh\ntouch "%s/called"\nexit 1\n' "$PWD" > nocargo/cargo
+          chmod +x nocargo/cargo
           export PATH="$PWD/nocargo:$PATH"
           cp checkout/.github/scripts/check_install.py .
           for file in dist/*-py3-none-any.whl dist/*.tar.gz; do
