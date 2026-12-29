@@ -514,6 +514,7 @@ def _store() -> "duckdb.DuckDBPyConnection":
     """Private DuckDB for T4; capped memory, spills to a directory of its own."""
     con = duckdb.connect()
     con.execute("SET memory_limit = '1GB'")
+    con.execute("SET enable_progress_bar = false")  # see core.connect
     _spill.attach(con)
     con.execute("SET preserve_insertion_order = false")
     return con

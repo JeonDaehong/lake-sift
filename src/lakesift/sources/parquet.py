@@ -159,6 +159,7 @@ class ParquetSource:
             import duckdb
 
             con = duckdb.connect()
+            con.execute("SET enable_progress_bar = false")  # see core.connect
             try:
                 configure_remote_io(con, self.path)
                 rows = con.execute(

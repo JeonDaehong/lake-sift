@@ -372,3 +372,15 @@ def test_values_the_console_cannot_encode_do_not_crash(tmp_path):
     r = _run_cp949(a, b, "-k", "id", "--show-values")
     assert r.returncode == 1, r.stderr.decode("cp949", "replace")
     assert b"\\u2014" in r.stdout
+
+
+def test_no_progress_bar_on_stdout():
+    """DuckDB turns it on where `__main__` is not a file, as here, and prints it to stdout."""
+    import subprocess
+    import sys
+
+    code = ("import duckdb\nfrom lakesift import core\nfrom lakesift.engine import bucket\n"
+            "q = \"SELECT current_setting('enable_progress_bar')\"\n"
+            "print(*(c.execute(q).fetchone()[0] for c in (duckdb.connect(), core.connect(), bucket._store())))")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.stdout.split() == ["True", "False", "False"], r.stderr

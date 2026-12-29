@@ -157,6 +157,7 @@ jobs:
       - name: Tests of the temporary files, the comparison and the command line on Windows
         if: ${{ !cancelled() && matrix.python == '3.10' && runner.os == 'Windows' }}
         run: |
+          "$bin/python" -m pip install -q "sqlglot>=25"
           "$bin/python" -m pytest -q -rs tests/test_spill_dir.py tests/test_diff.py tests/test_cli.py
 
   install-without-rust:
