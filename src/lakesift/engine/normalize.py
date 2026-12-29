@@ -31,8 +31,10 @@ import datetime as _dt
 import decimal
 import hashlib
 import math
+import re
 import uuid as _uuid
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any, Iterable, Sequence
 
 from lakesift import rules
@@ -81,11 +83,19 @@ _OWN_MODE = {
     BLOB: M_BLOB,
 }
 
+
+def own_mode(family: str) -> str:
+    """The mode a value of ``family`` is compared in with its own kind."""
+    return _OWN_MODE[family]
+
+
 NULL_TOKEN = "N"
 FIELD_SEP = ","
 # canonical texts of these modes never contain a quote, so SQL may skip escaping them
 QUOTE_FREE_MODES = frozenset({M_EXACT, M_FLOAT, M_BOOL, M_DATE, M_TS_US, M_TS_NS, M_UUID, M_BLOB,
                               M_FLOAT_RT, M_FLOAT32_RT, M_DATE_US, M_DATE_NS, M_US_AS_NS})
+# canonical texts of these modes have no length limit
+UNBOUNDED_MODES = frozenset({M_TEXT, M_BLOB})
 EXACT_AS_FLOAT_MODES = frozenset({M_FLOAT_RT, M_FLOAT32_RT})
 # DuckDB type each family stands for when a caller gives families only
 _TYPE_OF = {INT: "BIGINT", DECIMAL: "DECIMAL(38,10)", FLOAT: "DOUBLE", BOOL: "BOOLEAN",
@@ -254,6 +264,40 @@ def canon_float(v: float) -> str:
     if v == 0:
         return "0"
     return format(v, ".16e")
+
+
+def float_fp_text(v: float) -> str:
+    """Reference for :meth:`Dialect.float_fp`: ``[-]MpE`` with ``|v| = M * 2^(E-52)``, or
+    '0', 'NaN', 'Inf', '-Inf'."""
+    v = float(v)
+    if math.isnan(v) or math.isinf(v) or v == 0:
+        return canon_float(v)
+    m, k = math.frexp(abs(v))  # |v| = m * 2^k, 0.5 <= m < 1
+    e = k - 2 if m < math.sqrt(0.5) else k - 1
+    # split so that no step leaves the double range; M is an integer below 2^54
+    big = math.ldexp(m, k + 52 - e)
+    return f"{'-' if v < 0 else ''}{int(big)}p{e}"
+
+
+_FLOAT_FP = re.compile(r"(-?)(\d{1,17})p(-?\d{1,4})")
+
+
+def float_from_fp(text: str) -> float:
+    """The double :func:`float_fp_text` printed. ValueError when ``text`` is not such a text or
+    names no double exactly."""
+    if text in ("0", "NaN", "Inf", "-Inf"):
+        return float(text)
+    m = _FLOAT_FP.fullmatch(text)
+    if m is None:
+        raise ValueError("not a printed double")
+    mant, e = int(m.group(2)), int(m.group(3))
+    try:
+        v = math.ldexp(mant, e - 52)
+    except OverflowError:
+        raise ValueError("not a double") from None
+    if v == 0 or math.isinf(v) or Fraction(v) != Fraction(mant) * Fraction(2) ** (e - 52):
+        raise ValueError("not a double")
+    return -v if m.group(1) else v
 
 
 def canon_exact(v: Any) -> str:

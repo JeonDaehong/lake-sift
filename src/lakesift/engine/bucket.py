@@ -182,7 +182,8 @@ class _SideSQL:
     """
 
     def __init__(self, side: Side, key: Sequence[str], key_plans: Sequence[n.ColumnPlan],
-                 col_plans: Sequence[n.ColumnPlan], left: bool, strategy: str) -> None:
+                 col_plans: Sequence[n.ColumnPlan], left: bool, strategy: str,
+                 digest: bool = False) -> None:
         d = side.dialect
         self.side, self.d, self.strategy = side, d, strategy
 
@@ -195,16 +196,14 @@ class _SideSQL:
             f = d.fp_canon if fp else d.canon
             return f(d.quote(plan.name), fam, mode(plan), typ)
 
-        def fields(plans, fp):
-            return [d.field(canon(p, fp), mode(p)) for p in plans]
+        def fields(plans):
+            return [d.field(canon(p, True), mode(p), digest) for p in plans]
 
-        self.key_canon = [canon(p) for p in key_plans]
-        self.col_canon = [canon(p) for p in col_plans]
-        # bucket-scan fingerprint text (exact but cheaper float form) ...
-        self.key_text = d.concat(fields(key_plans, True))
-        self.full_text = d.concat(fields(key_plans, True) + fields(col_plans, True))
-        # ... and the canonical text of the compared columns (matches the fetched rows)
-        self.row_text = d.concat(fields(col_plans, False))
+        self._canon = lambda plans: [canon(p) for p in plans]
+        self._key_plans, self._col_plans = key_plans, col_plans
+        # bucket-scan fingerprint text (exact but cheaper float form)
+        self.key_text = d.concat(fields(key_plans))
+        self.full_text = d.concat(fields(key_plans) + fields(col_plans))
         self.null_key = " OR ".join(f"{d.quote(k)} IS NULL" for k in key)
         # Both sides must bucket alike, so the test reads the types of both sides.
         self.int_key = (len(key_plans) == 1 and n.fits_int64(key_plans[0].left_type)
@@ -217,6 +216,15 @@ class _SideSQL:
         self.key_cols = [d.quote(k) for k in key]
         self.key_typed = typed(key_plans)
         self.all_typed = self.key_typed + typed(col_plans)
+
+    # canonical text of the fetched rows (compare() only)
+    @property
+    def key_canon(self) -> list[str]:
+        return self._canon(self._key_plans)
+
+    @property
+    def col_canon(self) -> list[str]:
+        return self._canon(self._col_plans)
 
     def bucket_expr(self, buckets: int) -> str:
         """Bucket of a raw source row (same function on both sides)."""
@@ -303,6 +311,21 @@ def _plans(left: Side, right: Side, key: Sequence[str], columns: Sequence[str] |
                 raise EngineError(f"column {p.name!r}: a {dialect.name} decimal cannot be compared "
                                   "with a float exactly; cast one side first")
     return key_plans, col_plans, only_left, only_right
+
+
+# Upper bound of one field in the row text when text enters it as its md5 (a decimal of 38
+# digits, a float, a timestamp in nanoseconds, quotes and separator).
+_FIELD_BYTES = 64
+
+
+def _digest_text(left: Side, right: Side, plans: Sequence[n.ColumnPlan]) -> bool:
+    """Whether text values enter the row text as their md5, on both sides alike: one engine has
+    a limit on string length. EngineError when even so a row could exceed it."""
+    limits = [d.max_text for d in (left.dialect, right.dialect) if d.max_text is not None]
+    if limits and len(plans) * _FIELD_BYTES > min(limits):
+        raise EngineError(f"{len(plans)} columns make a row text longer than the {min(limits)} "
+                          "bytes a string can hold")
+    return bool(limits)
 
 
 # How likely it is that a bucket with a difference has equal checksums on both sides, if the row
@@ -445,6 +468,9 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
     key = list(key)
     if not key:
         raise EngineError("the bucket engine needs a key")
+    for s in (left, right):
+        if not s.supports_compare:
+            raise EngineError(f"compare() does not read {s.dialect.name} tables; use lakesift.diff")
     t0 = time.time()
     key_plans, col_plans, only_left, only_right = _plans(left, right, key, columns, exclude)
     strategy = opt.fingerprint
@@ -457,8 +483,9 @@ def compare(left: Side, right: Side, key: Sequence[str], *, columns: Sequence[st
     elif strategy == "native" and not (same_types and left.dialect.name == right.dialect.name):
         raise EngineError("the native fingerprint needs the same engine and the same column "
                           "types on both sides; use the portable one")
-    lsql = _SideSQL(left, key, key_plans, col_plans, left=True, strategy=strategy)
-    rsql = _SideSQL(right, key, key_plans, col_plans, left=False, strategy=strategy)
+    digest = _digest_text(left, right, key_plans + col_plans)
+    lsql = _SideSQL(left, key, key_plans, col_plans, left=True, strategy=strategy, digest=digest)
+    rsql = _SideSQL(right, key, key_plans, col_plans, left=False, strategy=strategy, digest=digest)
     col_names = [p.name for p in col_plans]
 
     if opt.buckets:
@@ -596,6 +623,8 @@ class BucketScan:
     duplicate_keys: dict[str, int]
     fingerprint: str
     seconds: float
+    counts_left: dict[int, int] = field(default_factory=dict)  # bucket -> rows
+    counts_right: dict[int, int] = field(default_factory=dict)
 
     @property
     def collision_bound(self) -> float:
@@ -625,8 +654,9 @@ def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
     elif strategy == "native" and not (same_types and left.dialect.name == right.dialect.name):
         raise EngineError("the native fingerprint needs the same engine and the same column "
                           "types on both sides; use the portable one")
-    lsql = _SideSQL(left, key, key_plans, col_plans, left=True, strategy=strategy)
-    rsql = _SideSQL(right, key, key_plans, col_plans, left=False, strategy=strategy)
+    digest = _digest_text(left, right, key_plans + col_plans)
+    lsql = _SideSQL(left, key, key_plans, col_plans, left=True, strategy=strategy, digest=digest)
+    rsql = _SideSQL(right, key, key_plans, col_plans, left=False, strategy=strategy, digest=digest)
     if opt.buckets:
         nb = int(opt.buckets)
     else:
@@ -651,4 +681,5 @@ def scan_buckets(left: Side, right: Side, key: Sequence[str], *,
         duplicate_keys={"left": sum(v[0] - v[3] for v in lb.values()) if opt.verify_key_unique else 0,
                         "right": sum(v[0] - v[3] for v in rb.values()) if opt.verify_key_unique else 0},
         fingerprint=strategy, seconds=time.time() - t0,
+        counts_left={b: v[0] for b, v in lb.items()}, counts_right={b: v[0] for b, v in rb.items()},
     )

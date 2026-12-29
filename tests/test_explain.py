@@ -541,6 +541,12 @@ def test_postgres_gives_the_same_explanations(server, tmp_path, monkeypatch, see
                         for c, v in ((c, r[c]) for c in ("k", *ts))]
                 conn.execute(f"INSERT INTO ex_{name} VALUES ({', '.join(['%s'] * len(vals))})", vals)
             specs.append(f"postgres:ex_{name}")
+    _check_both_engines(specs, types, left, right, sides)
+
+
+def _check_both_engines(specs, types, left, right, sides):
+    """The explanations of both engines against the count in Python; ``sides`` says which are in
+    a database."""
     found = {}
     for engine in ("sql", "bucket"):
         code, out, err = _run(*specs, "-k", "k", "--json", "--engine", engine)
@@ -551,7 +557,7 @@ def test_postgres_gives_the_same_explanations(server, tmp_path, monkeypatch, see
         assert found[engine]["status"] == "done", found[engine]
     want = _want(types, left, right)
     sql, bucket = _got(found["sql"]["items"]), _got(found["bucket"]["items"])
-    if sides != "left":  # with PostgreSQL alone on the left an offset's start is looked up on the right
+    if sides != "left":  # with a database alone on the left an offset's start is looked up on the right
         assert sql == want
     assert found["sql"]["notes"] == []
     # The bucket engine leaves equal buckets in the database, and says what that hides.
