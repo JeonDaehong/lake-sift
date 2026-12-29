@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 — unreleased
+## 0.7.0 — 2026-12-29
 
 ### BREAKING — read this before upgrading
 
@@ -98,18 +98,21 @@ Also changed in this release (behavior, not format):
   `--memory-limit`. Now each query reads the files, as with DuckDB 2.0. Two files of 20M rows under
   the 2 GB limit, DuckDB 1.5.6: 9.9 GB peak and 22 s before, 3.0 GB and 5.5 s now. With DuckDB 1.5
   a glob of very many small files gets slower.
-- Iceberg tables are compared faster and with less memory when their files need nothing from
-  PyIceberg: DuckDB then reads the data files itself. 10M rows in 200 files, DuckDB 1.5.6: 3.3 s
-  and 2.6 GB before, 1.7 s and 1.5 GB now. That is a table on a local disk, in Parquet, without
-  delete files, whose every file has the current columns (field ids, names, types), all of plain
-  types. Any other table is read through PyIceberg as before. The JSON's `"engine"` field says
-  which way each side was read and why (`"read"`).
+- Iceberg tables whose files need nothing from PyIceberg are compared faster and with less memory:
+  DuckDB then reads the data files itself. 10M rows in 200 files, DuckDB 1.5.6: 1.7 s and 1.5 GB,
+  through PyIceberg 3.3 s and 2.6 GB. That is a table on a local disk, in Parquet, without delete
+  files, whose every file has the current columns (field ids, names, types), all of plain types.
+  Any other table is read through PyIceberg as before. The JSON's `"engine"` field says which way
+  each side was read and why (`"read"`).
 - When DuckDB runs out of memory, the comparison starts over with half the threads, down to one,
   instead of failing at once (exit 2). Not when a side is a database, which would be read twice.
 - lake-sift runs that spilled to disk at the same time shared one directory, and with DuckDB 1.5
   they crashed. Each run now has a directory of its own in the system's temp directory, readable
   by its user only, and removes it when it ends, fails or is interrupted. `--memory-limit none`
   spills there too, no longer to `.tmp` in the current directory.
+- Used from `python -c`, a notebook or a prompt, a comparison of more than about two seconds could
+  print DuckDB's progress bar to stdout, in the middle of JSON written there. The `lake-sift`
+  command did not.
 - An Iceberg snapshot with equality delete files is an error (exit 2) that says so, instead of
   PyIceberg's raw message. PyIceberg cannot apply them, so its rows cannot be read exactly.
 - A `DECIMAL` compared with a `FLOAT` or `DOUBLE` went through DuckDB's casts between them,
@@ -231,20 +234,21 @@ Also changed in this release (behavior, not format):
   read-only transaction, Databricks at one Delta version. Row-level security, masked columns,
   views, a table replaced meanwhile, a result cut short, and a service that prints known values
   differently than documented are errors (exit 2).
-- Comparing with a PostgreSQL table is about three times as fast (10M rows with a primary key:
-  29.1 s to 8.5 s; without one 9.8 to 10.4 s). Duplicate keys are now looked for in a query of their
-  own, or not at all when a unique index already guarantees that there are none; the JSON's
-  `"engine"` field says which (`"duplicate_key_check"`).
+- Comparing a Parquet file with a PostgreSQL table of 10M rows takes 8.5 s with a primary key and
+  9.8 to 10.4 s without one. Duplicate keys are looked for in a query of their own, or not at all
+  when a unique index already guarantees that there are none; the JSON's `"engine"` field says
+  which (`"duplicate_key_check"`).
 - `--engine bucket` told the keys of a file apart by 64-bit hashes when it looked for duplicates,
   so two different keys with one hash (about 1 run in 3,700 at 100M rows) would have ended as
   "has duplicate keys", exit 2. Such a finding is now confirmed on the keys themselves.
 - An optional Rust core (`lakesift._rust`) computes the file side's checksums when a file is
-  compared with a database. That scan then takes 25 to 37% of the time (10M rows on 4 cores:
-  4.0 s to 1.4 s). The whole comparison gets faster only where the file side is the slower one.
-  Without the module DuckDB computes the same numbers in SQL. The JSON's `"engine"` field says who
-  computed each side (`"fingerprint_by"`) and why the Rust core was not used (`"rust_core"`).
-  `LAKESIFT_RUST=0` turns it off. Building it from source needs `LAKESIFT_BUILD_RUST=1` and a
-  Rust toolchain.
+  compared with a database. The wheels for Linux (x86_64, aarch64), macOS (arm64, x86_64) and
+  Windows (x86_64) contain it; elsewhere `pip` installs a pure Python wheel. That scan then takes
+  25 to 37% of the time (10M rows on 4 cores: 4.0 s to 1.4 s). The whole comparison gets faster
+  only where the file side is the slower one. Without the module DuckDB computes the same numbers
+  in SQL. The JSON's `"engine"` field says who computed each side (`"fingerprint_by"`) and why the
+  Rust core was not used (`"rust_core"`). `LAKESIFT_RUST=0` turns it off. Building it from source
+  needs `LAKESIFT_BUILD_RUST=1` and a Rust toolchain.
 - `--engine auto` is the new default: `bucket` when a side is a database, else `sql` (so
   commands on files run as before).
 - Parquet files with nanosecond timestamps with a time zone, given as a glob, left out files
@@ -281,8 +285,8 @@ Also changed in this release (behavior, not format):
 ### Added (preview, not a stable API yet)
 
 - `lakesift.engine`: bucket-hash comparison engine for DuckDB sources and Postgres 14+ (read-only,
-  snapshot per pass, recheck of in-flight rows). Python API only: the `lake-sift` command and the
-  GitHub Action do not use it yet.
+  snapshot per pass, recheck of in-flight rows). The `lake-sift` command uses it for
+  `--engine bucket`; calling it from Python is what may still change.
   It follows the same comparison rules as `diff()` (`lakesift.rules`) and refuses, with an error,
   what it cannot decide by them: column pairs compared as text (text vs number, `BOOLEAN` vs
   `INTEGER`, `UUID` vs `VARCHAR`), key pairs of different kinds, `TIME`, `INTERVAL`, LIST, STRUCT
