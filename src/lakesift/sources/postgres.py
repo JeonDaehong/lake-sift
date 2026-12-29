@@ -38,53 +38,24 @@ precision``, ``boolean``, text types, ``date``, ``timestamp``, ``timestamptz``, 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import Any
 
-from lakesift.redact import redact_error
-
-if TYPE_CHECKING:
-    import duckdb
+from .database import (
+    ColumnRead,
+    DatabaseSource,
+    SpecError,
+    looks_like_connection,
+    parse_identifier,
+    split_service,
+)
 
 PREFIX = "postgres:"
-_SERVICE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _TIME = re.compile(r"^time(\(\d\))? without time zone$")
 _DECIMAL = re.compile(r"^DECIMAL\((\d+),(\d+)\)$")
-# Rows per round trip when reading differing buckets.
-_FETCH_BATCH = 20_000
 
 
-class PostgresSpecError(ValueError):
+class PostgresSpecError(SpecError):
     pass
-
-
-def _parse_ident(text: str, pos: int) -> tuple[str, int]:
-    """One identifier at ``text[pos:]``: "quoted" (with "" inside) kept as written, bare
-    folded to lower case as PostgreSQL does. Returns (name, position after it)."""
-    if pos < len(text) and text[pos] == '"':
-        out, i = [], pos + 1
-        while True:
-            j = text.find('"', i)
-            if j < 0:
-                raise PostgresSpecError("unterminated quoted name")
-            out.append(text[i:j])
-            if j + 1 < len(text) and text[j + 1] == '"':
-                out.append('"')
-                i = j + 2
-                continue
-            name = "".join(out)
-            if not name:
-                raise PostgresSpecError("empty quoted name")
-            return name, j + 1
-    i = pos
-    while i < len(text) and text[i] not in '."/':
-        i += 1
-    name = text[pos:i]
-    if not name:
-        raise PostgresSpecError("empty name")
-    if not re.fullmatch(r"[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_$\x80-\U0010ffff]*", name):
-        raise PostgresSpecError(f"{name!r} is not a plain name; put it in double quotes")
-    return name.lower(), i
 
 
 def parse_spec(rest: str) -> tuple[str | None, str, str]:
@@ -92,44 +63,24 @@ def parse_spec(rest: str) -> tuple[str | None, str, str]:
 
     A connection string is refused: host, user and password belong in the environment, the
     service file or the password file."""
-    if "://" in rest or "@" in rest.split("/", 1)[0] or re.search(r"(^|\s)\w+\s*=", rest):
+    if looks_like_connection(rest):
         raise PostgresSpecError(
             "a postgres: operand names a table, not a connection; put connection details in the "
             "PG* environment variables, a service file (pg_service.conf) or the password file "
             "(.pgpass), and name the service as postgres:<service>/<schema>.<table>")
-    service = None
-    body = rest
-    slash, quote = rest.find("/"), rest.find('"')
-    if slash >= 0 and (quote < 0 or slash < quote):
-        service, body = rest[:slash], rest[slash + 1:]
-        if not _SERVICE.match(service):
-            raise PostgresSpecError("a service name holds only letters, digits, '_', '.' and '-'")
-    first, pos = _parse_ident(body, 0)
-    if pos == len(body):
-        return service, "public", first
-    if body[pos] != ".":
-        raise PostgresSpecError("expected <schema>.<table>")
-    second, pos = _parse_ident(body, pos + 1)
-    if pos != len(body):
-        raise PostgresSpecError("expected <schema>.<table>")
+    try:
+        service, body = split_service(rest, "service")
+        first, pos = parse_identifier(body, 0)
+        if pos == len(body):
+            return service, "public", first
+        if body[pos] != ".":
+            raise SpecError("expected <schema>.<table>")
+        second, pos = parse_identifier(body, pos + 1)
+        if pos != len(body):
+            raise SpecError("expected <schema>.<table>")
+    except SpecError as e:
+        raise PostgresSpecError(str(e)) from None
     return service, first, second
-
-
-@dataclass(frozen=True)
-class ColumnRead:
-    """How one PostgreSQL column is read into DuckDB."""
-
-    name: str
-    pg_type: str
-    duck_type: str | None  # None: no exact DuckDB type (``reason`` says why)
-    select: str  # SQL on the PostgreSQL side (identifiers quoted)
-    arrow: str  # how the fetched Python values become an Arrow array
-    reason: str | None = None
-    note: str | None = None
-
-    @property
-    def exact(self) -> bool:
-        return self.duck_type is not None
 
 
 def column_plan(name: str, pg_type: str) -> ColumnRead:
@@ -178,36 +129,17 @@ def column_plan(name: str, pg_type: str) -> ColumnRead:
                              "comparison rules")
 
 
-def _arrow_array(kind: str, duck_type: str | None, values: list[Any]):
-    import pyarrow as pa
-
-    if kind == "decimal":
-        m = _DECIMAL.match(duck_type or "")
-        return pa.array(values, type=pa.decimal128(int(m.group(1)), int(m.group(2))))
-    if kind == "date":
-        return pa.array(values, type=pa.int32()).cast(pa.date32())
-    if kind == "timestamp":
-        return pa.array(values, type=pa.int64()).cast(pa.timestamp("us"))
-    if kind == "timestamptz":
-        return pa.array(values, type=pa.int64()).cast(pa.timestamp("us", tz="UTC"))
-    if kind == "time":
-        return pa.array(values, type=pa.int64()).cast(pa.time64("us"))
-    types = {"int16": pa.int16(), "int32": pa.int32(), "int64": pa.int64(),
-             "float32": pa.float32(), "float64": pa.float64(), "bool": pa.bool_(),
-             "string": pa.string(), "binary": pa.binary()}
-    return pa.array(values, type=types[kind])
-
-
-class PostgresSource:
+class PostgresSource(DatabaseSource):
     """A PostgreSQL table or view. Opens one connection on first use; :meth:`close` ends it."""
 
     kind = "postgres"
-    is_database = True
+    product = "PostgreSQL"
+    json_types = ("json", "jsonb")
+    column_plan = staticmethod(column_plan)
 
     def __init__(self, table: str, *, schema: str = "public", service: str | None = None) -> None:
+        super().__init__()
         self.table, self.schema, self.service = table, schema, service
-        self._side = None
-        self._reads: list[ColumnRead] | None = None
 
     @classmethod
     def from_spec(cls, rest: str) -> "PostgresSource":
@@ -222,30 +154,12 @@ class PostgresSource:
         return (f"postgres:{self.service + '/' if self.service else ''}"
                 f"{d.quote(self.schema)}.{d.quote(self.table)}")
 
-    # -- connection ----------------------------------------------------------------------
-    def side(self):
-        """The engine side (one connection, opened once)."""
-        if self._side is None:
-            from lakesift.engine.sides import PostgresSide, SideError
+    def _open(self):
+        from lakesift.engine.sides import PostgresSide
 
-            kwargs = {"service": self.service} if self.service else {}
-            try:
-                self._side = PostgresSide("", self.table, schema=self.schema, label=self.label,
-                                          connect_kwargs=kwargs)
-            except SideError as e:
-                from lakesift.core import DiffError
-
-                raise DiffError(redact_error(str(e))) from None
-        return self._side
-
-    def close(self) -> None:
-        if self._side is not None:
-            try:
-                self._side.end_pass()
-            finally:
-                self._side.close()
-                self._side = None
-                self._reads = None
+        kwargs = {"service": self.service} if self.service else {}
+        return PostgresSide("", self.table, schema=self.schema, label=self.label,
+                            connect_kwargs=kwargs)
 
     def same_server(self, other: Any) -> bool:
         return (isinstance(other, PostgresSource) and other._side is not None
@@ -258,132 +172,3 @@ class PostgresSource:
         compare afterwards."""
         return {"kind": "postgres", "read": "in one transaction",
                 "checked_by": "one REPEATABLE READ snapshot"}
-
-    # -- schema --------------------------------------------------------------------------
-    def _catalog(self) -> list[tuple[str, str]]:
-        from lakesift.engine.sides import SideError
-
-        try:
-            return self.side().columns()
-        except SideError as e:
-            from lakesift.core import DiffError
-
-            raise DiffError(redact_error(str(e))) from None
-
-    def column_reads(self) -> list[ColumnRead]:
-        """The columns and how each is read, from the catalog when first asked (before any
-        pass); :meth:`verify_columns` checks them again inside the pass."""
-        if self._reads is None:
-            self._reads = [column_plan(n, t) for n, t in self._catalog()]
-        return self._reads
-
-    def verify_columns(self) -> None:
-        """Inside a pass (the table locked, the snapshot taken): DiffError when the columns or
-        their types are no longer those the comparison was planned with."""
-        if self._reads is None:
-            return
-        now = self._catalog()
-        if now != [(c.name, c.pg_type) for c in self._reads]:
-            from lakesift.core import DiffError
-
-            raise DiffError(f"the columns of {self.label} changed while lake-sift was reading "
-                            "them (a column was added, dropped or retyped); run the comparison "
-                            "again")
-
-    def duckdb_schema(self) -> dict[str, str]:
-        """Column -> the DuckDB type it is read as; a type with no exact counterpart keeps
-        its PostgreSQL name (such a column can be shown, not compared)."""
-        return {c.name: c.duck_type or c.pg_type for c in self.column_reads()}
-
-    def read_json_as_text(self, columns: Sequence[str]) -> None:
-        """Read these ``json``/``jsonb`` columns as their text, for a comparison that knows they
-        hold JSON (``--json-columns``). Other types stay as they are."""
-        self._reads = [
-            replace(c, duck_type="VARCHAR", reason=None)
-            if c.name in columns and c.pg_type in ("json", "jsonb") else c
-            for c in self.column_reads()
-        ] if columns else self._reads
-
-    # -- reading -------------------------------------------------------------------------
-    def refuse_inexact(self, compared: Sequence[str]) -> None:
-        """DiffError naming every column of ``compared`` that cannot be read exactly."""
-        from lakesift.core import DiffError
-
-        reads = {c.name: c for c in self.column_reads()}
-        refused = [reads[c] for c in compared if c in reads and not reads[c].exact]
-        if refused:
-            raise DiffError(refusal(refused))
-
-    def fetch(self, con: "duckdb.DuckDBPyConnection", table: str, columns: Sequence[str] | None,
-              where: str | None = None) -> int:
-        """Read the rows (all, or those matching ``where``, SQL on this side) into DuckDB table
-        ``table``; the side must be in a pass. A column without an exact type is read as its
-        text (for display); callers refuse such columns where they are compared."""
-        from lakesift._sql import quote_identifier as dq
-        from lakesift.core import DiffError
-
-        reads = {c.name: c for c in self.column_reads()}
-        names = list(columns) if columns is not None else list(reads)
-        plan = [reads[c] for c in names]
-        side = self.side()
-        defs = ", ".join(f"{dq(c.name)} {c.duck_type or 'VARCHAR'}" for c in plan)
-        con.execute(f"CREATE OR REPLACE TABLE {dq(table)} ({defs})")
-        if not plan:
-            return 0
-        sql = f"SELECT {', '.join(c.select for c in plan)} FROM {side.source_sql()}"
-        if where:
-            sql += f" WHERE {where}"
-        casts = ", ".join(f"CAST(c{i} AS {c.duck_type or 'VARCHAR'})" for i, c in enumerate(plan))
-        total = 0
-        import psycopg
-        import pyarrow as pa
-
-        from lakesift.engine.sides import SideError
-
-        try:
-            for rows in side.stream(sql, batch_rows=_FETCH_BATCH):
-                arrays = []
-                for i, c in enumerate(plan):
-                    try:
-                        arrays.append(_arrow_array(c.arrow, c.duck_type, [r[i] for r in rows]))
-                    except (pa.ArrowException, TypeError, ValueError, OverflowError):
-                        raise DiffError(
-                            f"column {c.name!r} ({c.pg_type}) holds a value that {c.duck_type} "
-                            "cannot hold exactly (such as NaN or Infinity in a numeric column); "
-                            "it cannot be compared") from None
-                batch = pa.Table.from_arrays(arrays, names=[f"c{i}" for i in range(len(plan))])
-                con.register("__lsr_pg_batch", batch)
-                try:
-                    con.execute(f"INSERT INTO {dq(table)} SELECT {casts} FROM __lsr_pg_batch")
-                finally:
-                    con.unregister("__lsr_pg_batch")
-                total += len(rows)
-        except (psycopg.Error, SideError) as e:
-            raise DiffError("reading from PostgreSQL failed: "
-                            + redact_error(str(e).strip().splitlines()[0] if str(e).strip()
-                                           else type(e).__name__)) from None
-        return total
-
-    def to_relation(self, con: "duckdb.DuckDBPyConnection", *,
-                    columns: Sequence[str] | None = None) -> "duckdb.DuckDBPyRelation":
-        """Every row, read in one read-only snapshot transaction. Columns named in ``columns``
-        must have an exact type."""
-        side = self.side()
-        name = f"__lsr_pg_{id(self)}"
-        if columns is not None:
-            self.refuse_inexact(columns)
-        side.begin_pass()
-        try:
-            self.verify_columns()
-            self.fetch(con, name, columns)
-        finally:
-            side.end_pass()
-        return con.table(name)
-
-
-def refusal(reads: Sequence[ColumnRead]) -> str:
-    parts = [f"{c.name!r} ({c.reason})" for c in reads]
-    names = ",".join(c.name for c in reads)
-    return ("cannot compare column(s) read from PostgreSQL exactly: " + "; ".join(parts)
-            + f". Leave them out with --exclude {names}, or compare a view that casts them to "
-            "a supported type.")

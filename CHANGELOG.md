@@ -188,6 +188,13 @@ Also changed in this release (behavior, not format):
   bucket scan runs inside PostgreSQL and only the rows of differing buckets are read. Columns
   with no exact type (`numeric` without precision and scale, `json`, arrays, `interval`, ...)
   are refused by name (exit 2) unless excluded.
+- Redshift and Databricks tables as sources, **not yet verified against the real services**
+  (written from their documentation, tested on stand-ins): `redshift:[<service>/][<schema>.]<table>`
+  (`lake-sift[redshift]`) and `databricks:[<profile>/]<catalog>.<schema>.<table>[@<version>]`
+  (`lake-sift[databricks]`). The service computes the bucket checksums; Redshift is read in one
+  read-only transaction, Databricks at one Delta version. Row-level security, masked columns,
+  views, a table replaced meanwhile, a result cut short, and a service that prints known values
+  differently than documented are errors (exit 2).
 - `--engine auto` is the new default: `bucket` when a side is a database, else `sql` (so
   commands on files run as before).
 - Parquet files with nanosecond timestamps with a time zone, given as a glob, left out files
@@ -198,7 +205,8 @@ Also changed in this release (behavior, not format):
   `--json` ends with an `"inputs"` field that says the same, so a reader of the JSON alone can
   tell. A local Parquet file is checked by size and modification time, a remote one (`s3://`,
   `https://`, ...) by size and last-modified time, to the second; an Iceberg or Delta source
-  keeps the snapshot or version it loaded first, and PostgreSQL is read in one snapshot. The
+  keeps the snapshot or version it loaded first, PostgreSQL and Redshift are read in one
+  snapshot, and Databricks at one table version. The
   CLI exits 2 on `changed`, also after the JSON is written, and on `unchecked` for an input
   that is read more than once (a local Parquet file); it names on stderr any other input it
   could not check. `diff()` does not raise: call `check_inputs()` after reading the result.
@@ -224,8 +232,7 @@ Also changed in this release (behavior, not format):
 
 - `lakesift.engine`: bucket-hash comparison engine for DuckDB sources and Postgres 14+ (read-only,
   snapshot per pass, recheck of in-flight rows). Python API only: the `lake-sift` command and the
-  GitHub Action do not use it yet. Redshift and Databricks are **not supported**; they are design
-  targets only.
+  GitHub Action do not use it yet.
   It follows the same comparison rules as `diff()` (`lakesift.rules`) and refuses, with an error,
   what it cannot decide by them: column pairs compared as text (text vs number, `BOOLEAN` vs
   `INTEGER`, `UUID` vs `VARCHAR`), key pairs of different kinds, `TIME`, `INTERVAL`, LIST, STRUCT

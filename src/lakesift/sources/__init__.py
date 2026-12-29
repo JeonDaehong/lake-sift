@@ -14,11 +14,14 @@
 # limitations under the License.
 
 from lakesift.sources.base import Source
+from lakesift.sources.databricks import DatabricksSource
 from lakesift.sources.delta import DeltaSource
 from lakesift.sources.iceberg import IcebergSource
 from lakesift.sources.parquet import ParquetSource
 from lakesift.sources.postgres import PostgresSource
+from lakesift.sources.redshift import RedshiftSource
 
 # Note: importing the adapter classes does not import their optional backends
-# (pyiceberg/deltalake/psycopg) — those are imported lazily on first use.
-__all__ = ["Source", "ParquetSource", "IcebergSource", "DeltaSource", "PostgresSource"]
+# (pyiceberg/deltalake/psycopg/redshift_connector/databricks) — those are imported lazily on first use.
+__all__ = ["Source", "ParquetSource", "IcebergSource", "DeltaSource", "PostgresSource",
+           "RedshiftSource", "DatabricksSource"]

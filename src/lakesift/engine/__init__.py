@@ -16,8 +16,9 @@ from .bucket import (
     scan_buckets,
 )
 from .sides import DuckDBSide, PostgresSide, Side, SideError
+from .warehouses import DatabricksSide, RedshiftSide
 
 __all__ = [
     "compare", "scan_buckets", "BucketScan", "EngineOptions", "EngineResult", "EngineError", "Side", "SideError",
-    "DuckDBSide", "PostgresSide", "SAME", "DIFFERENT", "UNKNOWN",
+    "DuckDBSide", "PostgresSide", "RedshiftSide", "DatabricksSide", "SAME", "DIFFERENT", "UNKNOWN",
 ]
