@@ -921,6 +921,7 @@ def diff(
     deleted_flag: str | None = None,
     latest_by: Sequence[str] | str | None = None,
     changed_after: tuple[str, Any] | None = None,
+    threads: int | None = None,
 ) -> DiffResult:
     """Compare `left` and `right` cell by cell, keyed on `key`.
 
@@ -940,6 +941,8 @@ def diff(
     equal when only key order and whitespace differ. `latest_by`, `deleted_flag` and
     `changed_after=(column, time)` leave rows out (`lakesift.options`). `result.left_out` counts
     what every one of these options left out or counted as equal.
+
+    `threads` is how many threads DuckDB may use (default: one per core).
 
     The returned `DiffResult` owns a live DuckDB connection. Since it streams rows/cells
     to the end, use it as `with diff(...) as result:` or call `result.close()` to close
@@ -961,12 +964,13 @@ def diff(
         raise DiffError(f"tolerance must be a finite number >= 0, got {tolerance!r}")
     if engine not in ENGINES:
         raise DiffError(f"engine must be one of {', '.join(ENGINES)}, got {engine!r}")
+    if threads is not None and threads < 1:
+        raise DiffError(f"threads must be at least 1, got {threads!r}")
     opts = Options.parse(rename=rename, json_columns=json_columns, deleted_flag=deleted_flag,
                          latest_by=latest_by, changed_after=changed_after)
     databases = [s for s in (left, right) if _is_database(s)]
     if engine == "auto":
         engine = "bucket" if databases else "sql"
-    threads = None  # DuckDB's default: one per core
     try:
         while True:
             try:
@@ -1251,6 +1255,7 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             explain=explainer,
             left_out=plan.items,
             changed_after=late_keys,
+            row_counts=rows_left,
         )
     except BaseException:
         # Failure before returning the result -> we close the connection (on success DiffResult owns it).
