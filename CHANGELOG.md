@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 — 2026-12-30
+
+Compares many tables in one run. How a single pair is compared has not changed since 0.7.0.
+
+### Before you upgrade
+
+- **PyArrow 14.0.1 or later is required** (before: 14.0.0). PyArrow 14.0.0 and older can run code from
+  a crafted file (CVE-2023-47248).
+- **The `iceberg` extra needs PyArrow 17 or later and the `delta` extra PyArrow 16 or later.** With an
+  older one these sources ended in an error, not in a wrong result. Plain Parquet files and
+  PostgreSQL work from 14.0.1.
+- `pip install -U "lake-sift[iceberg,delta]"` updates PyArrow where needed. An environment that pins
+  an older PyArrow has to raise the pin first.
+- `batch` as the first word is now a command. Write a path of that name as `./batch`.
 
 ### Added
 
@@ -11,7 +24,9 @@
   tables together. See [docs/batch.md](docs/batch.md).
 - **`--results DIR`** keeps the result of every table, and **`--resume`** goes on after an
   interruption: a table is not compared again while its inputs, options and the versions of
-  lake-sift and its libraries are the same.
+  lake-sift and its libraries are the same. PostgreSQL, Redshift and Databricks tables are always
+  compared again. For local files only size and times are looked at. For files on S3 the check was
+  tested with a local stand-in, not yet with a real bucket.
 - **`group-by`** in the list counts the rows of both sides per day or value of a column and names days
   without rows.
 - `diff(..., threads=N, group_by=COLUMN)`, `DiffResult.row_counts()` and `DiffResult.groups` in the
