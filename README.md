@@ -113,7 +113,7 @@ seconds and 1.9 GB of memory (measured with 0.6.1):
 </p>
 
 The next chart is the PostgreSQL baseline from before 0.7. Pulling both tables into DuckDB was
-fastest, with no network in between. lake-sift 0.7 has not been measured on that setup.
+fastest, with no network in between. No later lake-sift has been measured on that setup.
 
 <p align="center">
   <picture>
@@ -122,7 +122,7 @@ fastest, with no network in between. lake-sift 0.7 has not been measured on that
   </picture>
 </p>
 
-Setups, scripts and 0.7 results are in [Benchmarks](https://github.com/JeonDaehong/lake-sift/blob/main/docs/benchmarks.md).
+Setups, scripts and more results are in [Benchmarks](https://github.com/JeonDaehong/lake-sift/blob/main/docs/benchmarks.md).
 
 ## Web UI
 

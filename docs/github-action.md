@@ -38,7 +38,7 @@ Outputs: `diff` (`true` or `false`), `exit-code`, and `report` (path of the Mark
   [masked as far as possible](usage.md#masked-values).
 - There is no input for `--schema-only`, `--preview`, `sql:` operands or the options for
   [comparing a copy](comparison-rules.md#comparing-a-copy). Run the command in a step of its own.
-- `@v0` follows the latest 0.x release. Pin `@v0.7.0` to upgrade on your own schedule.
+- `@v0` follows the latest 0.x release. Pin `@v0.7.1` to upgrade on your own schedule.
 
 ## Checking a code change
 

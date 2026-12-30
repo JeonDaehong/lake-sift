@@ -28,10 +28,10 @@ is from commit `7dd031f`, 2026-12-23.
 ## Two PostgreSQL tables: the baseline before 0.7
 
 Two tables of 10M rows and 7 columns, compared by other tools. lake-sift 0.6.0 could not read
-PostgreSQL, so it read a Parquet export of the same data. lake-sift 0.7 reads PostgreSQL but has not
-been measured on this setup.
+PostgreSQL, so it read a Parquet export of the same data. lake-sift reads PostgreSQL since
+0.7, but has not been measured on this setup.
 
-| Time · peak client memory | reladiff 0.6.0, 8 threads | Pull both into DuckDB and join | lake-sift 0.6.0 | lake-sift 0.7 |
+| Time · peak client memory | reladiff 0.6.0, 8 threads | Pull both into DuckDB and join | lake-sift 0.6.0 | lake-sift 0.7 or later |
 |---|---:|---:|---:|---:|
 | Identical | 11.2 s · 32 MB | 2.3 s · 1,649 MB | n/a | not measured |
 | 20 keys differ | 15.1 s · 55 MB | 2.3 s · 1,650 MB | n/a | not measured |

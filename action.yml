@@ -59,7 +59,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "lake-sift version to install (a plain version number such as 0.7.0). Defaults to the latest release."
+    description: "lake-sift version to install (a plain version number such as 0.7.1). Defaults to the latest release."
     required: false
     default: ""
   fail-on-diff:
@@ -102,7 +102,7 @@ runs:
           exit 2
         fi
         if ! [[ "$LS_VERSION" =~ $version_re ]]; then
-          echo "::error::version must be a plain version number such as 0.7.0."
+          echo "::error::version must be a plain version number such as 0.7.1."
           exit 2
         fi
         spec="lake-sift"
