@@ -63,6 +63,9 @@ The exit code makes it a check for CI, also as a [GitHub Action](https://github.
 | `1` | differences found |
 | `2` | the comparison could not be made |
 
+To compare many tables in one run, list them in a file: `lake-sift batch tables.ini`.
+[More](https://github.com/JeonDaehong/lake-sift/blob/main/docs/batch.md)
+
 ## Sources
 
 | Source | Example | Status |
@@ -145,7 +148,7 @@ keeps their history. It has no login. The screenshots show generated data.
 
 ## Limitations
 
-- Every comparison needs a key, and a run compares one pair of tables.
+- Every comparison needs a key.
 - There is no connector for MySQL, Snowflake or other databases.
 - Tables that change during the check show the new rows as differences. Pin a snapshot or version.
 
@@ -154,6 +157,7 @@ keeps their history. It has no login. The screenshots show generated data.
 ## Documentation
 
 - [Command line](https://github.com/JeonDaehong/lake-sift/blob/main/docs/usage.md)
+- [Many tables](https://github.com/JeonDaehong/lake-sift/blob/main/docs/batch.md)
 - [Sources and credentials](https://github.com/JeonDaehong/lake-sift/blob/main/docs/sources.md)
 - [Iceberg and Delta](https://github.com/JeonDaehong/lake-sift/blob/main/docs/iceberg-delta.md)
 - [Comparison rules](https://github.com/JeonDaehong/lake-sift/blob/main/docs/comparison-rules.md)

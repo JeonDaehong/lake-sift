@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`lake-sift batch TABLES.ini`** compares a list of table pairs in one run and reports on one page
+  which are equal, which differ and which could not be checked. One table that could not be checked
+  makes the exit code 2, and the others are still compared. Two empty tables are "not checked" unless
+  `allow-empty` says that is right; comparing a single pair is unchanged. `--memory-limit` is for all
+  tables together. See [docs/batch.md](docs/batch.md).
+- `diff(..., threads=N)` and `DiffResult.row_counts()` in the Python API.
+
 ## 0.7.0 — 2026-12-29
 
 ### BREAKING — read this before upgrading

@@ -44,7 +44,8 @@ from lakesift.sources.sql import SqlSchemaSource
 app = typer.Typer(
     add_completion=False,
     help="Diff two datasets at the cell level (Parquet · Iceberg · Delta · PostgreSQL · Redshift · Databricks).",
-    epilog="Run `lake-sift web` to launch the web UI (needs `pip install lake-sift[web]`).",
+    epilog="Run `lake-sift batch TABLES.ini` to compare many pairs of tables at once, and "
+    "`lake-sift web` to launch the web UI (needs `pip install lake-sift[web]`).",
 )
 
 _ICEBERG_PREFIX = "iceberg:"
@@ -551,10 +552,15 @@ _READ_ONCE = ("once", "in one transaction", "at one version")
 
 
 def _report_inputs(err: Console, inputs: Optional[dict]) -> None:
+    for note in _input_notes(inputs):
+        err.print(escape(f"note: {note}"))
+
+
+def _input_notes(inputs: Optional[dict]) -> list[str]:
     """Stop with an error when an input changed during the comparison, or when one that is read
-    more than once could not be checked; say on stderr which other inputs could not be."""
+    more than once could not be checked; return which other inputs could not be."""
     if not inputs:
-        return
+        return []
     if inputs["status"] == "changed":
         sides = [s for s in ("left", "right") if inputs[s].get("unchanged") is False]
         raise DiffError(
@@ -568,10 +574,9 @@ def _report_inputs(err: Console, inputs: Optional[dict]) -> None:
                 f"during the comparison ({inputs[s].get('why')}); the result may mix two "
                 "versions of it."
             )
-    for s in ("left", "right"):
-        if inputs[s].get("unchanged") is None:
-            err.print(escape(f"note: the {s} input was not checked for changes during the "
-                             f"comparison: {inputs[s].get('why')}"))
+    return [f"the {s} input was not checked for changes during the comparison: "
+            f"{inputs[s].get('why')}"
+            for s in ("left", "right") if inputs[s].get("unchanged") is None]
 
 
 def _report_engine(err: Console, info: Optional[dict]) -> None:
@@ -624,8 +629,8 @@ def _tolerate_console_encoding() -> None:
 
 
 def main_entry() -> None:
-    """Console entry point. Dispatches `lake-sift web ...` to the web server and leaves
-    every other invocation to the Typer diff app, so `lake-sift <left> <right>` is
+    """Console entry point. Dispatches `lake-sift batch ...` to the comparison of many tables
+    and `lake-sift web ...` to the web server, and leaves every other invocation to the Typer diff app, so `lake-sift <left> <right>` is
     unchanged. Kept out of the Typer app itself because the web UI is an optional extra
     (`lake-sift[web]`) that must not be imported for a plain diff."""
     _tolerate_console_encoding()
@@ -634,6 +639,11 @@ def main_entry() -> None:
         from lakesift.web.server import run as run_web
 
         run_web(argv[1:])
+        return
+    if argv and argv[0] == "batch":
+        from lakesift.batch import run as run_batch
+
+        run_batch(argv[1:])
         return
     app()
 

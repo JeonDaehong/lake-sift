@@ -191,6 +191,7 @@ class DiffResult:
         explain: Callable[[], Any] | None = None,
         left_out: Sequence[dict[str, Any]] = (),
         changed_after: _Rows = (),
+        row_counts: Callable[[], tuple[int, int]] | None = None,
     ) -> None:
         self.key = list(key)
         self.schema_changes: list[SchemaChange] = list(schema_changes or [])
@@ -211,6 +212,7 @@ class DiffResult:
         # One entry per option given, also when its count is 0.
         self.left_out: list[dict[str, Any]] = list(left_out)
         self._changed_after = changed_after
+        self._row_counts = row_counts
 
     @property
     def changed_after(self) -> Iterator[dict[str, Any]]:
@@ -234,6 +236,14 @@ class DiffResult:
     def _explanations_obj(self, show_values: bool) -> dict[str, Any] | None:
         found = self.explanations
         return None if found is None else found.to_obj(show_values)
+
+    def row_counts(self) -> tuple[int, int] | None:
+        """How many rows of the left and the right side were compared, after the options that
+        leave rows out; None when this result read no data. May read the inputs once more."""
+        if self._row_counts is None:
+            return None
+        left, right = self._row_counts()
+        return int(left), int(right)
 
     def check_inputs(self) -> dict[str, Any] | None:
         """Whether an input changed while it was compared: ``{"status": "unchanged" |
