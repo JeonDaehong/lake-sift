@@ -28,8 +28,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-iceberg = ["pyiceberg>=0.7"]
-delta = ["deltalake>=0.17"]
+# lake-sift and these libraries use functions of a newer pyarrow than Parquet files need.
+iceberg = ["pyiceberg>=0.7", "pyarrow>=17"]
+delta = ["deltalake>=0.17", "pyarrow>=16"]
 sql = ["sqlglot>=25"]
 postgres = ["psycopg[binary]>=3.1"]
 redshift = ["redshift-connector>=2.1"]
@@ -37,6 +38,7 @@ databricks = ["databricks-sql-connector>=3.0"]
 web = ["fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "python-multipart>=0.0.9"]
 dev = [
     "pytest>=8",
+    "pyarrow>=17",
     "pyiceberg[sql-sqlite]>=0.7",
     "deltalake>=0.17",
     "sqlglot>=25",
