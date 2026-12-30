@@ -57,7 +57,7 @@ kept for the day lake-sift explains why rows differ and reads more than those fo
 python make_banner.py --copy why
 ```
 
-Change the README's bold tagline and the banner alt text in the same commit.
+Change the README's introduction and the banner alt text in the same commit.
 
 ## When the new engine has results
 
@@ -65,7 +65,7 @@ Change the README's bold tagline and the banner alt text in the same commit.
    `"tool": "lake-sift-engine"`, `"n": 10000000`, `"scenario"` in `zero` / `few` / `many`,
    `"wall_s"` and `"peak_rss_mb"`, measured on the same setup as the baseline.
 2. Run `python make_charts.py`; the dashed "not measured yet" slots become bars.
-3. Fill the "lake-sift new engine" column of the Benchmarks table in the README (marked
+3. Fill the "lake-sift 0.7" column of the table in `docs/benchmarks.md` (marked
    with an HTML comment `new-engine`).
 
 The README points images at `raw.githubusercontent.com/.../main/docs/assets/` so they also
