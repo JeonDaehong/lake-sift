@@ -48,6 +48,7 @@ from rich.markup import escape
 
 from lakesift import __version__
 from lakesift._batch_file import Table, read_tables, shown
+from lakesift._batch_results import Results
 from lakesift.core import DEFAULT_MEMORY_LIMIT, DiffError
 
 EQUAL, DIFFERENT, NOT_CHECKED = "equal", "different", "not checked"
@@ -66,6 +67,7 @@ class Outcome:
     reason: str | None = "not run"
     result: dict[str, Any] = field(default_factory=dict)
     seconds: float | None = None
+    earlier: str | None = None  # when it was compared, for a result taken from an earlier run
 
     def to_obj(self) -> dict[str, Any]:
         r = self.result
@@ -73,8 +75,9 @@ class Outcome:
             "name": self.table.name, "status": self.status.replace(" ", "_"), "reason": self.reason,
             "left": shown(self.table.left), "right": shown(self.table.right),
             "key": self.table.options["key"], "seconds": self.seconds,
+            "earlier_result_of": self.earlier,
             **{k: r.get(k) for k in ("rows", "summary", "schema_changes", "changed_by_column",
-                                     "explanations", "left_out", "engine", "inputs", "notes")},
+                                     "explanations", "left_out", "groups", "engine", "inputs", "notes")},
         }
 
 
@@ -157,11 +160,13 @@ def share_memory(total: int, jobs: int, tables: int) -> tuple[int, int, list[str
 class _Runner:
     def __init__(self, tables: Sequence[Table], *, jobs: int, memory: int, threads: int,
                  max_connections: int, timeout: float | None, allow_empty: bool,
-                 progress: Callable[[Outcome, int], None]) -> None:
+                 progress: Callable[[Outcome, int], None], results: Results | None = None,
+                 resume: bool = False) -> None:
         self.outcomes = [Outcome(t) for t in tables]
         self.jobs, self.memory, self.threads = jobs, memory, threads
         self.max_connections, self.timeout = max_connections, timeout
         self.allow_empty, self.progress = allow_empty, progress
+        self.results, self.resume = results, resume
         self.lock = threading.Lock()
         self.stopping: str | None = None
         self.running: dict[int, subprocess.Popen] = {}
@@ -218,14 +223,36 @@ class _Runner:
         except Exception as exc:
             status, reason, result = NOT_CHECKED, f"could not run the comparison: {exc}", {}
         o.result, o.seconds = result, round(time.monotonic() - start, 3)
-        o.reason, o.status = reason, status
+        kept = (status, reason)
+        if self.results is not None and not o.earlier and not self.stopping:
+            try:
+                self._keep(o, status, reason)
+            except Exception as exc:
+                kept = NOT_CHECKED, f"error: its result could not be written: {_line(str(exc))}"
+        o.status, o.reason = kept
         self.done.put(i)
+
+    def _keep(self, o: Outcome, status: str, reason: str | None) -> None:
+        basis, why = o.result.get("basis"), o.result.get("no_basis")
+        if status == NOT_CHECKED:
+            basis, why = None, "it was not checked"
+        elif basis is None and why is None:
+            why = "its source holds a secret, which is not written"
+        report = Outcome(o.table, status, reason, o.result, o.seconds).to_obj()
+        result = {k: v for k, v in o.result.items() if k not in ("basis", "no_basis", "id")}
+        self.results.save(o.table.name, report, result, basis, why)
 
     def _compare(self, i: int) -> tuple[str, str | None, dict]:
         table = self.outcomes[i].table
         tmp = os.path.join(self.tmp, str(i))
         os.mkdir(tmp)
+        # What a source is goes into the results, so one with a secret in it cannot be kept there.
+        keep = self.results is not None and all(s == shown(s) for s in (table.left, table.right))
+        earlier = self.results.load(table.name) if keep and self.resume else None
+        if earlier and self._verdict(table, earlier["result"])[0] == NOT_CHECKED:
+            earlier = None
         job = json.dumps({"id": i, "left": table.left, "right": table.right,
+                          "keep": keep, "earlier": earlier and earlier["basis"],
                           "options": table.options, "threads": self.threads, "tmp": tmp,
                           "memory_limit": f"{self.memory // 1000}KB"})
         with self.lock:
@@ -266,9 +293,10 @@ class _Runner:
                 except OSError:
                     pass
             shutil.rmtree(tmp, ignore_errors=True)
-        return self._judge(i, answer, code)
+        return self._judge(i, answer, code, earlier)
 
-    def _judge(self, i: int, answer: bytes, code: int) -> tuple[str, str | None, dict]:
+    def _judge(self, i: int, answer: bytes, code: int,
+               earlier: dict | None = None) -> tuple[str, str | None, dict]:
         """What a table's process found. Anything but a whole and sound result is "not checked"."""
         try:
             result = json.loads(answer) if code == 0 and answer.endswith(b"\n") else None
@@ -280,6 +308,13 @@ class _Runner:
             return NOT_CHECKED, _ended(code), {}
         if result.get("status") == "error":
             return NOT_CHECKED, "error: " + _line(shown(str(result.get("error")))), {}
+        if earlier and result.get("status") == "same as earlier":
+            self.outcomes[i].earlier = earlier["compared_at"]
+            result = earlier["result"]
+        return self._verdict(self.outcomes[i].table, result)
+
+    def _verdict(self, table: Table, result: Any) -> tuple[str, str | None, dict]:
+        """What a result says about a table, new or from an earlier run."""
         try:
             left, right = result["rows"]["left"], result["rows"]["right"]
             found = {k: result["summary"][k] for k in (
@@ -295,7 +330,6 @@ class _Runner:
         if not (sound and result.get("status") == EQUAL and not any(found.values()) and left == right):
             return NOT_CHECKED, "error: the result does not add up", {}
         if left == 0:
-            table = self.outcomes[i].table
             if not (self.allow_empty if table.allow_empty is None else table.allow_empty):
                 return NOT_CHECKED, "0 rows on both sides; allow-empty = yes if that is right", result
         return EQUAL, None, result
@@ -352,8 +386,15 @@ def _interrupts(handler: Any) -> Any:
 def compare_tables(tables: Sequence[Table], *, jobs: int = 4,
                    memory_limit: str = DEFAULT_MEMORY_LIMIT, max_connections: int = 8,
                    timeout: float | None = None, allow_empty: bool = False,
+                   results: str | None = None, resume: bool = False,
                    progress: Callable[[Outcome, int], None] = lambda outcome, finished: None,
                    tell: Callable[[str], None] = lambda note: None) -> Report:
+    if resume and results is None:
+        raise DiffError("--resume needs --results, the directory of the earlier run")
+    try:
+        store = None if results is None else Results(results)
+    except OSError as e:
+        raise DiffError(f"cannot write to {results!r}: {e.strerror or e}") from None
     most = max(t.connections for t in tables)
     if most > max_connections:
         raise DiffError(f"--max-connections {max_connections} is too low: a table whose two sides are "
@@ -366,11 +407,25 @@ def compare_tables(tables: Sequence[Table], *, jobs: int = 4,
     runner = _Runner(tables, jobs=jobs, memory=share,
                      threads=max(1, int(_duckdb_default("threads")) // jobs),
                      max_connections=max_connections, timeout=timeout, allow_empty=allow_empty,
-                     progress=progress)
+                     progress=progress, results=store, resume=resume)
     if not runner.run():
         notes.append("interrupted; the tables that had not finished were not checked")
         tell(notes[-1])
-    return Report(runner.outcomes, notes, jobs, share)
+    earlier = sum(o.earlier is not None for o in runner.outcomes)
+    if earlier:
+        notes.append(f"{earlier:,} of {len(tables):,} results are from an earlier run; nothing they rest "
+                     "on has changed")
+    report = Report(runner.outcomes, notes, jobs, share)
+    if store is not None:
+        from lakesift.render.batch import render_batch_markdown
+        from lakesift.result import json_dumps
+
+        try:
+            store.write(store.dir / "summary.json", json_dumps(report.to_obj(), indent=2) + "\n")
+            store.write(store.dir / "summary.md", render_batch_markdown(report))
+        except OSError as e:
+            raise DiffError(f"cannot write to {results!r}: {e.strerror or e}") from None
+    return report
 
 
 # --- the command ------------------------------------------------------------------------------
@@ -397,6 +452,14 @@ def batch(
         False, "--allow-empty",
         help="Count a table with 0 rows on both sides as equal, unless its section says "
         "allow-empty = no. By default it is not checked"),
+    results: Optional[str] = typer.Option(
+        None, "--results", metavar="DIR",
+        help="Keep the result of every table and the summary as files in this directory"),
+    resume: bool = typer.Option(
+        False, "--resume",
+        help="With --results: do not compare a table again when its earlier result is equal or "
+        "different and its inputs, options and the versions of lake-sift and its libraries are the "
+        "same. PostgreSQL, Redshift and Databricks tables are always compared again"),
     json_out: bool = typer.Option(False, "--json", help="Machine-readable JSON output"),
     markdown: bool = typer.Option(False, "--markdown", help="Markdown report"),
 ) -> None:
@@ -415,13 +478,13 @@ def batch(
         listed = read_tables(tables)
 
         def progress(o: Outcome, finished: int) -> None:
-            err.print(escape(f"[{finished}/{len(listed)}] {_line(o.table.name)}: {o.status} "
-                             f"({o.seconds:.1f} s)"))
+            how = f"earlier result of {o.earlier}" if o.earlier else f"{o.seconds:.1f} s"
+            err.print(escape(f"[{finished}/{len(listed)}] {_line(o.table.name)}: {o.status} ({how})"))
 
         report = compare_tables(
             listed, jobs=jobs, memory_limit=memory_limit, max_connections=max_connections,
-            timeout=timeout, allow_empty=allow_empty, progress=progress,
-            tell=lambda note: err.print(escape(f"note: {note}")))
+            timeout=timeout, allow_empty=allow_empty, results=results, resume=resume,
+            progress=progress, tell=lambda note: err.print(escape(f"note: {note}")))
         if json_out:
             from lakesift.result import json_dumps
 

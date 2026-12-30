@@ -192,6 +192,7 @@ class DiffResult:
         left_out: Sequence[dict[str, Any]] = (),
         changed_after: _Rows = (),
         row_counts: Callable[[], tuple[int, int]] | None = None,
+        groups: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
         self.key = list(key)
         self.schema_changes: list[SchemaChange] = list(schema_changes or [])
@@ -213,6 +214,7 @@ class DiffResult:
         self.left_out: list[dict[str, Any]] = list(left_out)
         self._changed_after = changed_after
         self._row_counts = row_counts
+        self._groups = groups
 
     @property
     def changed_after(self) -> Iterator[dict[str, Any]]:
@@ -236,6 +238,15 @@ class DiffResult:
     def _explanations_obj(self, show_values: bool) -> dict[str, Any] | None:
         found = self.explanations
         return None if found is None else found.to_obj(show_values)
+
+    @property
+    def groups(self) -> dict[str, Any] | None:
+        """Row counts per day or value of `group_by`: ``{"column", "by": "day" | "value", "groups",
+        "differing", "rows": [{"value", "left", "right"}], "empty_days": {"count", "ranges"}}``.
+        ``rows`` has the groups whose counts differ (the first 1,000), ``empty_days`` the days between
+        the first and the last that have no row on either side. None without `group_by`. The values
+        are shown as they are, so do not group by personal data."""
+        return self._groups() if self._groups is not None else None
 
     def row_counts(self) -> tuple[int, int] | None:
         """How many rows of the left and the right side were compared, after the options that

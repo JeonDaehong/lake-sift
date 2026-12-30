@@ -9,7 +9,13 @@
   makes the exit code 2, and the others are still compared. Two empty tables are "not checked" unless
   `allow-empty` says that is right; comparing a single pair is unchanged. `--memory-limit` is for all
   tables together. See [docs/batch.md](docs/batch.md).
-- `diff(..., threads=N)` and `DiffResult.row_counts()` in the Python API.
+- **`--results DIR`** keeps the result of every table, and **`--resume`** goes on after an
+  interruption: a table is not compared again while its inputs, options and the versions of
+  lake-sift and its libraries are the same.
+- **`group-by`** in the list counts the rows of both sides per day or value of a column and names days
+  without rows.
+- `diff(..., threads=N, group_by=COLUMN)`, `DiffResult.row_counts()` and `DiffResult.groups` in the
+  Python API.
 
 ## 0.7.0 — 2026-12-29
 

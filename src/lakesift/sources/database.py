@@ -181,6 +181,7 @@ class DatabaseSource:
     is_database = True
     allows_views = True
     json_types: tuple[str, ...] = ()  # column types whose text, as read, is JSON
+    exact_text: str | None = None  # SQL that groups text by its exact characters
     check_counts = False  # compare the rows read with count(*) and the scan's counts
 
     def __init__(self) -> None:

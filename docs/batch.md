@@ -79,6 +79,7 @@ wins. `{name}` stands for the name in the brackets, in any value. The file is an
 | `deleted-flag` | One column |
 | `changed-after` | `COLUMN=TIME` |
 | `tolerance` | A number |
+| `group-by` | One compared column, see [below](#row-counts-per-day-or-value) |
 | `engine` | `auto`, `sql` or `bucket` |
 | `allow-duplicates`, `ignore-case`, `explain` | `yes` or `no` |
 | `allow-empty` | `yes` or `no`, see above |
@@ -98,6 +99,56 @@ listed, and the exit code is 2: an unknown option, a table without a key, a tabl
 whose left and right are the same, and two tables that compare the same left and right (most often a
 default without `{name}`). Only the spelling of the sources is compared, so two names or links for one
 table are not noticed.
+
+## Row counts per day or value
+
+`group-by = order_date` also counts the rows of both sides per day of that column and reports the days
+whose counts differ, and the days between the first and the last that have no row on either side:
+
+```text
+different
+  orders  +0 -1,204 ~0
+          order_date: 1 of 365 days have different row counts: 2026-03-07 (1,204 / 0)
+          order_date: no rows on either side on 2 days: 2026-05-01 to 2026-05-02
+```
+
+Dates and timestamps are counted per day, in UTC; integers and text per value, up to 100,000 values.
+Other types are refused. The counts are information: they never change whether a table is equal. The
+rows counted are those compared, so options such as `deleted-flag` apply. Text columns of Redshift and
+Databricks are refused unless every row is read anyway (`engine = sql`).
+
+**The values of this column are shown** in the reports and in the results directory. Do not group by a
+column with personal data.
+
+## Keeping results and going on after an interruption
+
+```bash
+lake-sift batch tables.ini --results out/
+lake-sift batch tables.ini --results out/ --resume
+```
+
+`--results` writes `out/tables/<table>.json` as soon as a table is done, and `out/summary.json` and
+`out/summary.md` at the end. They hold what `--json` and `--markdown` print, with values masked. A
+result that cannot be written makes its table "not checked".
+
+With `--resume`, a table is not compared again when its earlier result was equal or different and
+everything it rests on is the same: the two sources and their versions, the options, and the versions
+of lake-sift, DuckDB, PyArrow, PyIceberg and deltalake. The report says which results are from an
+earlier run and when they were made. A result that is damaged or was "not checked" is not used.
+
+| Source | The version is |
+|---|---|
+| Iceberg | the table's metadata file and snapshot |
+| Delta | the table's id and version |
+| Local Parquet | each file's size and times |
+| Remote Parquet | each file's size, time and ETag. Without an ETag that can be read, the table is compared again |
+| PostgreSQL, Redshift, Databricks | none; these tables are always compared again |
+
+**Local files are not read again to tell.** Only their size and times are looked at, so a change that
+keeps all of them is not noticed. When files may have been changed that way, run without `--resume`.
+
+A source with a password or a signed link in its URL is not written down, so its table is always
+compared again.
 
 ## Memory, connections and time
 
@@ -137,9 +188,9 @@ about each table:
 }
 ```
 
-`status` is `equal`, `different` or `not_checked`. Reports hold names, counts and reasons, no rows and
-no cell values; to see the rows of one table, compare that pair by itself. In sources and messages, the
-user, the password and the query of a URL are masked.
+`status` is `equal`, `different` or `not_checked`. Reports hold names, counts and reasons, no rows and,
+apart from the column named by `group-by`, no cell values; to see the rows of one table, compare that
+pair by itself. In sources and messages, the user, the password and the query of a URL are masked.
 
 What options left out or counted as equal is written below the table it belongs to, also when the table
 is equal.

@@ -53,7 +53,7 @@ DEFAULTS = "defaults"
 _LISTS = ("key", "exclude", "columns", "json-columns", "latest-by")
 _FLAGS = ("allow-duplicates", "ignore-case", "explain", "allow-empty")
 OPTIONS = ("left", "right", *_LISTS, *_FLAGS, "tolerance", "engine", "rename", "deleted-flag",
-           "changed-after")
+           "changed-after", "group-by")
 _REQUIRED = ("left", "right", "key")
 _DATABASES = ("postgres:", "redshift:", "databricks:")
 
@@ -193,6 +193,10 @@ def _table(name: str, defaults: dict[str, str], own: dict[str, str]) -> Table:
         options["rename"] = _pairs("rename", [values["rename"].replace("\n", ",")])
     if "deleted-flag" in values:
         options["deleted-flag"] = _columns("--deleted-flag", values["deleted-flag"])[0]
+    if "group-by" in values:
+        options["group-by"], *more = _columns("group-by", values["group-by"])
+        if more:
+            raise DiffError(f"group-by needs one column, got {values['group-by']!r}")
     if "changed-after" in values:
         options["changed-after"] = _changed_after(values["changed-after"])
     if "tolerance" in values:

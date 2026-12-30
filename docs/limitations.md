@@ -3,7 +3,7 @@
 - **A key is required.** There is no guessing of keys, and without a usable one there is no
   comparison.
 - **You write the list of tables.** [`lake-sift batch`](batch.md) compares many pairs in one run, but
-  it does not find or pair tables by itself, and there is no "run only the failures again".
+  it does not find or pair tables by itself. `--resume` compares database tables always again.
 - **Few databases.** PostgreSQL works. Redshift and Databricks are
   [not yet verified](sources.md#redshift-and-databricks). There is no connector for MySQL, Snowflake
   or others; export to Parquet first.
