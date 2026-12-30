@@ -287,6 +287,9 @@ class _Runner:
             sound = all(type(n) is int and n >= 0 for n in (left, right, *found.values()))
         except (KeyError, TypeError):
             sound = False
+        # The process refuses these itself; a changed input must not pass even if it did not.
+        if (result.get("inputs") or {}).get("status") == "changed":
+            return NOT_CHECKED, "error: an input changed while it was being compared", {}
         if sound and result.get("status") == DIFFERENT and any(found.values()):
             return DIFFERENT, None, result
         if not (sound and result.get("status") == EQUAL and not any(found.values()) and left == right):

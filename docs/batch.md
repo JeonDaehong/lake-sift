@@ -34,7 +34,8 @@ equal
 
 Every table starts as "not checked: not run". Only a complete result makes it equal or different.
 An error, a crash, too little memory, a timeout or Ctrl-C leaves it "not checked" with the reason,
-and the other tables are still compared (after Ctrl-C or SIGTERM the rest is "not run").
+and so does an input that changed while it was compared, whatever the result was. The other tables
+are still compared; after Ctrl-C or SIGTERM the rest is "not run".
 
 **0 rows on both sides** is "not checked": two empty tables are equal, but they are also what a load
 that never ran leaves behind. Say `allow-empty = yes` for a table that may be empty, or

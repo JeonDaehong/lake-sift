@@ -369,6 +369,30 @@ def test_half_a_result_is_none(lake, monkeypatch):
         assert r._judge(0, answer, code)[0] == "not checked"
 
 
+@pytest.mark.parametrize("change, says", [
+    # Equal when it was compared, and rewritten before the last look at the input.
+    ("r = result.DiffResult; real = r.check_inputs\n"
+     "def late(self):\n"
+     "    os.utime(job['right'], (1, 1))\n"
+     "    return real(self)\n"
+     "r.check_inputs = late\nreturn plain(job)", "the right input changed while it was being compared"),
+    ("r = json.loads(%r); r['inputs'] = {'status': 'changed'}; return r", "an input changed while"),
+    # Read more than once, and nothing to tell whether it changed.
+    ("r = result.DiffResult\n"
+     "r.check_inputs = lambda self: {'status': 'unchecked', 'left': {'unchanged': True}, "
+     "'right': {'unchanged': None, 'read': 'per query', 'why': 'no stamp'}}\nreturn plain(job)",
+     "could not be checked for changes"),
+])
+def test_input_that_changed_is_not_checked(lake, monkeypatch, change, says):
+    lake.table("bad")
+    lake.table("good")
+    worker(lake, monkeypatch, "from lakesift import result\n" + (change % OK if "%r" in change else change))
+    code, report, _ = run(lake.listing("[bad]\n[good]\n"))
+    t = by_name(report)
+    assert code == 2 and t["good"]["status"] == "equal"
+    assert t["bad"]["status"] == "not_checked" and says in t["bad"]["reason"]
+
+
 def test_what_a_library_prints_is_not_the_result(lake, monkeypatch):
     lake.table("bad")
     worker(lake, monkeypatch, "print('hello'); os.system('echo from a child'); return plain(job)")

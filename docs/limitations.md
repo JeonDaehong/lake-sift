@@ -2,8 +2,8 @@
 
 - **A key is required.** There is no guessing of keys, and without a usable one there is no
   comparison.
-- **One pair of tables per run.** There is no list of tables, no automatic pairing and no "run only
-  the failures again".
+- **You write the list of tables.** [`lake-sift batch`](batch.md) compares many pairs in one run, but
+  it does not find or pair tables by itself, and there is no "run only the failures again".
 - **Few databases.** PostgreSQL works. Redshift and Databricks are
   [not yet verified](sources.md#redshift-and-databricks). There is no connector for MySQL, Snowflake
   or others; export to Parquet first.
@@ -24,7 +24,7 @@
 None of this exists yet.
 
 - More PostgreSQL types: `numeric` without a declared precision, `interval`, arrays, enums.
-- Many tables in one command, with pairing, verified key guesses and one status report.
+- For many tables: finding the pairs, and guessing keys and verifying them.
 - Checking reported rows again, so that rows still being replicated are not listed as differences.
 - Tests of Redshift and Databricks against the real services.
 - Metadata skipping for Delta.
@@ -35,7 +35,7 @@ From their own documentation, December 2026.
 
 | | Compares | Files and lakehouse tables, row by row | Many tables per run | Runs on |
 |---|---|---|---|---|
-| lake-sift | files, lakehouse tables and PostgreSQL, mixed | yes | no | one machine |
+| lake-sift | files, lakehouse tables and PostgreSQL, mixed | yes | yes, [from a list](batch.md) | one machine |
 | [reladiff](https://github.com/erezsh/reladiff) | two database tables | no | no | one machine, hashing in the database |
 | [data-validation-tool](https://github.com/GoogleCloudPlatform/professional-services-data-validator) | databases through Ibis | no | yes | one machine |
 | [Lakebridge Reconcile](https://github.com/databrickslabs/lakebridge) | a source against Databricks | Delta, as the target | yes | Databricks |
