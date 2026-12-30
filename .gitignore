@@ -17,9 +17,6 @@ venv/
 .coverage
 htmlcov/
 
-# claude code local settings
-.claude/settings.local.json
-
 # internal work plan (not public, kept locally)
 PLAN.md
 

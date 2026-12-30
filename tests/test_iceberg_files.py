@@ -128,7 +128,8 @@ def test_plain_types_are_read_by_duckdb(cat):
 
 @pytest.mark.parametrize("name,values", [
     ("time", pa.array([dt.time(1, 2, 3, 4)], pa.time64("us"))),
-    ("uuid", pa.array([uuid.UUID(int=7).bytes], pa.uuid())),
+    pytest.param("uuid", pa.array([uuid.UUID(int=7).bytes], pa.uuid()) if hasattr(pa, "uuid") else None,
+                 marks=pytest.mark.skipif(not hasattr(pa, "uuid"), reason="needs pyarrow 18")),
     ("fixed", pa.array([b"abcd"], pa.binary(4))),
     ("list", pa.array([[1, None]], pa.list_(pa.int64()))),
     ("struct", pa.array([{"x": 1}], pa.struct([("x", pa.int64())]))),
