@@ -226,7 +226,6 @@ def test_results_that_cannot_be_written(lake, monkeypatch):
 
 def test_a_source_with_a_secret_is_not_kept(lake, monkeypatch):
     lake.table("t")
-    (lake.root / "a" / "u:PASSWORD@x").mkdir()
     listing = lake.listing("[t]\nright = https://u:PASSWORD@localhost:1/t.parquet?sig=SIGNATURE\n")
     assert run(listing, "--results", "out")[0] == 2
     text = "".join(p.read_text(encoding="utf-8") for p in (lake.root / "out").rglob("*.*"))
