@@ -1,8 +1,8 @@
 # reladiff baseline
 
-Reproduces the reladiff baseline measurements quoted in the top-level README. Raw results are
-JSON lines in [`results/`](results/); this page lists the numbers and the conditions they were
-measured under.
+Reproduces the reladiff baseline measurements quoted in
+[`docs/benchmarks.md`](../../docs/benchmarks.md). Raw results are JSON lines in
+[`results/`](results/); this page lists the numbers and the conditions they were measured under.
 
 ## Setup
 
