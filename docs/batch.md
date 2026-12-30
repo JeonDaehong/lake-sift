@@ -144,6 +144,8 @@ earlier run and when they were made. A result that is damaged or was "not checke
 | Remote Parquet | each file's size, time and ETag. Without an ETag that can be read, the table is compared again |
 | PostgreSQL, Redshift, Databricks | none; these tables are always compared again |
 
+The ETag check was tested with a local stand-in for S3, not yet with a real bucket.
+
 **Local files are not read again to tell.** Only their size and times are looked at, so a change that
 keeps all of them is not noticed. When files may have been changed that way, run without `--resume`.
 
