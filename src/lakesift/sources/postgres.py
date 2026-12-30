@@ -135,6 +135,7 @@ class PostgresSource(DatabaseSource):
     kind = "postgres"
     product = "PostgreSQL"
     json_types = ("json", "jsonb")
+    exact_text = '{} COLLATE "C"'  # a column's own collation may see two texts as one
     column_plan = staticmethod(column_plan)
 
     def __init__(self, table: str, *, schema: str = "public", service: str | None = None) -> None:

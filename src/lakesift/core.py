@@ -807,14 +807,16 @@ class _NoPass:
 
 
 def _bucket_databases(con, left, right, lrel, rrel, key: list[str], compare_cols: list[str],
-                      proj, allow_duplicates: bool) -> tuple[dict, Any, Any]:
+                      proj, allow_duplicates: bool, group: dict[str, str] | None = None,
+                      grouped: dict[str, dict] | None = None) -> tuple[dict, Any, Any]:
     """The bucket engine with a database side.
 
     The bucket scan runs inside each database. In the same read-only snapshot, only the rows
     of the differing buckets are read into DuckDB (``l_all``/``r_all`` then hold just those
     rows), and the exact comparison follows as for any source. A file side is filtered the same
     way as in :func:`_bucket_prefilter`. When the scan cannot fingerprint a column by the rules
-    every row is read instead, and the report says why."""
+    every row is read instead, and the report says why. ``group`` names a column per side whose
+    values are counted in that snapshot, into ``grouped``."""
     from lakesift.engine import DuckDBSide, EngineError, EngineOptions, scan_buckets
 
     sources = {"left": left, "right": right}
@@ -874,6 +876,10 @@ def _bucket_databases(con, left, right, lrel, rrel, key: list[str], compare_cols
                     total = sum(counts.get(b, 0) for b in (counts if which is None else which))
                 rows[label] = src.fetch(con, table, proj, where=where)
                 src.check_rows(rows[label], total)
+                if group is not None and which is not None:
+                    from lakesift.groups import count_database
+
+                    grouped[label] = count_database(con, src, group[label])
                 src.confirm()
                 rels[label] = con.table(table)
                 con.execute(f"CREATE OR REPLACE VIEW {short}_all AS SELECT * FROM {_q(table)}")
@@ -922,6 +928,7 @@ def diff(
     latest_by: Sequence[str] | str | None = None,
     changed_after: tuple[str, Any] | None = None,
     threads: int | None = None,
+    group_by: str | None = None,
 ) -> DiffResult:
     """Compare `left` and `right` cell by cell, keyed on `key`.
 
@@ -941,6 +948,9 @@ def diff(
     equal when only key order and whitespace differ. `latest_by`, `deleted_flag` and
     `changed_after=(column, time)` leave rows out (`lakesift.options`). `result.left_out` counts
     what every one of these options left out or counted as equal.
+
+    `group_by` names a compared column; `result.groups` then has the row counts of both sides per
+    day (dates, timestamps) or value (integers, text) of it (`lakesift.groups`).
 
     `threads` is how many threads DuckDB may use (default: one per core).
 
@@ -977,7 +987,8 @@ def diff(
                 return _diff(left, right, key, exclude=exclude, columns=columns,
                              allow_duplicates=allow_duplicates, tolerance=tolerance,
                              ignore_case=ignore_case, memory_limit=memory_limit, engine=engine,
-                             databases=bool(databases), explain=explain, opts=opts, threads=threads)
+                             databases=bool(databases), explain=explain, opts=opts, threads=threads,
+                             group_by=group_by)
             except duckdb.OutOfMemoryException as exc:
                 # Every thread that reads a file holds buffers DuckDB cannot spill. Start over
                 # with fewer, unless it is the disk that is full; a database is not read twice.
@@ -992,7 +1003,7 @@ def diff(
 
 def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ignore_case,
           memory_limit, engine, databases: bool, explain: bool, opts,
-          threads: int | None = None) -> DiffResult:
+          threads: int | None = None, group_by: str | None = None) -> DiffResult:
     from lakesift.options import Plan, expand_exclude
 
     columns_filter = set(columns) if columns else None
@@ -1068,6 +1079,11 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             and (columns_filter is None or c in columns_filter)
         ]
 
+        if group_by is not None:
+            from lakesift import groups
+
+            groups.check(group_by, key + compare_cols, {"left": lschema, "right": rschema})
+
         # --- materialize relations + register views ---
         plan = Plan(con, opts, key, compare_cols, lschema, rschema, allow_duplicates=allow_duplicates)
         plan.note_columns(exclude, exclude_set, unknown_excluded, columns)
@@ -1084,6 +1100,7 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
                 # A compared column must be read exactly; refuse before reading any row.
                 src.refuse_inexact(plan.columns(side, key + compare_cols))
         engine_info: dict[str, Any] = {"requested": engine, "used": "sql", "reason": None}
+        grouped: dict[str, dict] = {}
         every_row = plan.why_every_row({"left": _is_database(left), "right": _is_database(right)})
         if engine == "bucket" and every_row:
             engine = "sql"
@@ -1091,7 +1108,10 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             lrel, rrel = plan.apply(lrel, rrel, proj)  # a database side is None and stays so
         if databases and engine == "bucket":
             engine_info, lrel, rrel = _bucket_databases(
-                con, left, right, lrel, rrel, key, compare_cols, proj, allow_duplicates)
+                con, left, right, lrel, rrel, key, compare_cols, proj, allow_duplicates,
+                group=None if group_by is None else {
+                    "left": opts.names_for_left([group_by])[0], "right": group_by},
+                grouped=grouped)
         elif databases:
             requested = engine_info["requested"]
             engine_info, dl, dr = _read_databases(
@@ -1226,6 +1246,17 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
                 return f"{view}_src" if engine == "bucket" else f"{view}_all"
             return None if engine_info.get("rows_compared") == "differing buckets" else f"{view}_all"
 
+        def group_counts() -> dict[str, Any] | None:
+            if group_by is None:
+                return None
+            for side, view, src, schema in (("left", "l", left, lschema), ("right", "r", right, rschema)):
+                if side not in grouped:
+                    grouped[side] = groups.count_view(con, whole(view, src), group_by, schema[group_by])
+            if tuple(sum(grouped[s].values()) for s in ("left", "right")) != tuple(rows_left()):
+                raise DiffError(f"group-by: the rows per {group_by!r} do not add up to the rows compared")
+            return groups.summarize(group_by, grouped["left"], grouped["right"], all(
+                groups.kind(t[group_by]) == "day" for t in (lschema, rschema)))
+
         explainer = _explainer(
             con, key=key, key_join=key_join, preds=preds, ltypes=lschema, rtypes=rschema,
             changed_by_column=changed_by_column,
@@ -1256,6 +1287,7 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             left_out=plan.items,
             changed_after=late_keys,
             row_counts=rows_left,
+            groups=group_counts,
         )
     except BaseException:
         # Failure before returning the result -> we close the connection (on success DiffResult owns it).

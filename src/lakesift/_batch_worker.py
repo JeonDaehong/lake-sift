@@ -37,7 +37,10 @@ import threading  # noqa: E402
 
 
 def compare(job: dict) -> dict:
-    """The result of one table; an exception when it could not be compared."""
+    """The result of one table; an exception when it could not be compared.
+
+    With ``job["keep"]`` it also says what it rests on ("basis"). When that is what the earlier
+    result ``job["earlier"]`` rested on, nothing is compared and the status is "same as earlier"."""
     import pyarrow
 
     from lakesift.cli import _input_notes, _source
@@ -46,10 +49,16 @@ def compare(job: dict) -> dict:
     if job["threads"]:
         pyarrow.set_cpu_count(job["threads"])
         pyarrow.set_io_thread_count(job["threads"])
+    left, right = _source(job["left"]), _source(job["right"])
+    basis = why = None
+    if job.get("keep"):
+        basis, why = _basis(job, left, right)
+        if basis is not None and basis == job.get("earlier"):
+            return {"status": "same as earlier"}
     options = dict(job["options"])
     if options.get("changed_after"):
         options["changed_after"] = tuple(options["changed_after"])
-    with diff(_source(job["left"]), _source(job["right"]), memory_limit=job["memory_limit"],
+    with diff(left, right, memory_limit=job["memory_limit"],
               threads=job["threads"], **options) as result:
         summary = result.summary()
         rows = result.row_counts()
@@ -64,12 +73,30 @@ def compare(job: dict) -> dict:
             "changed_by_column": [{"column": c, "count": n} for c, n in result.changed_by_column],
             "explanations": None if found is None else found.to_obj(False),
             "left_out": result.left_out,
+            "groups": result.groups,
             "engine": result.engine,
         }
         # Last, after everything was read: did an input change meanwhile?
         out["inputs"] = result.check_inputs()
         out["notes"] = _input_notes(out["inputs"])
-    return out
+    if basis is not None and _basis(job, left, right)[0] != basis:
+        basis, why = None, "an input was written during the comparison"
+    return {**out, "basis": basis, "no_basis": why}
+
+
+def _basis(job: dict, left, right) -> tuple:
+    """(what the comparison rests on, None), or (None, why that is not known)."""
+    from lakesift._batch_results import NoVersion, packages, source_version
+
+    versions = {}
+    for side, source in (("left", left), ("right", right)):
+        try:
+            versions[side] = {"source": job[side], **source_version(source)}
+        except NoVersion as exc:
+            return None, f"{side}: {exc}"
+        except Exception as exc:  # the comparison itself says what is wrong
+            return None, f"{side}: its version could not be read ({type(exc).__name__})"
+    return json.loads(json.dumps({"packages": packages(), "options": job["options"], **versions})), None
 
 
 def failure(exc: BaseException) -> dict:

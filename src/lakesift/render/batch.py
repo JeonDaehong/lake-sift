@@ -52,7 +52,33 @@ def _detail(o: "Outcome") -> str:
 def _more(o: "Outcome") -> list[str]:
     """Lines below a table: what its options left out, and inputs that could not be watched."""
     left_out = [i["text"] for i in o.result.get("left_out") or [] if i["count"] and i["what"] != "renamed"]
-    return [_line(t) for t in (*left_out, *(f"note: {n}" for n in o.result.get("notes") or []))]
+    notes = [f"note: {n}" for n in o.result.get("notes") or []]
+    if o.earlier:
+        notes.append(f"earlier result, compared {o.earlier}")
+    return [_line(t) for t in (*_groups(o.result.get("groups")), *left_out, *notes)]
+
+
+_SHOWN = 5
+
+
+def _groups(g: dict | None) -> list[str]:
+    """Row counts per day or value: those that differ, and days without rows."""
+    if not g:
+        return []
+    what = g["by"] + "s"
+    some = [f"{'NULL' if r['value'] is None else r['value']} ({r['left']:,} / {r['right']:,})"
+            for r in g["rows"][:_SHOWN]]
+    text = f"{g['column']}: {g['differing']:,} of {g['groups']:,} {what} have different row counts"
+    if some:
+        text += ": " + ", ".join(some) + (", ..." if g["differing"] > len(some) else "")
+    lines = [text]
+    empty = g["empty_days"]
+    if empty and empty["count"]:
+        days = [a if a == b else f"{a} to {b}" for a, b in empty["ranges"][:_SHOWN]]
+        lines.append(f"{g['column']}: no rows on either side on {empty['count']:,} "
+                     f"day{'s' if empty['count'] > 1 else ''}: " + ", ".join(days)
+                     + (", ..." if len(empty["ranges"]) > len(days) else ""))
+    return lines
 
 
 _ORDER = (("not checked", "red"), ("different", "yellow"), ("equal", "green"))
