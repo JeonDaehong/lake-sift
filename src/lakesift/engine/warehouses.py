@@ -244,10 +244,11 @@ class WarehouseSide(Side):
             checks += [(fam, c) for c in probe_checks(self.dialect, fam)]
         for start in range(0, len(checks), 40):
             part = checks[start:start + 40]
-            inner = ", ".join(f"{c[0]} AS v{i}" for i, (_, c) in enumerate(part))
-            outer = ", ".join(f"{c[1].replace('{v}', f'v{i}')} AS r{i}"
+            values = list(dict.fromkeys(c[0] for _, c in part))
+            inner = "SELECT " + ", ".join(f"{lit} AS v{i}" for i, lit in enumerate(values))
+            outer = ", ".join(f"{c[1].replace('{v}', f'v{values.index(c[0])}')} AS r{i}"
                               for i, (_, c) in enumerate(part))
-            rows = self._query(f"SELECT {outer} FROM (SELECT {inner}) p")
+            rows = self._query(f"SELECT {outer} FROM ({self._as_stored(inner)}) p")
             if len(rows) != 1 or len(rows[0]) != len(part):
                 raise SideError(f"{self.product} did not answer the self-check")
             for (fam, (lit, _, want)), got in zip(part, rows[0]):
@@ -257,11 +258,17 @@ class WarehouseSide(Side):
                         f"expects ({lit}); a comparison could be wrong, so it is refused")
         if "hash" not in self._probed:
             big = ("7fffffffffffffff", "7ffffffffffffffe", "7ffffffffffffffd")
-            one = " UNION ALL ".join(f"SELECT {self.dialect.hex64(self._literal(h))} AS h" for h in big)
-            total = self._query(f"SELECT sum(h) FROM ({one}) p")
+            first, *rest = (f"SELECT {self._literal(h)} AS h" for h in big)
+            total = self._query(f"SELECT sum({self.dialect.hex64('h')}) FROM "
+                                f"({' UNION ALL '.join([*rest, self._as_stored(first)])}) p")
             if int(total[0][0]) != sum(int(h, 16) for h in big):
                 raise SideError(f"{self.product} does not add 64-bit hashes exactly")
         self._probed |= set(todo) | {"hash"}
+
+    def _as_stored(self, select: str) -> str:
+        """``select``, one row of constants, so that the service works with them as it does with
+        the values of a table."""
+        return select
 
     def _literal(self, text: str) -> str:
         return f"CAST('{text}' AS {self.dialect.text_type})"
@@ -327,7 +334,7 @@ class RedshiftSide(WarehouseSide):
       ``masking_unverified`` records that nobody checked it.
     * External tables are outside the snapshot, and a view can hide rows: both are refused.
     * Text is hashed and compared as its MD5 under ``COLLATE(..., 'case_sensitive')``. That MD5
-      then sees the exact characters of a ``case_insensitive`` column is assumed, not confirmed.
+      sees the exact characters of a ``case_insensitive`` column too (seen on the service).
     """
 
     product = "Redshift"
@@ -427,6 +434,13 @@ class RedshiftSide(WarehouseSide):
         cols = ", ".join(self._read(c, t) for c, t in self._columns)
         return f"(SELECT {cols} FROM {self._from}) AS lakesift_src"
 
+    def _as_stored(self, select: str) -> str:
+        """With no row of the compared table added. A query of constants alone runs where NaN =
+        NaN; the rows of a table are read where it is not. ``WHERE 1 = 0`` would not do: Redshift
+        then leaves the table out. Seen on the service."""
+        col = self.dialect.quote((self._columns or self.columns())[0][0])
+        return f"{select} UNION ALL {select} FROM {self._from} WHERE {col} IS NULL AND {col} IS NOT NULL"
+
     def begin_pass(self, snapshot_id: str | None = None, also_lock: Sequence[str] = ()) -> None:
         self._rows = self._oid = self._pass_columns = None
         self._query("BEGIN READ ONLY", fetch=False)
@@ -450,9 +464,9 @@ class RedshiftSide(WarehouseSide):
         plan = [_text(r[0]) for r in self._query(f"EXPLAIN SELECT * FROM {self._from}")]
         text = "\n".join(plan)
         if re.search(r"secure\s*scan", text, re.I):
-            raise SideError(f"row-level security applies to {self.label} for this user, so rows "
-                            "could be hidden; connect as a user with IGNORE RLS (a superuser or "
-                            "sys:secadmin)")
+            # The plan shows it to superusers and sys:secadmin too, although they get every row.
+            raise SideError(f"row-level security is on for {self.label}, so rows could be hidden; "
+                            "compare a table without it")
         if not re.search(r"\bSeq Scan on\b", text):
             raise SideError(f"Redshift did not show a plain scan of {self.label} in its plan, so "
                             "hidden rows cannot be ruled out")

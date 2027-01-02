@@ -456,7 +456,7 @@ class PostgresDialect(Dialect):
 
 
 class RedshiftDialect(Dialect):
-    """Amazon Redshift, written from its documentation; not yet run against the service.
+    """Amazon Redshift, written from its documentation and tested by hand on Redshift Serverless.
 
     What differs from PostgreSQL (Redshift Database Developer Guide):
 

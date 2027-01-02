@@ -671,6 +671,18 @@ def test_the_self_check_catches_any_one_wrong_answer(kind):
             _REAL_PROBE(side, set(FAMILIES))
 
 
+def test_the_redshift_self_check_reads_the_compared_table():
+    """A query of constants alone runs where NaN = NaN, unlike the rows of a table: every statement
+    of the self-check has to read the table, and no row of it may come along."""
+    side, _, _ = _probe_side("redshift")
+    _REAL_PROBE(side, set(FAMILIES))
+    asked = [s for s in side._conn.statements if s.endswith(") p")]
+    assert len(asked) > 5
+    col = side.dialect.quote(side.columns()[0][0])
+    for sql in asked:
+        assert sql.endswith(f"FROM {side._from} WHERE {col} IS NULL AND {col} IS NOT NULL) p")
+
+
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_service_that_prints_differently_is_an_error(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(WarehouseSide, "probe", _REAL_PROBE)

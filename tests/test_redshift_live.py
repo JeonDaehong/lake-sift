@@ -387,6 +387,9 @@ def test_the_table_is_held_during_the_read(rs, statement):
 # -- who may compare ----------------------------------------------------------------------------------
 
 
+OWN = f"_{os.getpid()}"  # users and policies belong to the whole service, not to a schema
+
+
 @pytest.fixture(scope="module")
 def users(rs):
     """An ordinary user and one with sys:secadmin, and three tables with the same rows: open,
@@ -394,21 +397,20 @@ def users(rs):
     made = {}
     for name in ("lsr_plain", "lsr_secadmin"):
         pw = live.secret("Aa1" + secrets.token_hex(12))
-        rs.conn.try_(f"DROP USER IF EXISTS {name}")
-        rs.execute(f"CREATE USER {name} PASSWORD '{pw}' SESSION TIMEOUT 600")
-        made[name] = {"REDSHIFT_USER": name, "REDSHIFT_PASSWORD": pw}
-    live.note("grant sys:secadmin", answer=rs.conn.try_("GRANT ROLE sys:secadmin TO lsr_secadmin"))
+        rs.execute(f"CREATE USER {name}{OWN} PASSWORD '{pw}' SESSION TIMEOUT 600")
+        made[name] = {"REDSHIFT_USER": name + OWN, "REDSHIFT_PASSWORD": pw}
+    live.note("grant sys:secadmin", answer=rs.conn.try_(f"GRANT ROLE sys:secadmin TO lsr_secadmin{OWN}"))
     for t in ("open", "masked", "rls"):
         rs.load(t, ["k", "v"], ["bigint", "character varying(20)"], [[i, f"value {i}"] for i in range(5)])
     for name in made:
-        rs.execute(f'GRANT USAGE ON SCHEMA "{rs.schema}" TO {name}')
+        rs.execute(f'GRANT USAGE ON SCHEMA "{rs.schema}" TO {name}{OWN}')
         for t in ("open", "masked", "rls"):
-            rs.execute(f"GRANT SELECT ON {rs.table(t)} TO {name}")
+            rs.execute(f"GRANT SELECT ON {rs.table(t)} TO {name}{OWN}")
     for what, sql in {
-        "create masking policy": "CREATE MASKING POLICY lsr_mask WITH (v varchar(20)) USING ('***'::varchar(20))",
-        "attach masking policy": f"ATTACH MASKING POLICY lsr_mask ON {rs.table('masked')}(v) TO PUBLIC",
-        "create rls policy": "CREATE RLS POLICY lsr_rls WITH (k bigint) USING (k < 3)",
-        "attach rls policy": f"ATTACH RLS POLICY lsr_rls ON {rs.table('rls')} TO PUBLIC",
+        "create masking policy": f"CREATE MASKING POLICY lsr_mask{OWN} WITH (v varchar(20)) USING ('***'::varchar(20))",
+        "attach masking policy": f"ATTACH MASKING POLICY lsr_mask{OWN} ON {rs.table('masked')}(v) TO PUBLIC",
+        "create rls policy": f"CREATE RLS POLICY lsr_rls{OWN} WITH (k bigint) USING (k < 3)",
+        "attach rls policy": f"ATTACH RLS POLICY lsr_rls{OWN} ON {rs.table('rls')} TO PUBLIC",
         "turn rls on": f"ALTER TABLE {rs.table('rls')} ROW LEVEL SECURITY ON",
     }.items():
         made[what] = rs.conn.try_(sql)
@@ -435,8 +437,8 @@ def users(rs):
         finally:
             c.close()
     yield made
-    for sql in (f"DETACH MASKING POLICY lsr_mask ON {rs.table('masked')}(v) FROM PUBLIC",
-                "DROP MASKING POLICY lsr_mask CASCADE", "DROP RLS POLICY lsr_rls CASCADE"):
+    for sql in (f"DETACH MASKING POLICY lsr_mask{OWN} ON {rs.table('masked')}(v) FROM PUBLIC",
+                f"DROP MASKING POLICY lsr_mask{OWN} CASCADE", f"DROP RLS POLICY lsr_rls{OWN} CASCADE"):
         rs.conn.try_(sql)
 
 
@@ -484,7 +486,7 @@ def test_policies_when_the_service_does_not_refuse_by_itself(rs, users, tmp_path
     user's default. Made the default, only lake-sift's own checks are left."""
     env = users[who]
     live.note("made the default", who=who,
-              answer=rs.conn.try_(f"ALTER USER {who} SET enable_case_sensitive_identifier TO true"))
+              answer=rs.conn.try_(f"ALTER USER {who}{OWN} SET enable_case_sensitive_identifier TO true"))
     try:
         for table, shown in (("masked", _rows(tmp_path / "m.parquet", "'***'")),
                              ("rls", _rows(tmp_path / "r.parquet", rows="range(3)"))):
@@ -497,7 +499,7 @@ def test_policies_when_the_service_does_not_refuse_by_itself(rs, users, tmp_path
                 else:
                     assert code == 2, out
     finally:
-        rs.conn.try_(f"ALTER USER {who} RESET enable_case_sensitive_identifier")
+        rs.conn.try_(f"ALTER USER {who}{OWN} RESET enable_case_sensitive_identifier")
 
 
 def test_batch_says_what_was_not_verified(rs, users, tmp_path, monkeypatch):
@@ -507,7 +509,7 @@ def test_batch_says_what_was_not_verified(rs, users, tmp_path, monkeypatch):
         monkeypatch.setenv(k, v)
     rs.load("days", ["k", "d"], ["bigint", "date"], [[i, __import__("datetime").date(2026, 1, 1 + i // 2)]
                                                     for i in range(6)])
-    rs.execute(f"GRANT SELECT ON {rs.table('days')} TO lsr_plain")
+    rs.execute(f"GRANT SELECT ON {rs.table('days')} TO lsr_plain{OWN}")
     days = _parquet(tmp_path / "days.parquet", "SELECT i AS k, DATE '2026-01-01' + CAST(i // 2 AS INTEGER) AS d "
                                                "FROM range(5) r(i)")
     listing = tmp_path / "t.ini"

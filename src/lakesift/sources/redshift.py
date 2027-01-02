@@ -15,7 +15,7 @@
 
 """Amazon Redshift table as a diff source (``redshift:[service/][schema.]table``).
 
-Written from the documentation; not yet verified against the real service. What it checks before
+Written from the documentation and tested by hand on Redshift Serverless. What it checks before
 it trusts an answer is in :mod:`lakesift.engine.warehouses`.
 
 The connection comes from ``REDSHIFT_HOST``, ``REDSHIFT_PORT`` (5439), ``REDSHIFT_DATABASE``,
