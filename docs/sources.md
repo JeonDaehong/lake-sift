@@ -139,7 +139,8 @@ A comparison that could say "same" without having seen every row and value is an
 
 - **Hidden rows and masked values.** Redshift: a table with row-level security for this user or any
   dynamic data masking policy. Only a superuser or a user with the role `sys:secadmin` can see
-  masking policies, so any other user is refused. Databricks: a table with a row filter, a column
+  masking policies, so any other user is refused, [unless you take that on
+  yourself](#a-redshift-user-who-cannot-see-masking-policies). Databricks: a table with a row filter, a column
   mask, or an inherited policy of either kind. Listing the policies needs `READ METADATA` or
   `MANAGE` on the table, or owning it.
 - **Views**, materialized views, external and shared tables, and shallow clones.
@@ -151,6 +152,26 @@ A comparison that could say "same" without having seen every row and value is an
 
 On Redshift, a `TRUNCATE` that commits between the snapshot and the lock makes the table look empty.
 That shows as removed or added rows, unless the other side is empty too.
+
+### A Redshift user who cannot see masking policies
+
+Redshift does not tell an ordinary user that values are masked. lake-sift then cannot know whether it
+compared the real values, and stops with exit code 2. If you know that no value of the table is masked
+for this user, say so:
+
+```bash
+lake-sift redshift:sales.orders "delta:s3://lake/sales/orders" -k order_id --allow-unverified-masking
+```
+
+- The comparison runs, and exit codes `0` and `1` are about the values **this user was shown**. If some
+  are masked after all, `0` can be wrong.
+- The text, `--json` (`"not_verified"`) and `--markdown` reports all say that the absence of masking was
+  stated by the user and could not be verified. So does `lake-sift batch`, where the option is
+  `allow-unverified-masking = yes` for one table, and `result.not_verified` in Python.
+- Everything else is refused as before. A masking policy that lake-sift does see, and row-level
+  security, are errors with the option too.
+- For a user who can see the policies the option changes nothing: they are checked. Without a Redshift
+  table it is an error.
 
 ### Types and memory
 

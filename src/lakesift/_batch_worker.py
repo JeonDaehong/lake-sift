@@ -73,6 +73,7 @@ def compare(job: dict) -> dict:
             "changed_by_column": [{"column": c, "count": n} for c, n in result.changed_by_column],
             "explanations": None if found is None else found.to_obj(False),
             "left_out": result.left_out,
+            "not_verified": result.not_verified,
             "groups": result.groups,
             "engine": result.engine,
         }

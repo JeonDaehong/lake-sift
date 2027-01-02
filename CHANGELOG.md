@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`--allow-unverified-masking`** (`allow_unverified_masking` in Python and in a `batch` list) lets a
+  Redshift user who cannot see masking policies compare, on your word that no value is masked. Without
+  it such a user is refused, as before. Every report then says that this was not verified, in
+  `"not_verified"` of the JSON. Policies that lake-sift can see, and row-level security, stay errors.
+
+### Fixed
+
+- Redshift tables with upper-case letters in a column name. Redshift folded such names, and the
+  comparison ended in an error.
+
 ## 0.7.1 — 2026-12-30
 
 Compares many tables in one run. How a single pair is compared has not changed since 0.7.0.

@@ -108,6 +108,13 @@ def _sample(items, total: int, render, max_rows: int) -> list[str]:
     ]
 
 
+def _not_verified(result: DiffResult) -> list[str]:
+    if not result.not_verified:
+        return []
+    return ["**Not verified**", "",
+            *(f"- {i['side']}: {_plain(i['text'])}" for i in result.not_verified), ""]
+
+
 def _left_out(result: DiffResult, max_rows: int, summary_only: bool) -> list[str]:
     """What the options left out, with the keys `--changed-after` set aside that differ."""
     if not result.left_out:
@@ -148,11 +155,13 @@ def render_markdown(
     lines: list[str] = [f"### {title}", ""]
 
     if result.is_empty():
-        if result.left_something_out():
+        if result.not_verified:
+            lines.append("⚠️ **No differences** in the values this user was shown.")
+        elif result.left_something_out():
             lines.append("✅ **No differences** in what was compared.")
         else:
             lines.append("✅ **No differences** — the datasets are identical.")
-        lines += ["", *_left_out(result, max_rows, summary_only)]
+        lines += ["", *_not_verified(result), *_left_out(result, max_rows, summary_only)]
         return "\n".join(lines).rstrip() + "\n"
 
     s = result.summary()
@@ -165,6 +174,7 @@ def render_markdown(
         f"| &nbsp;&nbsp;↳ changed cells | {s['changed_cells']} |",
         f"| 🧬 schema changes | {s['schema_changes']} |",
         "",
+        *_not_verified(result),
     ]
 
     # Top-K columns by changed cells.

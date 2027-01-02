@@ -77,7 +77,7 @@ class Outcome:
             "key": self.table.options["key"], "seconds": self.seconds,
             "earlier_result_of": self.earlier,
             **{k: r.get(k) for k in ("rows", "summary", "schema_changes", "changed_by_column",
-                                     "explanations", "left_out", "groups", "engine", "inputs", "notes")},
+                                     "explanations", "left_out", "not_verified", "groups", "engine", "inputs", "notes")},
         }
 
 
@@ -383,6 +383,12 @@ def _interrupts(handler: Any) -> Any:
     return None
 
 
+def _stated_note(outcomes: Sequence[Outcome]) -> str | None:
+    n = sum(bool(o.result.get("not_verified")) for o in outcomes)
+    return (f"{n:,} of {len(outcomes):,} results rest on something the user stated and lake-sift could "
+            "not verify; see 'not verified' at the table") if n else None
+
+
 def compare_tables(tables: Sequence[Table], *, jobs: int = 4,
                    memory_limit: str = DEFAULT_MEMORY_LIMIT, max_connections: int = 8,
                    timeout: float | None = None, allow_empty: bool = False,
@@ -415,6 +421,9 @@ def compare_tables(tables: Sequence[Table], *, jobs: int = 4,
     if earlier:
         notes.append(f"{earlier:,} of {len(tables):,} results are from an earlier run; nothing they rest "
                      "on has changed")
+    stated = _stated_note(runner.outcomes)
+    if stated:
+        notes.append(stated)
     report = Report(runner.outcomes, notes, jobs, share)
     if store is not None:
         from lakesift.render.batch import render_batch_markdown

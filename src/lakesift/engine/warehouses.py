@@ -323,6 +323,8 @@ class RedshiftSide(WarehouseSide):
     * Row-level security filters rows without an error; the plan shows it as ``RLS SecureScan``.
     * Dynamic data masking is visible only to a superuser or a user with ``sys:secadmin``;
       others see no policy at all, so for them masked values cannot be told from real ones.
+      They are refused, unless ``allow_unverified_masking`` says that nothing is masked; then
+      ``masking_unverified`` records that nobody checked it.
     * External tables are outside the snapshot, and a view can hide rows: both are refused.
     * Text is hashed and compared as its MD5 under ``COLLATE(..., 'case_sensitive')``. That MD5
       then sees the exact characters of a ``case_insensitive`` column is assumed, not confirmed.
@@ -330,7 +332,10 @@ class RedshiftSide(WarehouseSide):
 
     product = "Redshift"
     _extra_reads = ("EXPLAIN",)
-    _SETTINGS = (("timezone", "UTC"), ("enable_result_cache_for_session", "off"))
+    # Without the last one Redshift folds quoted names to lower case too: of two columns "a" and
+    # "A" it would read one twice and the other never.
+    _SETTINGS = (("timezone", "UTC"), ("enable_result_cache_for_session", "off"),
+                 ("enable_case_sensitive_identifier", "true"))
 
     def __init__(self, connection, table: str, *, schema: str = "public",
                  label: str | None = None, secrets: Sequence[str] = ()) -> None:
@@ -339,16 +344,14 @@ class RedshiftSide(WarehouseSide):
         self._schema, self._table = schema, table
         self._from = f"{self.dialect.quote(schema)}.{self.dialect.quote(table)}"
         self._oid: int | None = None
+        self.allow_unverified_masking = False
+        self.masking_unverified = False  # set once a pass relied on the user's word
         self._pass_columns: list[tuple[str, str]] | None = None
         try:
             connection.autocommit = True  # lake-sift begins its own READ ONLY transactions
         except Exception as exc:
             raise self._error(exc) from None
-        self._settings = list(self._SETTINGS)
-        if any(c != c.lower() for c in schema + table):
-            # quoted names fold to lower case unless this is on
-            self._settings.append(("enable_case_sensitive_identifier", "true"))
-        for name, value in self._settings:
+        for name, value in self._SETTINGS:
             self._query(f"SET {name} TO '{value}'", fetch=False)
         if _text(self._query("SELECT db_collation()")[0][0]) != "case_sensitive":
             raise SideError("the Redshift database compares text without case (its collation is "
@@ -362,9 +365,9 @@ class RedshiftSide(WarehouseSide):
             cur.execute(sql)
 
     def _check_settings(self) -> None:
-        got = self._query("SELECT " + ", ".join(f"current_setting('{k}')" for k, _ in self._settings))
+        got = self._query("SELECT " + ", ".join(f"current_setting('{k}')" for k, _ in self._SETTINGS))
         same = {"off": "off", "false": "off", "on": "on", "true": "on"}
-        for (name, value), have in zip(self._settings, got[0]):
+        for (name, value), have in zip(self._SETTINGS, got[0]):
             a, b = _text(have).lower(), value.lower()
             if same.get(a, a) != same.get(b, b):
                 raise SideError(f"Redshift did not keep {name} = {value}; connect without a "
@@ -442,18 +445,22 @@ class RedshiftSide(WarehouseSide):
         if not re.search(r"\bSeq Scan on\b", text):
             raise SideError(f"Redshift did not show a plain scan of {self.label} in its plan, so "
                             "hidden rows cannot be ruled out")
-        sees = self._query("SELECT superuser OR user_is_member_of(current_user, 'sys:secadmin') "
-                           "FROM svv_user_info WHERE user_name = current_user")
-        if len(sees) != 1 or sees[0][0] is not True:
-            raise SideError("this Redshift user cannot see masking policies, so lake-sift cannot "
-                            "tell masked values from real ones; connect as a superuser or a user "
-                            "granted the role sys:secadmin")
+        # Asked first and of every user: a policy that is seen refuses, whatever the user said.
         masks = self._query("SELECT count(*) FROM svv_attached_masking_policy "
                             "WHERE lower(schema_name) = ? AND lower(table_name) = ?",
                             (self._schema.lower(), self._table.lower()))
         if int(masks[0][0]) != 0:
             raise SideError(f"a masking policy is attached to {self.label}, so values could be "
                             "read masked; compare a table without one")
+        sees = self._query("SELECT superuser OR user_is_member_of(current_user, 'sys:secadmin') "
+                           "FROM svv_user_info WHERE user_name = current_user")
+        if len(sees) != 1 or sees[0][0] is not True:
+            if not self.allow_unverified_masking:
+                raise SideError("this Redshift user cannot see masking policies, so lake-sift cannot "
+                                "tell masked values from real ones; connect as a superuser or a user "
+                                "granted the role sys:secadmin, or pass --allow-unverified-masking if "
+                                "you know that no value is masked for this user")
+            self.masking_unverified = True
 
     def confirm(self) -> None:
         oid, _ = self._relation()

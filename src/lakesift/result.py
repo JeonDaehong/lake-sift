@@ -193,6 +193,7 @@ class DiffResult:
         changed_after: _Rows = (),
         row_counts: Callable[[], tuple[int, int]] | None = None,
         groups: Callable[[], dict[str, Any] | None] | None = None,
+        not_verified: Sequence[dict[str, str]] = (),
     ) -> None:
         self.key = list(key)
         self.schema_changes: list[SchemaChange] = list(schema_changes or [])
@@ -212,6 +213,9 @@ class DiffResult:
         # What each option left out or counted as equal: {"option", "what", "count", "text", ...}.
         # One entry per option given, also when its count is 0.
         self.left_out: list[dict[str, Any]] = list(left_out)
+        # What the result rests on that the user stated and lake-sift could not check:
+        # {"side", "what", "text"}. Empty unless an option allowed it.
+        self.not_verified: list[dict[str, str]] = list(not_verified)
         self._changed_after = changed_after
         self._row_counts = row_counts
         self._groups = groups
@@ -326,6 +330,7 @@ class DiffResult:
             "key": self.key,
             "values": values_label(show_values),
             "engine": self.engine,
+            "not_verified": self.not_verified,
             "summary": self.summary(),
             "schema_changes": [_schema_change_obj(c) for c in self.schema_changes],
             "changed_by_column": [_col_count_obj(t) for t in self.changed_by_column],
@@ -369,6 +374,7 @@ class DiffResult:
         stream.write('"key":' + dump(self.key))
         stream.write(',"values":' + dump(values_label(show_values)))
         stream.write(',"engine":' + dump(self.engine))
+        stream.write(',"not_verified":' + dump(self.not_verified))
         stream.write(',"summary":' + dump(self.summary()))
         stream.write(',"schema_changes":')
         array(self.schema_changes, _schema_change_obj)
