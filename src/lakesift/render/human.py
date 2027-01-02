@@ -92,6 +92,11 @@ def render_preview_human(
         console.print("  [dim]note: merge-on-read delete files present[/dim]")
 
 
+def _not_verified(result: DiffResult, console: Console) -> None:
+    for item in result.not_verified:
+        console.print(f"  [yellow]not verified:[/yellow] {escape(item['side'])}: {escape(item['text'])}")
+
+
 def _left_out(result: DiffResult, console: Console, max_rows: int, summary_only: bool) -> None:
     """What the options left out, with the keys `--changed-after` set aside that differ."""
     if not result.left_out:
@@ -123,10 +128,13 @@ def render_human(
     console = console or Console()
 
     if result.is_empty():
-        if result.left_something_out():
+        if result.not_verified:
+            console.print("[yellow]= no differences[/yellow] in the values this user was shown")
+        elif result.left_something_out():
             console.print("[green]= no differences[/green] in what was compared")
         else:
             console.print("[green]= no differences[/green]")
+        _not_verified(result, console)
         _left_out(result, console, max_rows, summary_only)
         return
 
@@ -139,6 +147,7 @@ def render_human(
         f"[yellow]~{s['changed']}[/yellow] changed rows "
         f"([yellow]{s['changed_cells']}[/yellow] cells)"
     )
+    _not_verified(result, console)
 
     # Top-K columns by changed cells (to see at a glance where things shifted).
     if top_columns > 0 and result.changed_by_column:

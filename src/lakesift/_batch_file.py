@@ -51,7 +51,7 @@ from lakesift.core import ENGINES, DiffError
 
 DEFAULTS = "defaults"
 _LISTS = ("key", "exclude", "columns", "json-columns", "latest-by")
-_FLAGS = ("allow-duplicates", "ignore-case", "explain", "allow-empty")
+_FLAGS = ("allow-duplicates", "ignore-case", "explain", "allow-empty", "allow-unverified-masking")
 OPTIONS = ("left", "right", *_LISTS, *_FLAGS, "tolerance", "engine", "rename", "deleted-flag",
            "changed-after", "group-by")
 _REQUIRED = ("left", "right", "key")
@@ -215,6 +215,9 @@ def _table(name: str, defaults: dict[str, str], own: dict[str, str]) -> Table:
     for side in (table.left, table.right):
         if side.startswith("sql:"):
             raise DiffError("a sql: source has a schema and no rows; it cannot be compared here")
+    if options.get("allow_unverified_masking") and not any(
+            s.startswith("redshift:") for s in (table.left, table.right)):
+        raise DiffError("allow-unverified-masking is for a redshift: source, and neither side is one")
     if _address(table.left) == _address(table.right):
         raise DiffError(f"left and right are the same: {shown(table.left)}")
     return table

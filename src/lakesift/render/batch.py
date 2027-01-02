@@ -50,12 +50,14 @@ def _detail(o: "Outcome") -> str:
 
 
 def _more(o: "Outcome") -> list[str]:
-    """Lines below a table: what its options left out, and inputs that could not be watched."""
+    """Lines below a table: what nobody verified, what its options left out, and inputs that could
+    not be watched."""
+    unverified = [f"not verified: {i['side']}: {i['text']}" for i in o.result.get("not_verified") or []]
     left_out = [i["text"] for i in o.result.get("left_out") or [] if i["count"] and i["what"] != "renamed"]
     notes = [f"note: {n}" for n in o.result.get("notes") or []]
     if o.earlier:
         notes.append(f"earlier result, compared {o.earlier}")
-    return [_line(t) for t in (*_groups(o.result.get("groups")), *left_out, *notes)]
+    return [_line(t) for t in (*unverified, *_groups(o.result.get("groups")), *left_out, *notes)]
 
 
 _SHOWN = 5

@@ -929,6 +929,7 @@ def diff(
     changed_after: tuple[str, Any] | None = None,
     threads: int | None = None,
     group_by: str | None = None,
+    allow_unverified_masking: bool = False,
 ) -> DiffResult:
     """Compare `left` and `right` cell by cell, keyed on `key`.
 
@@ -953,6 +954,10 @@ def diff(
     day (dates, timestamps) or value (integers, text) of it (`lakesift.groups`).
 
     `threads` is how many threads DuckDB may use (default: one per core).
+
+    `allow_unverified_masking` is your word that no value is masked for a Redshift user who cannot
+    see masking policies; without it such a user is refused. `result.not_verified` then says so. A
+    policy that can be seen, and row-level security, are refused all the same.
 
     The returned `DiffResult` owns a live DuckDB connection. Since it streams rows/cells
     to the end, use it as `with diff(...) as result:` or call `result.close()` to close
@@ -979,6 +984,11 @@ def diff(
     opts = Options.parse(rename=rename, json_columns=json_columns, deleted_flag=deleted_flag,
                          latest_by=latest_by, changed_after=changed_after)
     databases = [s for s in (left, right) if _is_database(s)]
+    maskable = [s for s in databases if s.masking_can_be_hidden]
+    if allow_unverified_masking and not maskable:
+        raise DiffError("--allow-unverified-masking is for a Redshift table, and neither side is one")
+    for src in maskable:
+        src.allow_unverified_masking = bool(allow_unverified_masking)
     if engine == "auto":
         engine = "bucket" if databases else "sql"
     try:
@@ -1285,6 +1295,8 @@ def _diff(left, right, key, *, exclude, columns, allow_duplicates, tolerance, ig
             input_check=lambda: _check_inputs(stamps, {"left": left, "right": right}),
             explain=explainer,
             left_out=plan.items,
+            not_verified=[{"side": side, **item} for side, src in (("left", left), ("right", right))
+                          if _is_database(src) for item in src.not_verified()],
             changed_after=late_keys,
             row_counts=rows_left,
             groups=group_counts,

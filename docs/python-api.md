@@ -21,7 +21,8 @@ during the run; call `result.check_inputs()` after reading the result.
 
 The [command-line options](usage.md#options) are keyword arguments: `columns`, `tolerance`,
 `ignore_case`, `allow_duplicates`, `memory_limit`, `engine`, `explain`, `rename`, `json_columns`,
-`latest_by`, `deleted_flag` and `changed_after`.
+`latest_by`, `deleted_flag`, `changed_after` and `allow_unverified_masking`. With the last one,
+`result.not_verified` lists what was stated by you and not verified.
 
 Two more are for Python: `threads` limits the threads DuckDB uses, and `group_by="order_date"` fills
 `result.groups` with the [row counts per day or value](batch.md#row-counts-per-day-or-value).
@@ -40,8 +41,8 @@ PostgresSource("orders", schema="sales", service="old")
 ```
 
 `IcebergSource` and `DeltaSource` also accept a table that is already loaded, and `DeltaSource`
-accepts filters and storage options. `RedshiftSource` and `DatabricksSource` exist but are
-[not yet verified](sources.md#redshift-and-databricks).
+accepts filters and storage options. `RedshiftSource` was
+[tested by hand](sources.md#redshift-and-databricks); `DatabricksSource` is not yet verified.
 
 ## Audit
 

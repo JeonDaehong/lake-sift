@@ -83,6 +83,7 @@ wins. `{name}` stands for the name in the brackets, in any value. The file is an
 | `engine` | `auto`, `sql` or `bucket` |
 | `allow-duplicates`, `ignore-case`, `explain` | `yes` or `no` |
 | `allow-empty` | `yes` or `no`, see above |
+| `allow-unverified-masking` | `yes` or `no`, only with a `redshift:` source, see [Sources](sources.md#a-redshift-user-who-cannot-see-masking-policies) |
 
 They mean what the options of the same name mean for a single pair. `explain = no` saves a second
 read of the changed cells.
@@ -185,7 +186,7 @@ about each table:
     "rows": {"left": 5003, "right": 5000},
     "summary": {"added": 0, "removed": 3, "changed": 12, "changed_cells": 12, "schema_changes": 0},
     "changed_by_column": [{"column": "price", "count": 12}],
-    "schema_changes": [], "explanations": {}, "left_out": [], "engine": {}, "inputs": {}, "notes": []
+    "schema_changes": [], "explanations": {}, "left_out": [], "not_verified": [], "engine": {}, "inputs": {}, "notes": []
   }]
 }
 ```

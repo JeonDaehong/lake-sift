@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stand-ins for the two warehouses. None of this is Redshift or Databricks: no test in this
-repository connects to either service.
+"""Stand-ins for the two warehouses. None of this is Redshift or Databricks. Only the tests that
+need LAKESIFT_TEST_REDSHIFT=1 connect to a service (see ``redshift_live``).
 
 * :class:`FakeWarehouse`: a scripted connection that records every statement (no engine at all).
 * :class:`RedshiftOnPostgres`: Redshift's SQL run by a real PostgreSQL, with the functions and
@@ -202,6 +202,9 @@ class RedshiftOnPostgres:
         if m and m.group(1) != "timezone":
             self.settings[m.group(1)] = m.group(2)
             return [], []
+        if self.settings.get("enable_case_sensitive_identifier") != "true":
+            # as Redshift does: quoted names fold to lower case as well
+            sql = re.sub(r'"(?:[^"]|"")*"', lambda q: q.group().lower(), sql)
         for k, v in self.settings.items():
             sql = sql.replace(f"current_setting('{k}')", f"CAST('{v}' AS text)")
         if sql == "BEGIN READ ONLY":  # Redshift's transactions always read one snapshot

@@ -342,6 +342,13 @@ def main(
         help="COLUMN=TIME: set aside keys the left side (the source) changed after TIME, which "
         "the copy may not have yet, and report them apart. UTC unless TIME has an offset.",
     ),
+    allow_unverified_masking: bool = typer.Option(
+        False, "--allow-unverified-masking",
+        help="For a Redshift user who cannot see masking policies: you state that no value is masked "
+        "for this user, and every report says that this was not verified. Without it such a "
+        "comparison is an error. A masking policy or row-level security that lake-sift sees is "
+        "an error in any case.",
+    ),
     sample: Optional[int] = typer.Option(
         None, "--sample", "-n", min=0, help="Max rows to show per change kind in human output"
     ),
@@ -407,6 +414,7 @@ def _main(
     latest_by: Optional[str],
     deleted_flag: Optional[str],
     changed_after: Optional[str],
+    allow_unverified_masking: bool,
     sample: Optional[int],
     show_values: bool,
     top: int,
@@ -426,6 +434,8 @@ def _main(
     given = [name for name, value in (
         ("--rename", rename), ("--json-columns", json_columns), ("--latest-by", latest_by),
         ("--deleted-flag", deleted_flag), ("--changed-after", changed_after)) if value is not None and value != []]
+    if allow_unverified_masking:
+        given.append("--allow-unverified-masking")
     if given and (schema_only or preview):
         err.print(f"[red]error:[/red] {', '.join(given)} cannot be combined with "
                   f"{'--schema-only' if schema_only else '--preview'}.")
@@ -481,6 +491,7 @@ def _main(
                 latest_by=_columns("--latest-by", latest_by),
                 deleted_flag=None if deleted_flag is None else _columns("--deleted-flag", deleted_flag)[0],
                 changed_after=_changed_after(changed_after),
+                allow_unverified_masking=allow_unverified_masking,
             )
     except Exception as e:
         # DiffError is the expected case; any other exception (read failures, etc.) is

@@ -23,7 +23,7 @@ Python 3.10 or newer. Parquet needs no extra; the others are optional:
 | `lake-sift[iceberg]` | Iceberg tables (PyIceberg) |
 | `lake-sift[delta]` | Delta tables (delta-rs) |
 | `lake-sift[postgres]` | PostgreSQL (psycopg) |
-| `lake-sift[redshift]` | Redshift, [not yet verified](sources.md#redshift-and-databricks) |
+| `lake-sift[redshift]` | Redshift, [tested by hand](sources.md#redshift-and-databricks) |
 | `lake-sift[databricks]` | Databricks, [not yet verified](sources.md#redshift-and-databricks) |
 | `lake-sift[sql]` | predicting a query's output schema (SQLGlot) |
 | `lake-sift[web]` | the [web UI](web-ui.md) |
@@ -53,6 +53,7 @@ LAKESIFT_BUILD_RUST=1 pip install -e ".[dev]"    # with the Rust core
 | `--ignore-case`, `-i` | Compare text without case. |
 | `--allow-duplicates` | Accept repeated keys and compare their rows as a multiset. |
 | `--rename`, `--json-columns`, `--latest-by`, `--deleted-flag`, `--changed-after` | For [copies that are stored differently](comparison-rules.md#comparing-a-copy). |
+| `--allow-unverified-masking` | Compare as a Redshift user who cannot see masking policies, [on your word](sources.md#a-redshift-user-who-cannot-see-masking-policies) that nothing is masked. Every report says it was not verified. |
 | `--schema-only` | Compare the [schemas only](#schema-only). |
 | `--structural-only` | With `--schema-only`, ignore type changes. |
 | `--upstream`, `-u`, `--sql-dialect` | Input tables and dialect of a [`sql:` operand](#predicting-a-querys-schema). |

@@ -320,6 +320,159 @@ def test_two_empty_tables_are_the_same(tmp_path, monkeypatch, kind):
         in " ".join(r.stderr.split())
 
 
+# -- "no value is masked" on the user's word ---------------------------------------------------------
+
+ALLOW = "--allow-unverified-masking"
+ORDINARY = {"sees": [(False,)]}  # no superuser and no sys:secadmin: sees no masking policy
+
+
+def _run(monkeypatch, tmp_path, *args, kind="redshift", right="SELECT 1::BIGINT AS id WHERE false", **change):
+    conn = FakeWarehouse(RULES[kind](ID[kind], **change))
+    monkeypatch.setattr("lakesift.cli._source", lambda spec, **kw: (
+        _source(kind, conn) if spec == "db" else ParquetSource(spec)))
+    r = runner.invoke(app, ["db", _parquet(tmp_path, right), "-k", "id", *args], env={"COLUMNS": "1000"})
+    return r.exit_code, r.stdout, r.stderr
+
+
+@pytest.mark.parametrize("sees", [[(False,)], [(None,)], []])
+def test_an_ordinary_redshift_user_is_refused_and_told_the_option(tmp_path, monkeypatch, sees):
+    code, out, err = _run(monkeypatch, tmp_path, sees=sees)
+    assert code == 2 and ALLOW in err and "sys:secadmin" in err and not out
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+@pytest.mark.parametrize("fmt", [[], ["--summary"], ["--markdown"], ["--markdown", "--summary"], ["--json"]])
+@pytest.mark.parametrize("differs", [False, True])
+def test_every_report_says_that_masking_was_not_verified(tmp_path, monkeypatch, fmt, engine, differs):
+    right = "SELECT 1::BIGINT AS id" + ("" if differs else " WHERE false")
+    code, out, err = _run(monkeypatch, tmp_path, ALLOW, *fmt, "--engine", engine, right=right, **ORDINARY)
+    assert code == int(differs), err
+    assert "stated by the user" in out and "could not be verified" in out and "identical" not in out
+    if fmt == ["--json"]:
+        (item,) = json.loads(out)["not_verified"]
+        assert (item["side"], item["what"]) == ("left", "masking")
+    else:
+        assert "not verified" in out.lower()
+        assert differs or "in the values this user was shown" in out
+
+
+@pytest.mark.parametrize("fmt", [[], ["--markdown"], ["--json"]])
+def test_nothing_is_said_when_masking_was_verified(tmp_path, monkeypatch, fmt):
+    """Also with the option given: a user who sees the policies is checked as always."""
+    for args in ([], [ALLOW]):
+        code, out, _ = _run(monkeypatch, tmp_path, *args, *fmt)
+        assert code == 0 and "verified" not in out.replace('"not_verified":[]', "")
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+@pytest.mark.parametrize("who", [{}, ORDINARY])
+@pytest.mark.parametrize("change, needle", [c for c in REFUSED["redshift"] if "sees" not in c[0]])
+def test_the_option_allows_nothing_else(tmp_path, monkeypatch, change, needle, who, engine):
+    """A masking policy that is seen, row-level security and every other refusal stay errors."""
+    import re
+
+    code, _, err = _run(monkeypatch, tmp_path, ALLOW, "--engine", engine, **{**who, **change})
+    assert code == 2 and re.search(needle, err), err
+
+
+@pytest.mark.parametrize("engine", ["bucket", "sql"])
+def test_a_policy_attached_during_the_read_is_an_error_despite_the_option(tmp_path, engine):
+    conn = FakeWarehouse(redshift_rules(ID["redshift"], masks=_later([(0,)], [(1,)]), **ORDINARY))
+    with pytest.raises(DiffError, match="masking policy"):
+        diff(_source("redshift", conn), ParquetSource(_parquet(tmp_path, "SELECT 1::BIGINT AS id WHERE false")),
+             key=["id"], engine=engine, allow_unverified_masking=True)
+
+
+def test_the_option_does_not_stay_on_a_source(tmp_path):
+    right = ParquetSource(_parquet(tmp_path, "SELECT 1::BIGINT AS id WHERE false"))
+    src = _source("redshift", FakeWarehouse(redshift_rules(ID["redshift"], **ORDINARY)))
+    with diff(src, right, key=["id"], allow_unverified_masking=True) as res:
+        assert res.is_empty() and [i["side"] for i in res.not_verified] == ["left"]
+        assert res.to_dict()["not_verified"] == res.not_verified
+    with pytest.raises((DiffError, SideError), match="cannot see masking"):
+        diff(src, right, key=["id"])
+
+
+def test_both_sides_are_named(tmp_path):
+    a, b = (_source("redshift", FakeWarehouse(redshift_rules(ID["redshift"], **who)), t)
+            for who, t in ((ORDINARY, "one"), (ORDINARY, "two")))
+    with diff(a, b, key=["id"], allow_unverified_masking=True) as res:
+        assert [i["side"] for i in res.not_verified] == ["left", "right"]
+        assert '"one"' in res.not_verified[0]["text"] and '"two"' in res.not_verified[1]["text"]
+
+
+def test_the_option_without_a_redshift_table_is_an_error(tmp_path, monkeypatch):
+    code, _, err = _run(monkeypatch, tmp_path, ALLOW, kind="databricks")
+    assert code == 2 and "for a Redshift table" in err
+    for mode in ("--schema-only", "--preview"):
+        code, _, err = _run(monkeypatch, tmp_path, ALLOW, mode)
+        assert code == 2 and "cannot be combined" in err
+
+
+def test_batch_takes_the_option_per_table(tmp_path, monkeypatch):
+    from lakesift._batch_file import parse_tables
+    from lakesift._batch_worker import compare
+
+    head = "[defaults]\nkey = id\nright = b/{name}\n"
+    (t,) = parse_tables(head + "[t]\nleft = redshift:s.t\nallow-unverified-masking = yes\n")
+    assert t.options["allow_unverified_masking"] is True
+    with pytest.raises(DiffError, match="neither side is one"):
+        parse_tables(head + "[t]\nleft = postgres:s.t\nallow-unverified-masking = yes\n")
+    right = _parquet(tmp_path, "SELECT 1::BIGINT AS id")
+    monkeypatch.setattr("lakesift.cli._source", lambda spec, **kw: (
+        _source("redshift", FakeWarehouse(redshift_rules(ID["redshift"], **ORDINARY)))
+        if spec == "redshift:s.t" else ParquetSource(spec)))
+    job = {"left": t.left, "right": right, "options": t.options, "threads": None, "memory_limit": "1GB"}
+    result = compare(job)
+    assert result["status"] == "different" and result["not_verified"][0]["what"] == "masking"
+    with pytest.raises((DiffError, SideError), match="cannot see masking"):
+        compare({**job, "options": {"key": ["id"]}})
+
+
+def test_batch_never_reuses_a_result_that_rests_on_the_users_word(tmp_path, monkeypatch):
+    """--resume without the option compares again, and is refused."""
+    import lakesift._batch_results as results
+    from lakesift._batch_worker import compare
+
+    right = _parquet(tmp_path, "SELECT 1::BIGINT AS id")
+    monkeypatch.setattr("lakesift.cli._source", lambda spec, **kw: (
+        _source("redshift", FakeWarehouse(redshift_rules(ID["redshift"], **ORDINARY)))
+        if spec == "redshift:s.t" else ParquetSource(spec)))
+    without = {"left": "redshift:s.t", "right": right, "threads": None, "memory_limit": "1GB", "keep": True,
+               "options": {"key": ["id"]}}
+    allowed = {**without, "options": {"key": ["id"], "allow_unverified_masking": True}}
+    got = compare(allowed)
+    assert got["not_verified"] and got["basis"] is None and "no version" in got["no_basis"]
+    # Even if a Redshift table had a version one day: the option is part of what a result rests on.
+    monkeypatch.setattr(results, "source_version", lambda source: {"kind": "same"})
+    basis = compare(allowed)["basis"]
+    assert basis and compare({**allowed, "earlier": basis}) == {"status": "same as earlier"}
+    with pytest.raises((DiffError, SideError), match="cannot see masking"):
+        compare({**without, "earlier": basis})
+
+
+def test_batch_reports_say_it_at_the_top_and_at_the_table():
+    from rich.console import Console
+
+    from lakesift._batch_file import Table
+    from lakesift.batch import Outcome, Report, _stated_note
+    from lakesift.render.batch import render_batch_human, render_batch_markdown
+
+    result = {"rows": {"left": 3, "right": 3}, "summary": {},
+              "not_verified": [{"side": "left", "what": "masking", "text": "was stated by the user"}]}
+    plain = {"rows": {"left": 3, "right": 3}, "summary": {}}
+    outcomes = [Outcome(Table(n, "redshift:s.t", "b", {"key": ["id"]}), "equal", None, r)
+                for n, r in (("t", result), ("u", plain))]
+    note = _stated_note(outcomes)
+    assert note.startswith("1 of 2 results") and _stated_note(outcomes[1:]) is None
+    report = Report(outcomes, [note], 1, None)
+    out = io.StringIO()
+    render_batch_human(report, Console(file=out, width=1000))
+    for text in (out.getvalue(), render_batch_markdown(report)):
+        assert text.index("could not verify") < text.index("not verified: left: was stated by the user")
+    assert [bool(t["not_verified"]) for t in report.to_obj()["tables"]] == [True, False]
+
+
 @pytest.mark.parametrize("engine", ["bucket", "sql"])
 @pytest.mark.parametrize("kind", KINDS)
 def test_the_input_counts_as_checked(tmp_path, monkeypatch, kind, engine):
@@ -518,6 +671,18 @@ def test_the_self_check_catches_any_one_wrong_answer(kind):
             _REAL_PROBE(side, set(FAMILIES))
 
 
+def test_the_redshift_self_check_reads_the_compared_table():
+    """A query of constants alone runs where NaN = NaN, unlike the rows of a table: every statement
+    of the self-check has to read the table, and no row of it may come along."""
+    side, _, _ = _probe_side("redshift")
+    _REAL_PROBE(side, set(FAMILIES))
+    asked = [s for s in side._conn.statements if s.endswith(") p")]
+    assert len(asked) > 5
+    col = side.dialect.quote(side.columns()[0][0])
+    for sql in asked:
+        assert sql.endswith(f"FROM {side._from} WHERE {col} IS NULL AND {col} IS NOT NULL) p")
+
+
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_service_that_prints_differently_is_an_error(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(WarehouseSide, "probe", _REAL_PROBE)
@@ -709,3 +874,17 @@ def test_digest_fields_agree_between_dialects():
                       [text]).fetchone()[0]
     assert got == "'" + hashlib.md5(text.encode()).hexdigest() + "'"
     assert core._is_database(RedshiftSource("t"))
+
+
+@pytest.mark.parametrize("said, what", [("DDM", "a masking policy is attached"), ("RLS", "row-level security is on")])
+def test_redshift_refusing_a_protected_table_is_explained(said, what):
+    """What the service answers, to every user, while the setting is not the user's default."""
+    side = RedshiftSide(FakeWarehouse(redshift_rules(ID["redshift"])), "t", schema="s", label="redshift:s.t")
+    error = side._error(Exception({"M": f"{said} protected relation does not support session level config on "
+                                        "case sensitivity being different from its default value."}))
+    assert what in str(error) and "redshift:s.t" in str(error)
+
+
+def test_redshift_finds_nan_by_its_text():
+    """Comparisons with NaN answer differently for a stored value and for a constant."""
+    assert DIALECTS["redshift"].is_nan("x") == "CAST(x AS VARCHAR(64)) = 'NaN'"

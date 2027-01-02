@@ -183,6 +183,7 @@ class DatabaseSource:
     json_types: tuple[str, ...] = ()  # column types whose text, as read, is JSON
     exact_text: str | None = None  # SQL that groups text by its exact characters
     check_counts = False  # compare the rows read with count(*) and the scan's counts
+    masking_can_be_hidden = False  # a user may be unable to see that values are masked
 
     def __init__(self) -> None:
         self._side = None
@@ -221,6 +222,11 @@ class DatabaseSource:
                 self._side.close()
                 self._side = None
                 self._reads = None
+
+    def not_verified(self) -> list[dict[str, str]]:
+        """What the rows read so far rest on that the user stated and lake-sift could not check:
+        ``{"what", "text"}`` each. Ask before :meth:`close`."""
+        return []
 
     def same_server(self, other: Any) -> bool:
         """Whether both sides can share one snapshot."""

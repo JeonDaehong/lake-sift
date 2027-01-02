@@ -15,7 +15,7 @@
 
 """Amazon Redshift table as a diff source (``redshift:[service/][schema.]table``).
 
-Written from the documentation; not yet verified against the real service. What it checks before
+Written from the documentation and tested by hand on Redshift Serverless. What it checks before
 it trusts an answer is in :mod:`lakesift.engine.warehouses`.
 
 The connection comes from ``REDSHIFT_HOST``, ``REDSHIFT_PORT`` (5439), ``REDSHIFT_DATABASE``,
@@ -102,10 +102,12 @@ class RedshiftSource(WarehouseSource):
     kind = "redshift"
     product = "Redshift"
     column_plan = staticmethod(column_plan)
+    masking_can_be_hidden = True
 
     def __init__(self, table: str, *, schema: str = "public", service: str | None = None) -> None:
         super().__init__()
         self.table, self.schema, self.service = table, schema, service
+        self.allow_unverified_masking = False  # set by diff()
 
     @classmethod
     def from_spec(cls, rest: str) -> "RedshiftSource":
@@ -119,6 +121,19 @@ class RedshiftSource(WarehouseSource):
         d = RedshiftDialect()
         return (f"redshift:{self.service + '/' if self.service else ''}"
                 f"{d.quote(self.schema)}.{d.quote(self.table)}")
+
+    def side(self):
+        side = super().side()
+        side.allow_unverified_masking = self.allow_unverified_masking
+        return side
+
+    def not_verified(self) -> list[dict[str, str]]:
+        if self._side is None or not self._side.masking_unverified:
+            return []
+        return [{"what": "masking",
+                 "text": f"that no value of {self.label} is masked was stated by the user "
+                         "(--allow-unverified-masking) and could not be verified: this Redshift "
+                         "user cannot see masking policies"}]
 
     def version_stamp(self) -> dict:
         """What pins the rows this source reads: the snapshot of its one transaction (the scan and

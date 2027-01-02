@@ -74,18 +74,18 @@ To compare many tables in one run, list them in a file: `lake-sift batch tables.
 | Iceberg | `iceberg:prod/sales.orders@1042` (snapshot, branch or tag) | supported |
 | Delta | `delta:/data/orders@12` (version) | supported |
 | PostgreSQL 14+ | `postgres:sales.orders` | supported |
-| Redshift | `redshift:sales.orders` | not yet verified |
+| Redshift | `redshift:sales.orders` | [tested by hand](https://github.com/JeonDaehong/lake-sift/blob/main/docs/sources.md#redshift-and-databricks) |
 | Databricks | `databricks:main.sales.orders@12` | not yet verified |
 
-Redshift and Databricks were written from the vendors' documentation and have never been run against
-the real services. See [Sources](https://github.com/JeonDaehong/lake-sift/blob/main/docs/sources.md#redshift-and-databricks) before you use them.
+Redshift was tested by hand on Redshift Serverless; no automatic test connects to it. Databricks was
+written from the vendor's documentation and has never been run against the real service. See [Sources](https://github.com/JeonDaehong/lake-sift/blob/main/docs/sources.md#redshift-and-databricks) before you use them.
 
 ## How it works
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/architecture-dark.svg">
-    <img alt="Architecture of lake-sift in layers. Ways in: CLI, Python API, web UI, GitHub Action. The Python layer holds the planner, input checks, explanations, reports, and the source adapters built on PyArrow, PyIceberg, delta-rs and psycopg. It talks in SQL and Arrow batches to three engines: DuckDB (C++) for the exact comparison, join by key and spill to disk; the Rust core for row fingerprints of files compared with a database; and SQL pushdown for row fingerprints computed inside the database. Results: terminal, JSON, Markdown, web page, and exit code 0 same, 1 different, 2 error. Data sources: Parquet, Iceberg, Delta, PostgreSQL, and Redshift and Databricks, which are not yet verified." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/architecture-light.svg" width="100%">
+    <img alt="Architecture of lake-sift in layers. Ways in: CLI, Python API, web UI, GitHub Action. The Python layer holds the planner, input checks, explanations, reports, and the source adapters built on PyArrow, PyIceberg, delta-rs and psycopg. It talks in SQL and Arrow batches to three engines: DuckDB (C++) for the exact comparison, join by key and spill to disk; the Rust core for row fingerprints of files compared with a database; and SQL pushdown for row fingerprints computed inside the database. Results: terminal, JSON, Markdown, web page, and exit code 0 same, 1 different, 2 error. Data sources: Parquet, Iceberg, Delta, PostgreSQL, Redshift, and Databricks, which is not yet verified." src="https://raw.githubusercontent.com/JeonDaehong/lake-sift/main/docs/assets/architecture-light.svg" width="100%">
   </picture>
 </p>
 
