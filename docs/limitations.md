@@ -5,8 +5,8 @@
 - **You write the list of tables.** [`lake-sift batch`](batch.md) compares many pairs in one run, but
   it does not find or pair tables by itself. Database tables are always compared again, also with
   `--resume`.
-- **Few databases.** PostgreSQL works. Redshift and Databricks are
-  [not yet verified](sources.md#redshift-and-databricks). There is no connector for MySQL, Snowflake
+- **Few databases.** PostgreSQL works. Redshift was [tested by hand](sources.md#redshift-and-databricks),
+  Databricks is not yet verified. There is no connector for MySQL, Snowflake
   or others; export to Parquet first.
 - **One machine.** Large tables [spill to disk](how-it-works.md#memory), which takes longer: about
   1.1 to 1.7 times as long for [Iceberg and Delta tables](benchmarks.md#large-iceberg-and-delta-tables-07)

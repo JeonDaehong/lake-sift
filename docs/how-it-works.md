@@ -66,7 +66,7 @@ lake-sift records the version of each input before reading and checks it again a
 | Iceberg files [read by DuckDB](iceberg-delta.md#how-iceberg-files-are-read) | by every query | snapshot id, and size and modification time of each file |
 | Delta | once | version loaded first |
 | PostgreSQL | in one transaction | its snapshot; later writes are not seen |
-| Redshift (not yet verified) | in one transaction | its snapshot; later writes are not seen |
+| Redshift | in one transaction | its snapshot; later writes are not seen |
 | Databricks (not yet verified) | by every query | the Delta version named in every query |
 
 A changed input is an error (exit 2), also when the JSON has already been written. The JSON ends

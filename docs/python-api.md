@@ -41,8 +41,8 @@ PostgresSource("orders", schema="sales", service="old")
 ```
 
 `IcebergSource` and `DeltaSource` also accept a table that is already loaded, and `DeltaSource`
-accepts filters and storage options. `RedshiftSource` and `DatabricksSource` exist but are
-[not yet verified](sources.md#redshift-and-databricks).
+accepts filters and storage options. So do `RedshiftSource`, [tested by hand](sources.md#redshift-and-databricks),
+and `DatabricksSource`, not yet verified.
 
 ## Audit
 

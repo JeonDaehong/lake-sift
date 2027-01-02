@@ -6,7 +6,7 @@
 | [Iceberg](iceberg-delta.md#iceberg) | `iceberg:<catalog>/<namespace>.<table>[@<snapshot-or-ref>[^]]` | `iceberg` | supported |
 | [Delta](iceberg-delta.md#delta) | `delta:<path-or-uri>[@<version>]` | `delta` | supported |
 | [PostgreSQL](#postgresql) 14 or newer | `postgres:[<service>/][<schema>.]<table>` | `postgres` | supported |
-| [Redshift](#redshift-and-databricks) | `redshift:[<service>/][<schema>.]<table>` | `redshift` | not yet verified |
+| [Redshift](#redshift-and-databricks) | `redshift:[<service>/][<schema>.]<table>` | `redshift` | tested by hand |
 | [Databricks](#redshift-and-databricks) | `databricks:[<profile>/]<catalog>.<schema>.<table>[@<version>]` | `databricks` | not yet verified |
 
 ## Pin a version
@@ -109,11 +109,13 @@ a date or timestamp are errors too. A `numeric` against a float is compared by r
 
 ## Redshift and Databricks
 
-> **Not yet verified against the real services.** This part was written from the vendors'
-> documentation. No test has connected to either service. The SQL is tested on stand-ins: PostgreSQL
-> with substitute functions for Redshift, and a local Apache Spark with Delta Lake for Databricks.
-> The Spark tests are run by hand, not in CI. Try it on a table whose answer you know, and please
-> report what you see.
+> **Redshift was tested by hand, Databricks is not yet verified.** In January 2027 the Redshift tests
+> ran on Redshift Serverless (4 RPU, version 1.0.635771): all supported types, a table of a million
+> rows, masking policies, row-level security, locks and lost connections. Provisioned clusters were not
+> tested. Databricks was written from the vendor's documentation and no test has connected to it. CI
+> runs the Redshift SQL on a stand-in, PostgreSQL with substitute functions. The stand-in for
+> Databricks is a local Apache Spark with Delta Lake, run by hand. Try either on a table whose answer
+> you know, and please report what you see.
 
 ```bash
 export REDSHIFT_HOST=... REDSHIFT_DATABASE=shop REDSHIFT_USER=checker REDSHIFT_PASSWORD=...
@@ -137,8 +139,8 @@ Two warehouse tables are each read at their own point in time.
 
 A comparison that could say "same" without having seen every row and value is an error (exit 2):
 
-- **Hidden rows and masked values.** Redshift: a table with row-level security for this user or any
-  dynamic data masking policy. Only a superuser or a user with the role `sys:secadmin` can see
+- **Hidden rows and masked values.** Redshift: a table with row-level security or any dynamic
+  data masking policy. Only a superuser or a user with the role `sys:secadmin` can see
   masking policies, so any other user is refused, [unless you take that on
   yourself](#a-redshift-user-who-cannot-see-masking-policies). Databricks: a table with a row filter, a column
   mask, or an inherited policy of either kind. Listing the policies needs `READ METADATA` or
@@ -164,7 +166,11 @@ lake-sift redshift:sales.orders "delta:s3://lake/sales/orders" -k order_id --all
 ```
 
 - The comparison runs, and exit codes `0` and `1` are about the values **this user was shown**. If some
-  are masked after all, `0` can be wrong.
+  are masked after all, `0` can be wrong. We saw this on the real service: a masked column compared
+  with a file of the masked values gave `0`.
+- Redshift itself often stops this: it refuses to read a table with a masking policy or row-level
+  security while `enable_case_sensitive_identifier` is not the user's default, and lake-sift turns
+  that setting on. Where it is on by default for the user, Redshift does not refuse. Do not rely on it.
 - The text, `--json` (`"not_verified"`) and `--markdown` reports all say that the absence of masking was
   stated by the user and could not be verified. So does `lake-sift batch`, where the option is
   `allow-unverified-masking = yes` for one table, and `result.not_verified` in Python.

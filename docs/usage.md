@@ -23,7 +23,7 @@ Python 3.10 or newer. Parquet needs no extra; the others are optional:
 | `lake-sift[iceberg]` | Iceberg tables (PyIceberg) |
 | `lake-sift[delta]` | Delta tables (delta-rs) |
 | `lake-sift[postgres]` | PostgreSQL (psycopg) |
-| `lake-sift[redshift]` | Redshift, [not yet verified](sources.md#redshift-and-databricks) |
+| `lake-sift[redshift]` | Redshift, [tested by hand](sources.md#redshift-and-databricks) |
 | `lake-sift[databricks]` | Databricks, [not yet verified](sources.md#redshift-and-databricks) |
 | `lake-sift[sql]` | predicting a query's output schema (SQLGlot) |
 | `lake-sift[web]` | the [web UI](web-ui.md) |

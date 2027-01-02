@@ -59,7 +59,7 @@ SOURCE_GROUPS = [
                                     ("snapshots", "Iceberg", "snapshot, branch"),
                                     ("versions", "Delta", "table version")]),
     ("Databases and warehouses", [("database", "PostgreSQL", "table"),
-                                  ("warehouse", "Redshift", UNVERIFIED),
+                                  ("warehouse", "Redshift", "table"),
                                   ("warehouse", "Databricks", UNVERIFIED)]),
 ]
 FLOW_FILES = "rows, read through the adapters"
@@ -71,8 +71,8 @@ ALT = (
     "delta-rs and psycopg. It talks in SQL and Arrow batches to three engines: DuckDB (C++) for the exact comparison, "
     "join by key and spill to disk; the Rust core for row fingerprints of files compared with a database; and SQL pushdown "
     "for row fingerprints computed inside the database. Results: terminal, JSON, Markdown, web page, and exit code 0 "
-    "same, 1 different, 2 error. Data sources: Parquet, Iceberg, Delta, PostgreSQL, and Redshift and Databricks, which "
-    "are not yet verified."
+    "same, 1 different, 2 error. Data sources: Parquet, Iceberg, Delta, PostgreSQL, Redshift, and Databricks, which "
+    "is not yet verified."
 )
 
 # --- Drawing -----------------------------------------------------------------------------

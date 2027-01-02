@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+The Redshift source was run against the real service for the first time, by hand.
+
 ### Added
 
 - **`--allow-unverified-masking`** (`allow_unverified_masking` in Python and in a `batch` list) lets a
@@ -14,7 +16,8 @@
 - Redshift tables with upper-case letters in a column name. Redshift folded such names, and the
   comparison ended in an error.
 - Redshift float columns that hold NaN. Redshift compares a stored NaN differently than a constant one, so
-  lake-sift did not recognise it and the comparison ended in an error.
+  lake-sift did not recognise it and the comparison ended in an error. The self-check missed this
+  because it asked about constants only; it now asks the way the rows of the table are read.
 - The error for a Redshift table with a masking policy or row-level security names the reason when
   Redshift itself refuses the table.
 
