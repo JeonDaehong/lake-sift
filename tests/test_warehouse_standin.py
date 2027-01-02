@@ -22,6 +22,9 @@ checks. It does not test either service.
 The Databricks half is skipped without pyspark, delta-spark and Java. CI does not install them, so
 there it is always skipped: a green CI run says nothing about it. Run it by hand.
 
+With LAKESIFT_TEST_REDSHIFT=1 the same tests also run against a real Redshift ("live", see
+``redshift_live``). CI never does that.
+
 LAKESIFT_WH_ORACLE_SEEDS (default 4) and LAKESIFT_WH_FP_EXAMPLES (default 4) set the amount.
 """
 
@@ -36,7 +39,7 @@ from decimal import Decimal
 
 import duckdb
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, Phase, given, settings
 from hypothesis import strategies as st
 
 import lakesift.core as core
@@ -50,6 +53,7 @@ from lakesift.sources.databricks import DatabricksSource
 from lakesift.sources.parquet import ParquetSource
 from lakesift.sources.redshift import RedshiftSource
 
+import redshift_live
 from engine_support import start_postgres
 from test_postgres_fingerprint import PAIRS, _duck_insert, _rule_duck, _texts
 from test_postgres_source import (
@@ -76,7 +80,7 @@ _DBX = {"bigint": "bigint", "integer": "int", "smallint": "smallint", "double pr
 
 
 class OnPostgres:
-    name = "redshift"
+    name, live = "redshift", False
 
     def __init__(self):
         import psycopg
@@ -102,11 +106,20 @@ class OnPostgres:
         with self.pg.cursor() as cur:
             cur.executemany(f'INSERT INTO public."{table}" VALUES ({", ".join(["%s"] * len(names))})', rows)
 
+    def execute(self, sql):
+        return self.pg.execute(sql)
+
+    def elsewhere(self, sql):
+        import psycopg
+
+        with psycopg.connect(self.pg.info.dsn, autocommit=True) as other:
+            other.execute(sql)
+
     def select(self, sql):
         return RedshiftOnPostgres(self.pg).answer(sql, None)[1]
 
     def table(self, name):
-        return f'public."{name}"'
+        return 'public."' + name.replace('"', '""') + '"'
 
     def source(self, table):
         src = RedshiftSource(table)
@@ -132,7 +145,7 @@ class OnPostgres:
 
 
 class OnSpark:
-    name = "databricks"
+    name, live = "databricks", False
 
     def __init__(self, tmp):
         self.spark = start_spark(tmp)
@@ -196,9 +209,13 @@ class OnSpark:
     own_source = source
 
 
-@pytest.fixture(scope="module", params=["redshift", "databricks"])
+@pytest.fixture(scope="module", params=["redshift", "databricks"] + ["live"] * redshift_live.ON)
 def engine_at_hand(request, tmp_path_factory):
-    if request.param == "redshift":
+    if request.param == "live":
+        e = redshift_live.OnRedshift()
+        yield e
+        e.close()
+    elif request.param == "redshift":
         e = OnPostgres()
         yield e
         e.pg.close()
@@ -208,12 +225,21 @@ def engine_at_hand(request, tmp_path_factory):
         e.spark.stop()
 
 
+@pytest.fixture(autouse=True)
+def _no_probe(monkeypatch):
+    """A live run whose self-check failed still learns what the comparisons would say."""
+    if redshift_live.ON and redshift_live.NO_PROBE:
+        monkeypatch.setattr(RedshiftSide, "probe", lambda self, families: None)
+
+
 def _rt(e, t):
     return DIALECTS[e.name].rule_type(e.catalog_type(t))
 
 
-def _native(values, t):
+def _native(e, values, t):
     """The values as this type holds them (a float32 column rounds, CHAR drops its padding)."""
+    if e.live:
+        values = [v if e.holds(v, t) else 1.5 for v in values]
     if t == "real" or t == "float":
         import struct
 
@@ -238,11 +264,13 @@ def test_fingerprint_follows_the_rules(engine_at_hand, name):
     assert read.exact and read.duck_type == lt
     many = 40 if e.name == "databricks" else 10
 
+    # live: a failure is reported as found; making it smaller would take many paid queries
     @settings(max_examples=EXAMPLES, deadline=None, database=None,
+              phases=[Phase.generate] if e.live else tuple(Phase),
               suppress_health_check=list(HealthCheck))
     @given(st.lists(vals, min_size=many // 2, max_size=many), st.lists(more, max_size=many // 2))
     def check(avals, extra):
-        avals = _native(list(avals), t) + [None]
+        avals = _native(e, list(avals), t) + [None]
         bvals = [None if v is None else to_duck(v) for v in avals] + list(extra)
         kw = {"delta": False} if e.name == "databricks" else {}
         e.load("fp", ["i", "v"], ["integer" if e.name == "redshift" else "int", t],
@@ -373,15 +401,36 @@ def test_names_with_quotes_and_injection(engine_at_hand, tmp_path):
     if e.name == "databricks":
         pytest.skip("the local metastore refuses such table names; see the offline tests")
     evil = 'c"; DROP TABLE victim; --?%s'
-    e.pg.execute("DROP TABLE IF EXISTS victim; CREATE TABLE public.victim (a int)")
-    e.pg.execute('DROP TABLE IF EXISTS public."t""; DROP TABLE victim; --"')
-    e.pg.execute('CREATE TABLE public."t""; DROP TABLE victim; --" AS SELECT 1::bigint AS k, 5 AS "'
-                 + evil.replace('"', '""').replace("%", "%") + '"')
+    bad, victim = 't"; DROP TABLE victim; --', e.table("victim")
+    for name in (bad, "victim"):
+        e.execute(f"DROP TABLE IF EXISTS {e.table(name)}")
+    e.execute(f"CREATE TABLE {victim} (a int)")
+    e.execute(f'CREATE TABLE {e.table(bad)} AS SELECT 1::bigint AS k, 5 AS "' + evil.replace('"', '""') + '"')
     ident = '"' + evil.replace('"', '""') + '"'
     path = _parquet(tmp_path / "r.parquet", f"SELECT 1::BIGINT AS k, 6 AS {ident}")
-    with diff(e.source('t"; DROP TABLE victim; --'), ParquetSource(path), key=["k"]) as res:
+    with diff(e.source(bad), ParquetSource(path), key=["k"]) as res:
         assert [c.column for c in res.changed_cells] == [evil]
-    assert e.pg.execute("SELECT count(*) FROM public.victim").fetchone() == (0,)
+    assert [tuple(r) for r in e.execute(f"SELECT count(*) FROM {victim}")] == [(0,)]
+
+
+def test_columns_that_differ_only_in_case(engine_at_hand, tmp_path):
+    """Redshift folds quoted names unless told not to: "a" would be read for "A" too."""
+    e = engine_at_hand
+    if e.name == "databricks":
+        pytest.skip("its column names have no case")
+    e.load("twins", ["k", "a", "A"], ["bigint", "integer", "integer"], [[1, 5, 6]])
+    left = e.own_source("twins")
+    try:
+        assert [c.name for c in left.column_reads()] == ["k", "a", "A"]
+        side = left.side()
+        side.begin_pass()
+        assert side.run(f"SELECT * FROM {side.source_sql()}", scan=False) == [(1, 5, 6)]
+    finally:
+        left.close()
+    e.load("upper", ["k", "Mixed"], ["bigint", "integer"], [[1, 5]])
+    path = _parquet(tmp_path / "r.parquet", 'SELECT 1::BIGINT AS k, 6 AS "Mixed"')
+    with diff(e.own_source("upper"), ParquetSource(path), key=["k"]) as res:
+        assert [c.column for c in res.changed_cells] == ["Mixed"]
 
 
 def test_databricks_reads_the_version_it_pinned(engine_at_hand, tmp_path):
@@ -405,8 +454,8 @@ def test_databricks_reads_the_version_it_pinned(engine_at_hand, tmp_path):
 def test_redshift_table_cannot_be_truncated_during_the_read(engine_at_hand):
     """The first SELECT of the transaction holds the table's lock (PostgreSQL's here)."""
     e = engine_at_hand
-    if e.name != "redshift":
-        pytest.skip("locks")
+    if e.name != "redshift" or e.live:
+        pytest.skip("locks; the service's are in test_redshift_live")
     import psycopg
 
     e.load("busy", ["k"], ["bigint"], [[1]])
@@ -511,10 +560,7 @@ def test_a_write_during_the_read_is_not_seen_and_is_no_error(engine_at_hand, tmp
         if not wrote:
             wrote.append(1)
             if e.name == "redshift":
-                import psycopg
-
-                with psycopg.connect(e.pg.info.dsn, autocommit=True) as other:
-                    other.execute("INSERT INTO public.moving VALUES (99, 99)")
+                e.elsewhere(f"INSERT INTO {e.table('moving')} VALUES (99, 99)")
             else:
                 e.spark.sql("INSERT INTO moving VALUES (99, 99)")
         return count(self)
@@ -547,11 +593,16 @@ HASHED = {  # values that all differ; 128-bit ones with equal halves, texts that
 }
 
 
+def _pool(e, typ):
+    return [v for v in HASHED[typ] if not e.live or e.holds(v, typ)]
+
+
 @pytest.mark.parametrize("typ", HASHED)
 def test_the_row_hash_has_no_per_column_parts(engine_at_hand, typ):
     """Rows (a, x), (b, y) that trade values become (a, y), (b, x): their hashes must not add up
     (or XOR) to the same, and every two rows need different hashes."""
-    e, pool = engine_at_hand, HASHED[typ] + [None]
+    e = engine_at_hand
+    pool = _pool(e, typ) + [None]
     n_ = len(pool)
     e.load("rh", ["id", "p", "q"], ["bigint", e.type(typ), e.type(typ)],
            [[i * n_ + j, a, b] for i, a in enumerate(pool) for j, b in enumerate(pool)])
@@ -578,7 +629,8 @@ def test_the_row_hash_has_no_per_column_parts(engine_at_hand, typ):
 def test_two_tables_of_the_same_types_in_one_bucket(engine_at_hand, typ):
     """Both sides on one service with the same types: still the md5 of the exact row text, never
     the service's own hash function. Everything is in one bucket, so nothing else can tell."""
-    e, pool, rng = engine_at_hand, HASHED[typ] + [None], random.Random(typ)
+    e, rng = engine_at_hand, random.Random(typ)
+    pool = _pool(e, typ) + [None]
     t = e.type(typ)
     for kind in ("none", "cell", "swap rows", "swap columns"):
         left = [[i, rng.randrange(len(pool)), rng.randrange(len(pool))] for i in range(6)]
@@ -615,6 +667,8 @@ def test_a_collation_that_ignores_case_does_not_hide_a_change(engine_at_hand, tm
     """The text is compared by its md5, so 'a' and 'A' differ whatever the column's collation says
     (here PostgreSQL's; the stand-in for COLLATE() does nothing)."""
     e = engine_at_hand
+    if e.live:
+        pytest.skip("in test_redshift_live")
     if e.name != "redshift":
         pytest.skip("Delta Lake 4.0 stores no such column; its refusal is in the offline tests")
     import psycopg
