@@ -151,7 +151,14 @@ def test_probe_every_value(rs, family, where):
             source = f"({inner}) p"
         else:
             name = rs.table(f"probe_{family}_{start}")
-            made = rs.conn.try_(f"CREATE TABLE {name} AS {inner}")
+            # CREATE TABLE AS takes a NULL for text, so the NULLs follow in a second statement.
+            null, end = "(CASE WHEN 1 = 0 THEN ", " END)"
+            typed = [lit[len(null):-len(end)] if lit.startswith(null) else lit for lit in literals]
+            made = rs.conn.try_(f"CREATE TABLE {name} AS SELECT "
+                                + ", ".join(f"{lit} AS v{i}" for i, lit in enumerate(typed)))
+            for i, lit in enumerate(literals):
+                if lit.startswith(null) and not isinstance(made, str):
+                    made = rs.conn.try_(f"UPDATE {name} SET v{i} = NULL")
             if isinstance(made, str):
                 live.note("probe table not made", family=family, error=made)
                 bad.append(("CREATE TABLE AS", None, made))
@@ -408,7 +415,14 @@ def users(rs):
         live.note(what, answer=made[what])
     for who in ("admin", "lsr_secadmin", "lsr_plain"):
         env = made.get(who, {})
-        c = live.Connection(**({"user": env["REDSHIFT_USER"], "password": env["REDSHIFT_PASSWORD"]} if env else {}))
+        login = {"user": env["REDSHIFT_USER"], "password": env["REDSHIFT_PASSWORD"]} if env else {}
+        plain = live.Connection(settings=False, **login)  # the service refuses less without them
+        for t in ("masked", "rls"):
+            live.note("as seen without settings", who=who, table=t,
+                      rows=plain.try_(f"SELECT k, v FROM {rs.table(t)} ORDER BY 1"),
+                      plan=plain.try_(f"EXPLAIN SELECT * FROM {rs.table(t)}"))
+        plain.close()
+        c = live.Connection(**login)
         try:
             for t in ("open", "masked", "rls"):
                 live.note("as seen", who=who, table=t, rows=c.try_(f"SELECT k, v FROM {rs.table(t)} ORDER BY 1"),
@@ -462,6 +476,28 @@ def test_who_may_compare_what(rs, users, tmp_path, table, who, flags):
         assert codes <= {1, 2}  # refused, or every row seen: never equal to the filtered rows
     else:
         assert codes == {2}
+
+
+@pytest.mark.parametrize("who", ["lsr_secadmin", "lsr_plain"])
+def test_policies_when_the_service_does_not_refuse_by_itself(rs, users, tmp_path, who):
+    """The service refuses a protected table while enable_case_sensitive_identifier is not the
+    user's default. Made the default, only lake-sift's own checks are left."""
+    env = users[who]
+    live.note("made the default", who=who,
+              answer=rs.conn.try_(f"ALTER USER {who} SET enable_case_sensitive_identifier TO true"))
+    try:
+        for table, shown in (("masked", _rows(tmp_path / "m.parquet", "'***'")),
+                             ("rls", _rows(tmp_path / "r.parquet", rows="range(3)"))):
+            for flags in ([], [ALLOW]):
+                code, out, err = _cli(_spec(rs, table), shown, "-k", "k", *flags, env=env)
+                live.note("default setting", who=who, table=table, flags=flags, exit=code,
+                          error=live.scrub(err)[-300:])
+                if (who, table, flags) == ("lsr_plain", "masked", [ALLOW]):
+                    assert code == 2 or "could not be verified" in " ".join(out.split())
+                else:
+                    assert code == 2, out
+    finally:
+        rs.conn.try_(f"ALTER USER {who} RESET enable_case_sensitive_identifier")
 
 
 def test_batch_says_what_was_not_verified(rs, users, tmp_path, monkeypatch):

@@ -357,6 +357,17 @@ class RedshiftSide(WarehouseSide):
             raise SideError("the Redshift database compares text without case (its collation is "
                             "not case_sensitive); lake-sift compares exact text and refuses it")
 
+    def _error(self, exc: BaseException) -> SideError:
+        # The service itself refuses such a table while enable_case_sensitive_identifier is not
+        # the user's default, and it says so to users who cannot see the policies as well.
+        text = clean_error(exc, self._secrets)
+        for mark, what in (("DDM protected relation", "a masking policy is attached to"),
+                           ("RLS protected relation", "row-level security is on for")):
+            if mark in text:
+                return SideError(f"{what} {self.label}, so values or rows could be hidden; compare a "
+                                 "table without one")
+        return super()._error(exc)
+
     def _send(self, cur, sql: str, params: Sequence[Any]) -> None:
         cur.paramstyle = "qmark"  # generated SQL holds % (modulo), never ? outside quotes
         if params:

@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,8 +43,8 @@ LIVE, RANDOM = "tests/test_redshift_live.py", "tests/test_warehouse_standin.py"
 # name, file, -k expression, seconds at most
 FIRST = [("probe", LIVE, "survey or probe", 600)]
 REST = [
-    ("access", LIVE, "who_may or batch", 2400),
-    ("service", LIVE, "not survey and not probe and not who_may and not batch", 2400),
+    ("access", LIVE, "who_may or policies or batch", 2400),
+    ("service", LIVE, "not survey and not probe and not who_may and not policies and not batch", 2400),
     ("values", RANDOM, "live and (fingerprint or alone or row_hash)", 2400),
     ("random", RANDOM, "live and diff_follows", 2400),
     ("tables", RANDOM, "live and not (fingerprint or alone or row_hash or diff_follows or explanations or model)", 2400),
@@ -114,6 +115,17 @@ def main() -> int:
             (out / f"{name}.log").write_text(text, encoding="utf-8")
             n = {w: len(re.findall(rf"^\S+::.* {w}\b", text, re.M)) for w in ("PASSED", "FAILED", "SKIPPED", "ERROR")}
             results[name] += f" after {time.monotonic() - start:.0f} s; " + ", ".join(f"{v} {k.lower()}" for k, v in n.items())
+
+    if not a.rehearse:  # a new endpoint does not answer every connection in its first minutes
+        good = 0
+        while good < 20 and time.monotonic() < began + 300:
+            try:
+                socket.create_connection((env["REDSHIFT_HOST"], int(env.get("REDSHIFT_PORT") or 5439)), 3).close()
+                good += 1
+            except OSError:
+                good = 0
+            time.sleep(0.5)
+        print(f"{time.monotonic() - began:.0f} s until it answered", flush=True)
 
     try:
         run(FIRST, {})

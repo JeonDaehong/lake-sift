@@ -512,8 +512,9 @@ class RedshiftDialect(Dialect):
                 f" * 4294967296 + {lo} AS DECIMAL(38,0))")
 
     def is_nan(self, x: str) -> str:
-        # The documentation does not say whether NaN = NaN here: either answer works.
-        return f"({x} <> {x} OR {x} = CAST('NaN' AS DOUBLE PRECISION))"
+        # By its text: where the rows are stored, NaN = NaN and NaN > 1 are false and x <> x is
+        # NULL, while a constant is NaN = NaN. Seen on the service.
+        return f"CAST({x} AS {self.text_type}) = 'NaN'"
 
     def pos_inf(self) -> str:
         return "CAST('Infinity' AS DOUBLE PRECISION)"

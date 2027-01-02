@@ -70,9 +70,9 @@ def message(exc: BaseException) -> str:
 
 
 class Connection:
-    """One session of the real driver, with the settings lake-sift uses."""
+    """One session of the real driver, with the settings lake-sift uses, or none of them."""
 
-    def __init__(self, **other):
+    def __init__(self, settings=True, **other):
         import redshift_connector
 
         to = {**ADMIN, **other}
@@ -81,7 +81,7 @@ class Connection:
             password=to["password"], ssl=True, sslmode="verify-full")
         self.raw.autocommit = True
         for k, v in (("timezone", "UTC"), ("enable_result_cache_for_session", "off"),
-                     ("enable_case_sensitive_identifier", "true")):
+                     ("enable_case_sensitive_identifier", "true")) if settings else ():
             self.execute(f"SET {k} TO '{v}'")
 
     def execute(self, sql: str, params=()) -> list[tuple]:

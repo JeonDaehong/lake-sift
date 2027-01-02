@@ -429,6 +429,28 @@ def test_batch_takes_the_option_per_table(tmp_path, monkeypatch):
         compare({**job, "options": {"key": ["id"]}})
 
 
+def test_batch_never_reuses_a_result_that_rests_on_the_users_word(tmp_path, monkeypatch):
+    """--resume without the option compares again, and is refused."""
+    import lakesift._batch_results as results
+    from lakesift._batch_worker import compare
+
+    right = _parquet(tmp_path, "SELECT 1::BIGINT AS id")
+    monkeypatch.setattr("lakesift.cli._source", lambda spec, **kw: (
+        _source("redshift", FakeWarehouse(redshift_rules(ID["redshift"], **ORDINARY)))
+        if spec == "redshift:s.t" else ParquetSource(spec)))
+    without = {"left": "redshift:s.t", "right": right, "threads": None, "memory_limit": "1GB", "keep": True,
+               "options": {"key": ["id"]}}
+    allowed = {**without, "options": {"key": ["id"], "allow_unverified_masking": True}}
+    got = compare(allowed)
+    assert got["not_verified"] and got["basis"] is None and "no version" in got["no_basis"]
+    # Even if a Redshift table had a version one day: the option is part of what a result rests on.
+    monkeypatch.setattr(results, "source_version", lambda source: {"kind": "same"})
+    basis = compare(allowed)["basis"]
+    assert basis and compare({**allowed, "earlier": basis}) == {"status": "same as earlier"}
+    with pytest.raises((DiffError, SideError), match="cannot see masking"):
+        compare({**without, "earlier": basis})
+
+
 def test_batch_reports_say_it_at_the_top_and_at_the_table():
     from rich.console import Console
 
@@ -840,3 +862,17 @@ def test_digest_fields_agree_between_dialects():
                       [text]).fetchone()[0]
     assert got == "'" + hashlib.md5(text.encode()).hexdigest() + "'"
     assert core._is_database(RedshiftSource("t"))
+
+
+@pytest.mark.parametrize("said, what", [("DDM", "a masking policy is attached"), ("RLS", "row-level security is on")])
+def test_redshift_refusing_a_protected_table_is_explained(said, what):
+    """What the service answers, to every user, while the setting is not the user's default."""
+    side = RedshiftSide(FakeWarehouse(redshift_rules(ID["redshift"])), "t", schema="s", label="redshift:s.t")
+    error = side._error(Exception({"M": f"{said} protected relation does not support session level config on "
+                                        "case sensitivity being different from its default value."}))
+    assert what in str(error) and "redshift:s.t" in str(error)
+
+
+def test_redshift_finds_nan_by_its_text():
+    """Comparisons with NaN answer differently for a stored value and for a constant."""
+    assert DIALECTS["redshift"].is_nan("x") == "CAST(x AS VARCHAR(64)) = 'NaN'"

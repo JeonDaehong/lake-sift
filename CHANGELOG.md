@@ -13,6 +13,10 @@
 
 - Redshift tables with upper-case letters in a column name. Redshift folded such names, and the
   comparison ended in an error.
+- Redshift float columns that hold NaN. Redshift compares a stored NaN differently than a constant one, so
+  lake-sift did not recognise it and the comparison ended in an error.
+- The error for a Redshift table with a masking policy or row-level security names the reason when
+  Redshift itself refuses the table.
 
 ## 0.7.1 — 2026-12-30
 
